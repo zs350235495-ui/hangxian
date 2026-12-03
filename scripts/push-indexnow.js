@@ -78,8 +78,15 @@ async function pushToIndexNow() {
         console.log(`[IndexNow] 密钥: ${key}`);
         console.log(`[IndexNow] 密钥文件地址: ${keyLocation}`);
 
-        const urlList = getUrlsFromSitemap();
-        console.log(`[IndexNow] 从 sitemap.xml 成功提取到 ${urlList.length} 个 URL`);
+        const cliUrls = process.argv.slice(2).map(u => u.trim()).filter(Boolean);
+        let urlList;
+        if (cliUrls.length > 0) {
+            urlList = Array.from(new Set(cliUrls));
+            console.log(`[IndexNow] 使用命令行指定的 ${urlList.length} 个增量 URL 进行定向推送`);
+        } else {
+            urlList = getUrlsFromSitemap();
+            console.log(`[IndexNow] 从 sitemap.xml 成功提取到 ${urlList.length} 个 URL`);
+        }
 
         const payload = {
             host: HOST,
