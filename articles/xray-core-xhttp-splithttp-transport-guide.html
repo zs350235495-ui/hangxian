@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Xray-core XHTTP（SplitHTTP）传输层深解：packet-up、stream-up、stream-one、XMUX 与上下行分离架构 - 航线引航</title>
+    <meta name="description" content="全面解析 Xray-core XHTTP（前身 SplitHTTP）的设计机理：对比 packet-up、stream-up 与 stream-one 三种上行模式在 CDN 与直连中的差异，详解 XMUX 多路复用连接池参数与 downloadSettings 上下行非对称分离部署实战。">
+    <meta name="keywords" content="Xray XHTTP,SplitHTTP,packet-up,stream-up,stream-one,XMUX,downloadSettings,上下行分离">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/xray-core-xhttp-splithttp-transport-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Xray-core XHTTP（SplitHTTP）传输层深解：packet-up、stream-up、stream-one、XMUX 与上下行分离架构 - 航线引航">
+    <meta property="og:description" content="剖析 XHTTP 如何借助标准化 HTTP/2 与 HTTP/3 语义穿透严苛 CDN 反代，并利用 XMUX 与上下行分离实现抗封锁与带宽压榨。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/xray-core-xhttp-splithttp-transport-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Xray-core XHTTP（SplitHTTP）传输层深解：packet-up、stream-up、stream-one、XMUX 与上下行分离架构",
+      "description": "全面解析 Xray-core XHTTP（前身 SplitHTTP）的设计机理：对比 packet-up、stream-up 与 stream-one 三种上行模式在 CDN 与直连中的差异，详解 XMUX 多路复用连接池参数与 downloadSettings 上下行非对称分离部署实战。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/xray-core-xhttp-splithttp-transport-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "XHTTP（SplitHTTP）与传统的 WebSocket、gRPC 传输相比解决了什么痛点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "WebSocket 需要特殊的 Upgrade 握手头且特征显著，而 gRPC 的 application/grpc 内容类型与二进制帧头容易被部分防火墙或严苛 CDN 限速阻断。XHTTP 抛弃了长连接伪装，直接使用最普通的 HTTP GET 下载流搭配 HTTP POST 上传请求来传输代理数据，完全符合标准浏览器的 HTTP/2 与 HTTP/3（QUIC）多路复用行为模型。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "packet-up、stream-up 与 stream-one 三种工作模式应该如何选择？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当流量需要穿透缓存上传请求或不支持流式 POST 的严格 CDN（例如某些缓冲整个 POST Body 后才转发给源站的反向代理）时，必须选择 packet-up，它会把每个数据切片封装成独立的短 POST 请求；如果 CDN 或 Nginx 允许 HTTP/2 流式请求体（例如 Cloudflare），stream-up 能用单条长 POST 流显著降低 HTTP 请求次数与头部开销；而在直连 Reality 或 Nginx 支持全双工流透传时，stream-one 把上下行合并进同一条 POST 请求，延时最低但无法使用上下行分离。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 XHTTP 配置中设置 mode 为 auto 往往是最稳妥的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当客户端 xhttpSettings 中的 mode 保持默认的 auto 时，Xray-core 会依据传输外层自动协商最优模式：如果走 REALITY 或直连场景且无上下行分离，内核默认选择低延迟的 stream-one；如果检测到走常规 TLS 经由 CDN 反代或配置了 downloadSettings，则自动切换至兼容性更好的 packet-up 或 stream-up，免去了手动试错成本。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "XHTTP 中的 XMUX 连接池起什么作用？和 VLESS Mux.cool 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统 Mux.cool 在应用层把多个用户流塞进同一条底层连接，容易引发队头阻塞且与 Vision 流控冲突。XHTTP 的 XMUX 位于传输层 HTTP/2 或 HTTP/3 会话池维度，负责精确控制底层复用的 TCP/QUIC 连接数（maxConnections）、每条连接的最大并发流（maxConcurrency）、最大复用次数（cMaxReuseTimes）及生命周期（hMaxReusableSecs），既能复用连接降低握手 RTT，又允许随机化周期轮换连接对抗长连接流量统计。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是 XHTTP 的上下行分离（downloadSettings）？有什么实战价值？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "上下行分离允许客户端将上行上传流量（POST）与下行下载流量（GET）发送到完全不同的 IP、端口、CDN 甚至不同的域名与传输协议。例如在 CDN 救援场景中，可以让上行轻量指令走直连或高稳定小带宽链路，而大流量的视频下行通过另一家高速 CDN 回源；甚至在极端非对称审查网络中绕过单边阻断或避免单条连接流量特征过于对称。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 downloadSettings 上下行分离时，mode 有什么硬性限制？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "启用 downloadSettings 进行上下行拆路时，主配置中的 mode 绝对不能设为 stream-one。因为 stream-one 的语义本身就是把上行和下行全部绑定在单次双向流式 POST 请求内，物理上无法拆成两条独立的地址或连接。上下行分离必须搭配 packet-up 或 stream-up 使用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 XHTTP 搭配 Nginx 反代时需要注意哪些核心配置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Nginx 默认会对上游返回开启 proxy_buffering，并限制客户端 POST 请求体大小（client_max_body_size）与超时断开。反代 XHTTP 时必须在 Nginx location 块中明确关闭 proxy_request_buffering off 与 proxy_buffering off，开启 grpc_pass 同等标准的 HTTP/2 透传或适当放大 client_max_body_size 与 proxy_read_timeout，否则 stream-up 和 GET 下载流会被 Nginx 缓存卡死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "XHTTP 能和 VLESS Reality 结合使用吗？效果如何？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以完美结合，这是 Xray-core 推荐的现代直连方案之一。搭配 REALITY 时可以使用 stream-one 走单流 HTTP/2 或结合 XMUX 做多连接分散，外层无需购买域名和配置证书，同时拥有标准的 HTTP/2 帧行为与 ALPN h2 特征；但需注意开启 XHTTP 后不再需要也不能同时填写 xtls-rprx-vision，flow 必须留空。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Cloudflare 等按请求数计费或有限频的 CDN 上，packet-up 为什么容易触发 429 限流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "packet-up 模式将每个上行应用包拆分为独立的 POST 请求发送，在上传大文件或高频率视频通话时每秒会产生海量 HTTP POST 请求，极易触及 Cloudflare Workers 或免费版 CDN 的突发请求频率限制。此时应当把客户端模式切换为 stream-up，并通过 extra.xmux 调大单流复用周期与适当约束 maxConcurrency，把请求数压缩至极低水平。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "XHTTP 中的 extra.noGRPCHeader 参数在什么情况下需要开启？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "XHTTP 在 stream-up/stream-one 模式下为了实现纯二进制边界，默认行为与标准浏览器上传相似，但部分前端路径或服务端中间件会因为检查异常头部做出差异化转发。如果发现路径被中间防火墙针对 XHTTP 默认特征识别，可通过 extra 字段注入自定义 HTTP Headers、调整 scMaxEachPostBytes 分片上限以及开启随机路径 padding（xPaddingBytes）来打散包长轮廓。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">传输层深度解析</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Xray 传输革新 · 013</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：XHTTP / XMUX / Split-Path</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Xray-core XHTTP（SplitHTTP）传输层深解：packet-up、stream-up、stream-one、XMUX 与上下行分离架构
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么 Xray-core 团队要把 SplitHTTP 更名为 XHTTP 并倾注主力研发？因为传统 WebSocket 和 gRPC 面对七层反代和基于包长统计的流量识别正逐渐失去优势。XHTTP 不仅能用最常规的 GET/POST 动作完美拟态现代浏览器（HTTP/2 与 HTTP/3），更首次在工程上实现了上行与下行的彻底物理分道。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">核心设计理念：把双向隧道拆解成标准网页请求动作</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在传统传输层思维里（例如 WebSocket 或 HTTPUpgrade），代理连接总是一条“永不关闭的全双工长管道”，这在流量分析模型眼里显得格格不入——正常浏览网页极少出现一条 TCP 连接长时间双向对等吞吐，却很少使用 HTTP 方法语义。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            <strong>XHTTP</strong> 彻底打破了单流束缚：下行方向（服务器向客户端传输网页与视频流）表现为一个长生命周期的普通 <code>HTTP GET</code> 响应流（类似文件下载或 SSE 事件流）；而上行方向（客户端发送请求与控制指令）则可以根据沿途中间盒（Middlebox）与 CDN 的容忍度，灵活切换为短切片 <code>POST</code>、流式 <code>POST</code> 或者合并双工流，从而将代理通道真正揉碎进现代 Web 基础设施的并发连接池之中。
+                        </p>
+                    </div>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 三大上行模式对比：packet-up、stream-up 与 stream-one
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            配置 XHTTP 时，决定底层报文如何排布与是否能穿透严苛反向代理的核心参数是 <code>xhttpSettings.mode</code>。除开由内核自动决策的 <code>auto</code> 外，三种显式模式各有明确的适用边界：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">XHTTP Mode</th>
+                                        <th class="p-3 font-semibold">上行与下行请求拓扑</th>
+                                        <th class="p-3 font-semibold">CDN / 反代兼容性</th>
+                                        <th class="p-3 font-semibold">上下行分离支持</th>
+                                        <th class="p-3 font-semibold">典型适用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>packet-up</code></td>
+                                        <td class="p-3">1 条 GET 长流负责下行；每个上行数据切片发送 1 个独立短 POST（附带序号与路径）</td>
+                                        <td class="p-3 text-emerald-400">极高（支持缓冲 POST Body 的严苛反代与 Serverless）</td>
+                                        <td class="p-3 text-emerald-400">支持</td>
+                                        <td class="p-3">极限穿透缓存式 CDN、对 HTTP 请求流式上传受限的网关</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>stream-up</code></td>
+                                        <td class="p-3">1 条 GET 长流负责下行；1 条长生命周期流式 POST 负责持续上行</td>
+                                        <td class="p-3 text-amber-300">高（需反代与 Cloudflare 支持 H2/H3 流式 Request Body）</td>
+                                        <td class="p-3 text-emerald-400">支持</td>
+                                        <td class="p-3">日常经由 Cloudflare 或自建 Nginx/Caddy 转发的最佳均衡选择</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>stream-one</code></td>
+                                        <td class="p-3">单条全双工 HTTP/2 或 HTTP/3 POST 流同时承载上传与响应下发</td>
+                                        <td class="p-3 text-rose-400">中等（仅支持真正双向流透传的直连服务器或专业反代）</td>
+                                        <td class="p-3 text-rose-400">不支持</td>
+                                        <td class="p-3">直连 VLESS REALITY 或自控 TLS 源站，追求最低握手延迟</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            从带宽效率来看，<code>packet-up</code> 虽然几乎不会被任何七层防火墙或 CDN 卡住请求，但每次发送上行数据包都要消耗完整的 HTTP Header 开销，并附带序列号重排缓冲（由 <code>scMaxEachPostBytes</code> 与 <code>scMinPostsIntervalMs</code> 控制分片和频率）。因此在支持流式上传的链路（包括现代 Cloudflare 与正确配置的 Nginx）上，首选应当是 <code>stream-up</code>；而在无需经过 CDN 的点对点场景下，<code>stream-one</code> 的表现与性能极为接近原生 TCP 流控。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 XMUX 传输层连接池：连接复用与特征打散的艺术
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            许多用户容易将 XHTTP 的 <code>xmux</code> 与传统 VLESS 里的 <code>mux</code> 混淆。事实上，传统 <code>Mux.cool</code> 是在加密流内部把多个子连接混在一起，如果外层只有一条 TCP 连接，一旦发生丢包就会引起严重的“队头阻塞（Head-of-Line Blocking）”，这也是为什么 Vision 流控严禁叠加传统 Mux 的原因（参见 <a href="xtls-vision-flow-control-tls-in-tls-guide.html" class="text-cyan-400 hover:underline">XTLS Vision 与 TLS-in-TLS 阻断消除分析</a>）。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            而 <strong>XMUX</strong> 站在 HTTP/2 或 HTTP/3 多路复用的外层调度池角度工作：它管理的是客户端与服务器之间的底层 TLS/QUIC 连接池，通过 <code>extra.xmux</code> 下的生命周期边界，既避免每访问一个网页就重走一次慢速 TLS 握手，又能按策略主动轮换物理连接：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>maxConcurrency</code> 与 <code>maxConnections</code>：</strong>在 HTTP/2 下，设定单条底层 TLS 连接同时承载的最大请求流数（例如设为 <code>16-32</code>），或是直接限定最大建立的物理连接数（如 <code>maxConnections: 8</code>），防止单连接拥塞或并发爆炸触发 CDN 风控。</li>
+                            <li><strong><code>cMaxReuseTimes</code>（最大请求复用次数）：</strong>规定一条 HTTP/2 连接累计服务多少次请求后主动退役重建（支持如 <code>"100-200"</code> 的随机区间），打破长期不挂断的异常流时长统计。</li>
+                            <li><strong><code>hMaxRequestTimes</code> / <code>hMaxReusableSecs</code>：</strong>从最大请求总量与最长存活秒数（例如 <code>1800</code> 秒）两个维度强制触发物理连接老化替换，使底层流量轮廓高度贴近真实浏览器标签页行为。</li>
+                        </ul>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 杀手级特性：downloadSettings 上下行非对称分离实战
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在跨国网络工程中，去程（上行）与回程（下行）的拥塞程度和审计强度常常高度不对称。例如：你的服务器可能接入了某家对上行免费、但下行回源慢如蜗牛的 CDN；或者某条直连线路上行稳定低丢包，但下行大流量容易被单边限速。借助 XHTTP 的 <code>extra.downloadSettings</code>，客户端可以在同一条会话中把<strong>上行 POST</strong> 与 <strong>下行 GET</strong> 指向完全不同的节点 IP、端口、域名甚至完全不同的安全层协议（例如上行走普通 TLS CDN，下行直走 REALITY 落地）。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">XHTTP stream-up + XMUX + downloadSettings 上下行分离完整客户端示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "outbounds": [
+    {
+      "tag": "xhttp-split-out",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "cdn-upload.example.com",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "cdn-upload.example.com",
+          "alpn": ["h2"],
+          "fingerprint": "chrome"
+        },
+        "xhttpSettings": {
+          "host": "cdn-upload.example.com",
+          "path": "/api/v2/sync",
+          "mode": "stream-up",
+          "extra": {
+            "xPaddingBytes": "100-1000",
+            "xmux": {
+              "maxConcurrency": "16-32",
+              "cMaxReuseTimes": "128-256",
+              "hMaxReusableSecs": "1800-3600"
+            },
+            "downloadSettings": {
+              "address": "203.0.113.45",
+              "port": 443,
+              "network": "xhttp",
+              "security": "reality",
+              "realitySettings": {
+                "serverName": "www.apple.com",
+                "fingerprint": "chrome",
+                "publicKey": "your_reality_public_key_here",
+                "shortId": "1a2b3c4d"
+              },
+              "xhttpSettings": {
+                "path": "/api/v2/sync",
+                "extra": {
+                  "xmux": {
+                    "maxConnections": 8,
+                    "hMaxReusableSecs": 1800
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            观察上面配置中的结构契约：首先，主 <code>streamSettings</code> 和内嵌 <code>downloadSettings</code> 内的 <code>xhttpSettings.path</code> 必须与服务端 Xray 入站监听的 <code>path</code> 一致，否则服务端无法凭 Session UUID 将两条独立的 HTTP 流重新拼装为同一个会话。其次，上下行双方各自拥有独立的 <code>extra.xmux</code> 池，意味着你可以针对上行 CDN 限制并发防止触发 429 频控，同时给直连下行的 REALITY 开放多连接并发压榨满额物理带宽。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 服务端 Nginx 前置反代与排障清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当 XHTTP 并非直接暴露在 443 端口，而是藏在 Nginx / Caddy 之后进行域名共站时，如果未正确关闭缓冲机制，会导致上行数据包积压在内存里无法到达后端 Xray，从而出现连接秒断或网页卡死在 TLS 握手后的现象：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Nginx 透传 XHTTP（HTTP/2 明文或 Unix Socket 回源）关键指令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>location /api/v2/sync {
+    client_max_body_size 0;
+    grpc_set_header Host $host;
+    grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    grpc_read_timeout 3600s;
+    grpc_send_timeout 3600s;
+    # 若后端监听 Unix Domain Socket 的 HTTP/2 明文 (h2c)
+    grpc_pass unix:/dev/shm/xray_xhttp.sock;
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            为什么很多老教程用 <code>proxy_pass</code> 反代 XHTTP 失败，而使用 <code>grpc_pass</code> 却一次成功？因为 Nginx 的传统 <code>proxy_pass</code> 模块向前后端传输时默认降级成 HTTP/1.1，无法支持标准的双工流式请求体转发；而 <code>grpc_pass</code> 在 Nginx 底层本质上就是标准的 <strong>HTTP/2 无缓冲流式反代引擎</strong>，不仅能完美支持 XHTTP 的 <code>stream-up</code> 与 <code>stream-one</code>，还能彻底消灭缓冲卡顿（当然，若后端走原生 HTTP/1.1 则需使用 <code>proxy_request_buffering off;</code> 与 <code>proxy_buffering off;</code>）。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 XHTTP（SplitHTTP）常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：XHTTP（SplitHTTP）与传统的 WebSocket、gRPC 传输相比解决了什么痛点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">WebSocket 需要特殊的 Upgrade 握手头且特征显著，而 gRPC 的 application/grpc 内容类型与二进制帧头容易被部分防火墙或严苛 CDN 限速阻断。XHTTP 抛弃了长连接伪装，直接使用最普通的 HTTP GET 下载流搭配 HTTP POST 上传请求来传输代理数据，完全符合标准浏览器的 HTTP/2 与 HTTP/3（QUIC）多路复用行为模型。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：packet-up、stream-up 与 stream-one 三种工作模式应该如何选择？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当流量需要穿透缓存上传请求或不支持流式 POST 的严格 CDN（例如某些缓冲整个 POST Body 后才转发给源站的反向代理）时，必须选择 packet-up，它会把每个数据切片封装成独立的短 POST 请求；如果 CDN 或 Nginx 允许 HTTP/2 流式请求体（例如 Cloudflare），stream-up 能用单条长 POST 流显著降低 HTTP 请求次数与头部开销；而在直连 Reality 或 Nginx 支持全双工流透传时，stream-one 把上下行合并进同一条 POST 请求，延时最低但无法使用上下行分离。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么在 XHTTP 配置中设置 mode 为 auto 往往是最稳妥的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当客户端 xhttpSettings 中的 mode 保持默认的 auto 时，Xray-core 会依据传输外层自动协商最优模式：如果走 REALITY 或直连场景且无上下行分离，内核默认选择低延迟的 stream-one；如果检测到走常规 TLS 经由 CDN 反代或配置了 downloadSettings，则自动切换至兼容性更好的 packet-up 或 stream-up，免去了手动试错成本。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：XHTTP 中的 XMUX 连接池起什么作用？和 VLESS Mux.cool 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统 Mux.cool 在应用层把多个用户流塞进同一条底层连接，容易引发队头阻塞且与 Vision 流控冲突。XHTTP 的 XMUX 位于传输层 HTTP/2 或 HTTP/3 会话池维度，负责精确控制底层复用的 TCP/QUIC 连接数（maxConnections）、每条连接的最大并发流（maxConcurrency）、最大复用次数（cMaxReuseTimes）及生命周期（hMaxReusableSecs），既能复用连接降低握手 RTT，又允许随机化周期轮换连接对抗长连接流量统计。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：什么是 XHTTP 的上下行分离（downloadSettings）？有什么实战价值？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">上下行分离允许客户端将上行上传流量（POST）与下行下载流量（GET）发送到完全不同的 IP、端口、CDN 甚至不同的域名与传输协议。例如在 CDN 救援场景中，可以让上行轻量指令走直连或高稳定小带宽链路，而大流量的视频下行通过另一家高速 CDN 回源；甚至在极端非对称审查网络中绕过单边阻断或避免单条连接流量特征过于对称。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：使用 downloadSettings 上下行分离时，mode 有什么硬性限制？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">启用 downloadSettings 进行上下行拆路时，主配置中的 mode 绝对不能设为 stream-one。因为 stream-one 的语义本身就是把上行和下行全部绑定在单次双向流式 POST 请求内，物理上无法拆成两条独立的地址或连接。上下行分离必须搭配 packet-up 或 stream-up 使用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：使用 XHTTP 搭配 Nginx 反代时需要注意哪些核心配置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Nginx 默认会对上游返回开启 proxy_buffering，并限制客户端 POST 请求体大小（client_max_body_size）与超时断开。反代 XHTTP 时必须在 Nginx location 块中明确关闭 proxy_request_buffering off 与 proxy_buffering off，开启 grpc_pass 同等标准的 HTTP/2 透传或适当放大 client_max_body_size 与 proxy_read_timeout，否则 stream-up 和 GET 下载流会被 Nginx 缓存卡死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：XHTTP 能和 VLESS Reality 结合使用吗？效果如何？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以完美结合，这是 Xray-core 推荐的现代直连方案之一。搭配 REALITY 时可以使用 stream-one 走单流 HTTP/2 或结合 XMUX 做多连接分散，外层无需购买域名和配置证书，同时拥有标准的 HTTP/2 帧行为与 ALPN h2 特征；但需注意开启 XHTTP 后不再需要也不能同时填写 xtls-rprx-vision，flow 必须留空。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 Cloudflare 等按请求数计费或有限频的 CDN 上，packet-up 为什么容易触发 429 限流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">packet-up 模式将每个上行应用包拆分为独立的 POST 请求发送，在上传大文件或高频率视频通话时每秒会产生海量 HTTP POST 请求，极易触及 Cloudflare Workers 或免费版 CDN 的突发请求频率限制。此时应当把客户端模式切换为 stream-up，并通过 extra.xmux 调大单流复用周期与适当约束 maxConcurrency，把请求数压缩至极低水平。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：XHTTP 中的 extra.noGRPCHeader 参数在什么情况下需要开启？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">XHTTP 在 stream-up/stream-one 模式下为了实现纯二进制边界，默认行为与标准浏览器上传相似，但部分前端路径或服务端中间件会因为检查异常头部做出差异化转发。如果发现路径被中间防火墙针对 XHTTP 默认特征识别，可通过 extra 字段注入自定义 HTTP Headers、调整 scMaxEachPostBytes 分片上限以及开启随机路径 padding（xPaddingBytes）来打散包长轮廓。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="proxy-transport-raw-ws-grpc-httpupgrade-compare.html" class="text-cyan-400 hover:underline">RAW/WS/gRPC/HTTPUpgrade 传输横向对比 &rarr;</a>
+                            <a href="vless-reality-tls-fingerprint-handshake-guide.html" class="text-cyan-400 hover:underline">VLESS + REALITY 无证书防探测机制 &rarr;</a>
+                            <a href="v2rayn-multi-core-routing-xray-singbox-guide.html" class="text-cyan-400 hover:underline">v2rayN 中 Xray 与 sing-box 双内核协同 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

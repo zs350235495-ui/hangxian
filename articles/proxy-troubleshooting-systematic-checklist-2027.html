@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>跨境网络故障分层定位 SOP：按网卡路由、代理开关、DNS、TLS 与落地出口的 5 层排查树 - 航线引航</title>
+    <meta name="description" content="当代理突然断网、网页报错 ERR_CONNECTION_RESET 或某特定软件死活走不通时，别再盲目重启软件或乱改配置。本文给出一套工程级 5 层网络故障定位 SOP（L1 物理网卡与路由表、L2 代理监听与规则匹配、L3 Fake-IP 与 DNS 解析、L4 TLS 证书与 ALPN 握手、L5 落地出口与风控校验），并附全套排查命令与错误码对照表。">
+    <meta name="keywords" content="网络故障排查 SOP,代理断网排查,ERR_CONNECTION_RESET,DNS 污染排查,TLS 握手失败,系统代理残余,5 层排查树">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/proxy-troubleshooting-systematic-checklist-2027">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="跨境网络故障分层定位 SOP：按网卡路由、代理开关、DNS、TLS 与落地出口的 5 层排查树 - 航线引航">
+    <meta property="og:description" content="一份可打印对照执行的网络工程诊断 SOP：从网卡路由、端口监听到 DNS 投毒、TLS 指纹及落地出口风控，10 分钟精确定位任何跨境断联根因。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/proxy-troubleshooting-systematic-checklist-2027">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "跨境网络故障分层定位 SOP：按网卡路由、代理开关、DNS、TLS 与落地出口的 5 层排查树",
+      "description": "当代理突然断网、网页报错 ERR_CONNECTION_RESET 或某特定软件死活走不通时，别再盲目重启软件或乱改配置。本文给出一套工程级 5 层网络故障定位 SOP（L1 物理网卡与路由表、L2 代理监听与规则匹配、L3 Fake-IP 与 DNS 解析、L4 TLS 证书与 ALPN 握手、L5 落地出口与风控校验），并附全套排查命令与错误码对照表。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/proxy-troubleshooting-systematic-checklist-2027"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么关掉代理软件之后，电脑反而连国内网站和正常网页都打不开了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这几乎都是“系统代理残余（Orphaned System Proxy）”或异常退出的 TUN 网卡路由残留导致的。如果客户端在开启系统代理或 TUN 模式下被任务管理器强杀或系统蓝屏重启，Windows 注册表中的 ProxyEnable=1（指向 127.0.0.1:7897）或 macOS 网络设置中的 HTTP/HTTPS 代理依然存在，但本机代理端口已经停止监听，所有浏览器流量便会直接遭到拒绝连接。清理系统网络代理设置或重新打开再正常退出客户端即可立即恢复。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么按照 5 层排查树定位故障，比“测速一下不行就换节点”更有效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "实际故障中有超过一半的问题根本不在服务器节点身上，而是发生在本地 DNS 缓存污染（L3）、双栈 IPv6 抢跑（L1）、端口被占用冲突（L2）或者客户端系统时间不准导致 TLS 证书校验失败（L4）。如果不分层直接换节点，即便换十个节点问题依然存在；按从下往上的 5 层排查树逐一排除，通常两分钟内就能精准锁定卡点。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "遇到 ERR_PROXY_CONNECTION_FAILED 或 ECONNREFUSED 127.0.0.1:7897 错误应该查哪一层？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "直接定位到第 2 层（本地代理开关与端口监听）。这表示浏览器或终端环境变量确实把请求发给了本地回环端口，但该端口并没有正在监听的代理内核进程，或者客户端切换了默认端口号（例如从 7890 改到了 7897）。使用 ss/netstat/lsof 检查端口监听状态并与系统代理设置对齐即可解决。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么故障现象属于第 3 层（DNS 解析与 Fake-IP 缓存层）的问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "典型表现包括：在切换网络或重开客户端后，某几个特定域名突然报连接超时或指向奇怪的 198.18.x.x 地址却没有任何代理日志输出；或者修改了分流规则把某域名改为代理，但浏览器依然直连失败。这往往是因为浏览器自带的 DoH（DNS over HTTPS）绕过了客户端劫持，或者操作系统及浏览器本地缓存了早先被污染的 A 记录与过期的 Fake-IP 映射，清理浏览器与系统 DNS 缓存并关闭浏览器内置 DoH 即可恢复。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么有时网页弹出 NET::ERR_CERT_DATE_INVALID 或 x509 certificate has expired，其实是电脑本机问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是第 4 层（TLS 握手与系统时钟校验）的经典误区。TLS 证书有效期校验完全依赖终端当前系统的本地日期与时间。在双系统（Windows 与 Linux）切换、虚拟机休眠恢复或主板 CMOS 电池耗尽导致系统时钟偏移数小时或年份跳变时，所有合法网站的 HTTPS 证书都会被本地误判为未生效或已过期，同步 NTP 网络时间后即可消除。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在同时运行多个代理软件、企业 VPN（如 Cisco AnyConnect / WireGuard）或 Docker 时，L1/L2 层最容易产生什么冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "企业 VPN 和代理客户端的 TUN 模式都会在系统中创建虚拟网卡并试图修改默认路由表（0.0.0.0/0 或 0.0.0.0/1 + 128.0.0.0/1），两者抢占路由表会导致数据包在两个虚拟网卡间回环死锁或者全部被企业网关吞掉；同时部分安全软件或 Hyper-V/WSL2 会将某些高位本地端口保留（Excluded Port Ranges），导致代理内核绑定的 mixed-port 启动失败。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果 curl -v 走代理能正常返回 HTTP 200，但某特定桌面软件或 CLI 死活连不上，问题出在哪里？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "说明 L3–L5 远端链路完全正常，故障收敛在 L2 层的流量接入方式。许多独立桌面程序、游戏客户端或命令行工具默认不读取操作系统图形界面配置的“系统代理”（WinINET），必须开启内核级的 TUN 虚拟网卡模式接管全部底层套接字流量，或者在该软件自身设置与环境变量中显式配置代理端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "出现 TLS 握手失败（ERR_CONNECTION_RESET 或 EOF）时，如何快速判断是中转被阻断还是客户端配置错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以通过“本地直连测速 + 同节点换协议/换端口 + 客户端内核日志”三步判断。如果客户端日志显示代理连接节点入口本身就超时或被 Reset（i/o timeout / connection reset by peer），属于本地到服务端节点的物理链路或传输阻断（L4 隧道层）；如果客户端成功连上了节点，但远端目标回传了 403/429 或 Reset，则是节点落地出口与目标站点之间的风控问题（L5 落地层）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "排查网络故障时，如何快速确认到底有没有真正命中代理客户端的分流规则？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最直接的手段是打开代理客户端的实时连接监控面板（Connections / 日志视图），按目标域名搜索。如果你在浏览器访问了目标网址，监控日志里却完全没有任何记录，说明流量在 L1/L2 层就旁路漏出了（如浏览器开了内置安全 DNS 抢先直连、走了 IPv6 直连或未开 TUN 导致软件忽略系统代理）；如果日志显示 MATCH DIRECT，则说明是你的分流规则集漏配了该域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何确认是某次修改配置破坏了连通性，还是上游服务器本身已经失效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "采用“最小化隔离测试法”：在排查期间，临时切回一份最干净的默认配置或通过命令行 curl -x 指定单一已知健康节点请求 https://cp.cloudflare.com/generate_204。如果命令行直走该节点正常，就证明节点与服务端均完好，问题 100% 集中在本地规则、DNS 覆写或浏览器环境；如果多地宽带与手机 5G 均无法连通该节点，则可确认属于服务端线路或节点故障。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">故障排查方法论</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/30">系统排障 SOP · 10</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">标准流程：网卡路由 &rarr; 代理开关 &rarr; DNS &rarr; TLS &rarr; 落地出口</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        跨境网络故障分层定位 SOP：按网卡路由、代理开关、DNS、TLS 与落地出口的 5 层排查树
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        面对突然断网、网页报错 <code>ERR_CONNECTION_RESET</code> 或某款客户端死活连不上的状况，凭直觉盲目重装软件或乱切节点往往治标不治本。本文建立了一套自底向上的 5 层故障定位排查树，帮你按序剥离本地宿主机、代理内核、DNS、TLS 握手与远端出口的故障点。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 排查树总览 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 自底向上 5 层排查决策树全景图
+                        </h2>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>跨境网络故障 5 层分层定位树（必须严格从 L1 到 L5 顺序排雷）：
+
+[L1 物理网卡与系统路由层] ──&gt; 物理网是否通？是否与企业 VPN/WSL 抢路由？IPv6 是否抢跑？
+         │ (通过)
+         ▼
+[L2 本地代理开关与监听层] ──&gt; 端口是否在 LISTEN？系统代理是否残留？客户端日志有无流量进入？
+         │ (通过)
+         ▼
+[L3 DNS 与 Fake-IP 解析层] ──&gt; 是否开启了浏览器 DoH 旁路？是否命中过期 198.18.x.x 或污染 IP？
+         │ (通过)
+         ▼
+[L4 TLS 握手与协议隧道层] ──&gt; 系统时钟是否偏差？skip-cert-verify？代理入口是否超时或 Reset？
+         │ (通过)
+         ▼
+[L5 落地出口与目标风控层] ──&gt; 落地 IP 是否被拉黑返回 403/429？GeoIP 是否“送中”？WebRTC 是否泄漏？</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 分层排查详情 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 逐层排障动作与现场取证命令
+                        </h2>
+                        <div class="space-y-4">
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-cyan-300">L1 网卡与系统路由层：先确认“底层路通不通、有没有打架”</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    检查是否同时运行了公司内网 VPN（AnyConnect / WireGuard）或残留的虚拟机桥接路由抢占了默认网关。确认关闭一切代理后，直连国内网关（如 <code>223.5.5.5</code>）是否通畅；若本地有原生 IPv6 宽带，排查是否存在 AAAA 抢跑（详见 <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 泄漏修复指南</a>）。
+                                </p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-emerald-300">L2 本地代理开关与监听层：验证“流量有没有真正进到代理内核”</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    常见悲剧是软件闪退导致系统留下“死代理指向 127.0.0.1:7897”，造成全机断网。或者命令行工具根本不读系统代理（详见 <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">终端工具链路配置</a>）。请打开代理客户端的实时连接监控面板（Connections），观察触发请求时日志是否有条目刷新；同时检查端口监听状况：
+                                </p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed bg-[#070e22] p-3 rounded-lg border border-slate-800"><code># Windows 检查代理端口 7897 是否真有进程在监听：
+netstat -ano | findstr 7897
+# macOS / Linux 检查端口监听状态：
+lsof -i :7897 -P -n</code></pre>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-amber-300">L3 DNS 与 Fake-IP 缓存层：排查“域名解析错位”</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    如果浏览器的“安全 DNS（DoH）”处于开启状态，浏览器会自己悄悄解析出结果，彻底绕过代理客户端的域名分流和 Fake-IP 拦截；此外，重装或重启客户端后若浏览器仍缓存着上一次的 <code>198.18.x.x</code> Fake-IP 映射，也会导致局部站点一直超时。建议关闭浏览器自带 DoH，将域名解析统一交由代理内核管控，并定期刷新系统缓存（Windows 执行 <code>ipconfig /flushdns</code>）。
+                                </p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-rose-300">L4 TLS 握手与隧道传输层：区分“证书异常”与“隧道阻断”</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    遇到全网 HTTPS 报错“证书无效”时，首先检查电脑右下角系统时间与时区是否准确！若时间正常但连接具体节点超时或秒断，查看代理内核运行日志：若出现 <code>x509: certificate signed by unknown authority</code> 可能是公司内网强插审计证书或节点证书过期；若出现 <code>i/o timeout</code> 或 <code>EOF</code>，则是客户端到节点服务端的传输受阻，此时用 <a href="proxy-latency-testing-url-test-tcp-ping-flaws.html" class="text-cyan-400 hover:underline">curl -w 分段测速</a> 可立刻识别卡在建连阶段还是 TLS 握手阶段。
+                                </p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-slate-200">L5 落地出口与风控校验层：识别“通了但被对面拒绝”</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    到了这一层，网络隧道其实已经 100% 打通，问题在于落地出口 IP 与环境指纹的合规性：目标平台返回 HTTP 403/429、无限转圈人机验证或判定地区不匹配。检查该节点的 <a href="netflix-disney-youtube-geoip-detection-architecture.html" class="text-cyan-400 hover:underline">GeoIP 与 ASN 属性</a> 是否被污染，并核对浏览器 <a href="webrtc-ip-leak-canvas-timezone-isolation-guide.html" class="text-cyan-400 hover:underline">WebRTC 与时区环境一致性</a>。
+                                </p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 错误码速查表 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 高频错误码与故障分层速查对照表
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[620px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">报错信息 / 现象</th>
+                                        <th class="p-3 font-semibold">所属排查层级</th>
+                                        <th class="p-3 font-semibold">最可能根因与第一处置动作</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>ERR_PROXY_CONNECTION_FAILED</code></td>
+                                        <td class="p-3">L2 代理监听层</td>
+                                        <td class="p-3">系统代理开关未关闭但后台代理进程已退出，或监听端口号变更；清理系统代理配置</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">关代理后国内网站也全部打不开</td>
+                                        <td class="p-3">L1/L2 残余状态</td>
+                                        <td class="p-3">软件异常退出留下的注册表 ProxyEnable 残余或 TUN 虚拟网关路由未释放；重新开关一次正常退出</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>NET::ERR_CERT_DATE_INVALID</code></td>
+                                        <td class="p-3">L4 TLS 校验层</td>
+                                        <td class="p-3">本机系统时间错位，或所处内网部署了企业 HTTPS 审计防火墙中间证书</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">节点日志 <code>context deadline exceeded</code></td>
+                                        <td class="p-3">L4 隧道传输层</td>
+                                        <td class="p-3">本地到节点入口被丢包阻断，或节点服务端自身宕机/域名已过期；先直连端口测试</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-200">能打开首页但特定 AI/视频返回 403</td>
+                                        <td class="p-3">L5 落地风控层</td>
+                                        <td class="p-3">落地出口 IP 属于高并发数据中心 ASN 或触发地区隔离；切换至干净独立出口并对齐时区</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            养成先查看客户端日志与 <code>curl -v -x http://127.0.0.1:7897</code> 最小化取证的习惯，不仅能把 90% 的日常网络疑难杂症在几分钟内快速归因，也能在与团队运维或上游客服沟通时直接给出准确的层位证据，彻底告别盲目试错。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 跨境网络排障常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么关掉代理软件之后，电脑反而连国内网站和正常网页都打不开了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这几乎都是“系统代理残余（Orphaned System Proxy）”或异常退出的 TUN 网卡路由残留导致的。如果客户端在开启系统代理或 TUN 模式下被任务管理器强杀或系统蓝屏重启，Windows 注册表中的 ProxyEnable=1（指向 127.0.0.1:7897）或 macOS 网络设置中的 HTTP/HTTPS 代理依然存在，但本机代理端口已经停止监听，所有浏览器流量便会直接遭到拒绝连接。清理系统网络代理设置或重新打开再正常退出客户端即可立即恢复。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么按照 5 层排查树定位故障，比“测速一下不行就换节点”更有效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">实际故障中有超过一半的问题根本不在服务器节点身上，而是发生在本地 DNS 缓存污染（L3）、双栈 IPv6 抢跑（L1）、端口被占用冲突（L2）或者客户端系统时间不准导致 TLS 证书校验失败（L4）。如果不分层直接换节点，即便换十个节点问题依然存在；按从下往上的 5 层排查树逐一排除，通常两分钟内就能精准锁定卡点。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：遇到 ERR_PROXY_CONNECTION_FAILED 或 ECONNREFUSED 127.0.0.1:7897 错误应该查哪一层？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">直接定位到第 2 层（本地代理开关与端口监听）。这表示浏览器或终端环境变量确实把请求发给了本地回环端口，但该端口并没有正在监听的代理内核进程，或者客户端切换了默认端口号（例如从 7890 改到了 7897）。使用 ss/netstat/lsof 检查端口监听状态并与系统代理设置对齐即可解决。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：什么故障现象属于第 3 层（DNS 解析与 Fake-IP 缓存层）的问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">典型表现包括：在切换网络或重开客户端后，某几个特定域名突然报连接超时或指向奇怪的 198.18.x.x 地址却没有任何代理日志输出；或者修改了分流规则把某域名改为代理，但浏览器依然直连失败。这往往是因为浏览器自带的 DoH（DNS over HTTPS）绕过了客户端劫持，或者操作系统及浏览器本地缓存了早先被污染的 A 记录与过期的 Fake-IP 映射，清理浏览器与系统 DNS 缓存并关闭浏览器内置 DoH 即可恢复。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么有时网页弹出 NET::ERR_CERT_DATE_INVALID 或 x509 certificate has expired，其实是电脑本机问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是第 4 层（TLS 握手与系统时钟校验）的经典误区。TLS 证书有效期校验完全依赖终端当前系统的本地日期与时间。在双系统（Windows 与 Linux）切换、虚拟机休眠恢复或主板 CMOS 电池耗尽导致系统时钟偏移数小时或年份跳变时，所有合法网站的 HTTPS 证书都会被本地误判为未生效或已过期，同步 NTP 网络时间后即可消除。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在同时运行多个代理软件、企业 VPN（如 Cisco AnyConnect / WireGuard）或 Docker 时，L1/L2 层最容易产生什么冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">企业 VPN 和代理客户端的 TUN 模式都会在系统中创建虚拟网卡并试图修改默认路由表（0.0.0.0/0 或 0.0.0.0/1 + 128.0.0.0/1），两者抢占路由表会导致数据包在两个虚拟网卡间回环死锁或者全部被企业网关吞掉；同时部分安全软件或 Hyper-V/WSL2 会将某些高位本地端口保留（Excluded Port Ranges），导致代理内核绑定的 mixed-port 启动失败。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如果 curl -v 走代理能正常返回 HTTP 200，但某特定桌面软件或 CLI 死活连不上，问题出在哪里？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">说明 L3–L5 远端链路完全正常，故障收敛在 L2 层的流量接入方式。许多独立桌面程序、游戏客户端或命令行工具默认不读取操作系统图形界面配置的“系统代理”（WinINET），必须开启内核级的 TUN 虚拟网卡模式接管全部底层套接字流量，或者在该软件自身设置与环境变量中显式配置代理端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：出现 TLS 握手失败（ERR_CONNECTION_RESET 或 EOF）时，如何快速判断是中转被阻断还是客户端配置错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以通过“本地直连测速 + 同节点换协议/换端口 + 客户端内核日志”三步判断。如果客户端日志显示代理连接节点入口本身就超时或被 Reset（i/o timeout / connection reset by peer），属于本地到服务端节点的物理链路或传输阻断（L4 隧道层）；如果客户端成功连上了节点，但远端目标回传了 403/429 或 Reset，则是节点落地出口与目标站点之间的风控问题（L5 落地层）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：排查网络故障时，如何快速确认到底有没有真正命中代理客户端的分流规则？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最直接的手段是打开代理客户端的实时连接监控面板（Connections / 日志视图），按目标域名搜索。如果你在浏览器访问了目标网址，监控日志里却完全没有任何记录，说明流量在 L1/L2 层就旁路漏出了（如浏览器开了内置安全 DNS 抢先直连、走了 IPv6 直连或未开 TUN 导致软件忽略系统代理）；如果日志显示 MATCH DIRECT，则说明是你的分流规则集漏配了该域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何确认是某次修改配置破坏了连通性，还是上游服务器本身已经失效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">采用“最小化隔离测试法”：在排查期间，临时切回一份最干净的默认配置或通过命令行 curl -x 指定单一已知健康节点请求 https://cp.cloudflare.com/generate_204。如果命令行直走该节点正常，就证明节点与服务端均完好，问题 100% 集中在本地规则、DNS 覆写或浏览器环境；如果多地宽带与手机 5G 均无法连通该节点，则可确认属于服务端线路或节点故障。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="proxy-latency-testing-url-test-tcp-ping-flaws.html" class="text-cyan-400 hover:underline">curl -w 分段耗时定位与真连接测速原理 &rarr;</a>
+                            <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 双栈代理泄漏修复专题 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端配置与出海避坑全手册 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

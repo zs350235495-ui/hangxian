@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>单臂旁路由组网规范：DHCP Option 3/6 分发、非对称路由丢包与 LAN Masquerade 工程排查 - 航线引航</title>
+    <meta name="description" content="系统梳理单臂旁路由（旁路网关）在局域网中的三层工作机制，深入讲解 DHCP Option 3 与 Option 6 下发规范、非对称路由引发的 TCP 状态机丢包、LAN 口动态伪装（Masquerade）权衡与 ICMP 重定向控制。">
+    <meta name="keywords" content="单臂旁路由,旁路网关组网,DHCP Option 3 Option 6,非对称路由丢包,LAN Masquerade,ICMP 重定向">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/side-router-single-arm-gateway-arp-dhcp-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="单臂旁路由组网规范：DHCP Option 3/6 分发、非对称路由丢包与 LAN Masquerade 工程排查 - 航线引航">
+    <meta property="og:description" content="解析单臂旁路由组网中的网关与 DNS 下发、非对称路径排查、Masquerade 开关取舍及旁路由故障逃生方案。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/side-router-single-arm-gateway-arp-dhcp-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "单臂旁路由组网规范：DHCP Option 3/6 分发、非对称路由丢包与 LAN Masquerade 工程排查",
+      "description": "系统梳理单臂旁路由（旁路网关）在局域网中的三层工作机制，深入讲解 DHCP Option 3 与 Option 6 下发规范、非对称路由引发的 TCP 状态机丢包、LAN 口动态伪装（Masquerade）权衡与 ICMP 重定向控制。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/side-router-single-arm-gateway-arp-dhcp-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "单臂旁路由（旁路网关）到底改变了数据包在局域网内的什么流向？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在标准路由模式中，终端把默认网关和 DNS 都指向主路由。单臂旁路由本身作为一台同网段主机接入交换机或主路由 LAN 口，不接管物理拨号；通过修改 DHCP 下发或终端手动静态配置，将特定设备的默认网关（Option 3）和 DNS（Option 6）改为旁路由 IP，从而迫使去往外网的数据帧先经由旁路由做透明代理与规则筛选，再由旁路由交给主路由出公网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么国内直连网页经常在旁路由场景下出现卡死、打不开或只加载一半？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见的元凶是非对称路由（Asymmetric Routing）引起的内核状态防火墙丢包。当直连请求由客户端发往旁路由、再由旁路由转发给主路由出公网时，外网返回的回程包抵达主路由。由于客户端与主路由同处一个二层子网，主路由发现目标 IP 在本地 LAN 网段，便直接通过 ARP 将回程包绕过旁路由直接送给客户端。旁路由的 Netfilter 只见去包不见回包，一旦启用了无效状态（INVALID）拦截或依赖完整流状态，后续报文就会被旁路由丢弃。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在旁路由 LAN 口开启 IP 动态伪装（Masquerade）虽然能解决断流，它有什么副作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启 LAN 口 Masquerade 会把所有经由旁路由转发给主路由的报文源 IP 统一替换为旁路由自己的 IP。这样主路由回包一定经过旁路由，彻底消除非对称路径。但代价是主路由的流量统计、设备限速、DHCP 绑定识别与端口监控中全部客户端都会消失，所有流量都显示为来自旁路由一台机器，且会额外增加一次 LAN 侧 NAT 表项开销。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何实现不开启旁路由 Masquerade，又能避免非对称路由导致的直连丢包？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "核心思路有两条：第一是在旁路由侧关闭严格状态防火墙的无效连接拦截（或者不让直连流量进入主路由再受状态限制，例如将旁路由防火墙对 LAN 区域的 INVALID 包放行或关闭 SYN-flood 类严检）；第二是在旁路由或主路由上对国内直连流量采用更干净的二层直通或合理设置双路由（如主路由仅做纯透传转发而不做激进的同网段隔离），同时关闭旁路由的 ICMP 重定向以防网关跳转混乱。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "DHCP Option 3 与 Option 6 分别控制什么，能不能只改 Option 6 不改 Option 3？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DHCP Option 3 用于下发默认网关地址（Router），Option 6 用于下发 DNS 服务器地址。如果只改 Option 6 指向旁路由而不改 Option 3，终端确实会把 DNS 查询发给旁路由，但拿回真实 IP 后的 TCP/UDP 数据包依然直接发往主路由而不经过旁路由，因此无法完成透明代理（除非旁路由同时启用极窄的静态路由注入或与 Fake-IP 结合且主路由把 Fake-IP 网段指回旁路由）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么主路由和旁路由都开启了 DHCP 服务会导致局域网设备频繁断网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "同一个二层广播域内存在两台未协调的 DHCP 服务器时，客户端发出的 DHCP Discover 广播会同时收到两个 Offer 响应，终端通常会随机采纳先到达的一份租约。如果两台设备分发的网关、掩码或地址池相互重叠，不仅会引起 IP 地址冲突，还会导致设备在不同租期续约时网关在主路由与旁路由之间反复横跳。因此同一子网通常只应保留一个活跃 DHCP 服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是旁路由的“ICMP Redirect（重定向）”现象，为什么建议关闭？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当旁路由收到客户端发往公网的直连数据包，而它自己的默认网关又是同一网段的主路由时，旁路由内核发现“源主机和下一跳网关在同一子网”，便会按 RFC 规范向客户端发送一条 ICMP Type 5 Redirect 报文，通知客户端“以后发往该目标 IP 请直接找主路由，别绕我”。如果客户端接收了这条重定向，后续需要被代理检测或切换规则的流量就会直接绕开旁路由。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "当旁路由宕机或维护重启时，如何让只使用主路由的普通终端不受影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最稳妥的工程实践是主路由维持默认 DHCP 下发（网关和 DNS 仍指向主路由自己），然后利用 dnsmasq 的 MAC 地址标签（tag）机制，仅对需要代理的特定终端下发指向旁路由的 Option 3/6；或者干脆让需要代理的设备采用手动静态配置网关。这样即便旁路由完全离线，家里电视、智能家居和普通手机仍可无缝通过主路由正常联网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在单臂旁路由环境下，IPv6 的网关与 DNS 分发为什么经常不受 DHCP Option 控制？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 IPv6 主要依赖路由器通告（ICMPv6 RA，Router Advertisement）来宣告默认网关（路由器寿命 Router Lifetime）和无状态地址自动配置（SLAAC），而不是依赖 IPv4 的 DHCP Option 3。如果主路由开启了 IPv6 RA 通告且优先级高于旁路由，局域网设备就会直接通过主路由走 IPv6 流量而完全绕开旁路由。要接管 IPv6，必须关闭主路由 RA 或在旁路由上配置更高优先级的 RA 与 DHCPv6 DNS 通告。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "单臂旁路由仅有一个千兆网口，跑大流量代理时网口带宽会减半吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为千兆以太网工作在全双工（Full-Duplex）模式下，发送和接收通道各自独立拥有 1Gbps 带宽。但单臂旁路由的流量路径是“客户端 → 旁路由 → 主路由”，这意味着同一份入站/出站流量需要两次经过旁路由的单根网线（一进一出）。当纯下行下载达到 1Gbps 时，实际上占满了旁路由网口的 1Gbps RX 接收和 1Gbps TX 发送，单向峰值仍接近千兆；但如果是上下行同时满载跑对等千兆，单网口物理吞吐就会在总带宽上形成竞争。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">家庭与办公组网</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">二三层网络拓扑 · 03</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：Single-Arm / DHCP / ICMP Redirect / NAT</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        单臂旁路由组网规范：DHCP Option 3/6 分发、非对称路由丢包与 LAN Masquerade 工程排查
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        在不改变原有主路由拨号与无线 Mesh 架构的前提下，“单臂旁路由”是家庭与小型工作室最灵活的透明分流拓扑。然而单网口旁挂同一子网的设计天然违背标准树形路由原则，若未妥善处理 DHCP 下发、ICMP 重定向与非对称路径，极易出现国内网站断流、微信图片加载卡顿或 IPv6 逃逸等问题。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：旁路由的本质是在同一广播域内制造受控绕行</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            把一台仅有一个可用网口的设备（如树莓派、N1 盒子、单网口 x86 虚拟机或 LXC 容器）插在主路由的 LAN 交换口上，把它的 LAN IP 设为同网段（例如主路由 <code>192.168.1.1</code>，旁路由 <code>192.168.1.2</code>），并把旁路由的默认网关指回 <code>192.168.1.1</code>——这就是标准的单臂旁路网关（One-Arm Side Router）。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            由于“客户端、旁路由、主路由”三者处于同一个二层 ARP 广播域内，任何一步包路径的对称性被打破，都会立刻暴露在防火墙状态表与客户端 TCP 栈中。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 非对称路由（Asymmetric Routing）与直连丢包成因
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当代理节点流经旁路由时，客户端连接的是旁路由上的代理套接字，代理再以旁路由作为源 IP 向主路由建连，路径完全对称。真正引发诡异故障的，恰恰是<strong>不需要走代理的国内直连流量</strong>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">单臂旁路由下的三角形非对称路径解剖（未开 LAN Masquerade）</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[出站请求路径]
+Client (192.168.1.100) --(SYN)--&gt; SideRouter (192.168.1.2) --(SYN)--&gt; MainRouter (192.168.1.1) --(WAN)--&gt; Target Server
+
+[回程响应路径]
+Target Server --(SYN-ACK)--&gt; MainRouter (192.168.1.1, 解开 NAT 发现目标 IP = 192.168.1.100)
+                                 |-- 主路由查询同网段 ARP 表直接投递:
+MainRouter (192.168.1.1) --(SYN-ACK)--&gt; Client (192.168.1.100)  [完全绕过了 SideRouter!]
+
+[后果]
+SideRouter 的 conntrack 只见过客户端发出的 SYN，从未见过服务器的 SYN-ACK；
+客户端发出后续 ACK 与 PSH 数据经 SideRouter 转发时，被防火墙状态表判定为 INVALID 或未完成握手而直接丢弃！</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            这解释了一个经典工程谜题：为什么很多新手部署旁路由后，访问境外网站飞快，访问国内视频网站或手机 App 却经常转圈甚至加载到一半中断。根本原因正是主路由“好心”走了最短二层直达路径回传响应包，导致旁路由的 Netfilter 状态跟踪器陷入单向盲区。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 DHCP Option 3 与 Option 6 的三种工程分发模式
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了让局域网设备主动把流量交给旁路由，必须在网络接入层通过 DHCP 下发 <strong>Option 3（默认网关）</strong> 与 <strong>Option 6（DNS 服务器）</strong>。不同家庭与工作室架构对应三种截然不同的分发策略：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[640px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">分发模式</th>
+                                        <th class="p-3 font-semibold">架构配置方式</th>
+                                        <th class="p-3 font-semibold">容灾能力与适用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">模式一：主路由关 DHCP，旁路由全网接管</td>
+                                        <td class="p-3">主路由关闭 DHCP，旁路由开启 DHCP 并下发 Option 3/6 为 <code>192.168.1.2</code></td>
+                                        <td class="p-3">配置最简单且全网设备自动生效；但旁路由宕机时全网断网，适合硬件稳固的纯软路由环境</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">模式二：主路由保 DHCP，按 MAC 标签精准指派</td>
+                                        <td class="p-3">主路由保留 DHCP，利用 dnsmasq 为指定 MAC 打标，单独向其下发 Option 3/6 为旁路由</td>
+                                        <td class="p-3">安全隔离度最高！旁路由重启时普通家电、电视、老人手机毫无感知，极力推荐生产使用</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">模式三：主路由全权负责，终端手动静态指定</td>
+                                        <td class="p-3">网络侧不做任何 DHCP 改动，仅在开发机或手机 Wi-Fi 详情中手动填入网关与 DNS</td>
+                                        <td class="p-3">零侵入、随时可切换回默认网关逃生；缺点是设备较多时手动维护略显繁琐</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">主路由 OpenWrt dnsmasq 按 MAC 定向分发旁路由网关示例（/etc/dnsmasq.conf）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 为特定工作站或测试机打上 sidegw 标签
+dhcp-host=aa:bb:cc:dd:ee:01,set:sidegw
+dhcp-host=aa:bb:cc:dd:ee:02,set:sidegw
+
+# 仅对带有 sidegw 标签的设备下发旁路由 IP 作为 Option 3 (网关) 与 Option 6 (DNS)
+dhcp-option=tag:sidegw,3,192.168.1.2
+dhcp-option=tag:sidegw,6,192.168.1.2</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 LAN 口动态伪装（Masquerade）取舍与 ICMP 重定向控制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在解决“非对称路由丢包”与“保留客户端真实源 IP”之间，存在一道明确的工程权衡：
+                        </p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div class="p-5 rounded-2xl bg-slate-900/60 border border-cyan-500/30 space-y-2">
+                                <h3 class="text-cyan-300 font-bold text-sm sm:text-base">方案 A：旁路由 LAN 口开启 Masquerade</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                                    在旁路由出口给经过的流量做一次源地址转换（SNAT），把源 IP 统一改为 <code>192.168.1.2</code>。主路由收到回包时以为目的地就是旁路由，必然乖乖把包送回旁路由，状态机完全闭合。
+                                </p>
+                                <p class="text-xs text-slate-400">
+                                    代价：主路由失去各终端真实 IP 视野，无法在主路由上按终端做 QoS 限速或流量审计。
+                                </p>
+                            </div>
+                            <div class="p-5 rounded-2xl bg-slate-900/60 border border-emerald-500/30 space-y-2">
+                                <h3 class="text-emerald-300 font-bold text-sm sm:text-base">方案 B：关闭 Masquerade + 放开无效状态与关重定向</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                                    在旁路由上关闭“丢弃无效数据包”（Drop invalid packets）并清除 LAN 区域严格的状态校验，同时禁止发送 ICMP 重定向。主路由可继续识别真实终端 IP。
+                                </p>
+                                <p class="text-xs text-slate-400">
+                                    代价：若主路由本身具备极严格的状态检查，主路由可能也会因为只见去包未见完整握手而拦截，需两边协同放宽或改用透明桥接/VLAN 隔离。
+                                </p>
+                            </div>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论选择方案 A 还是方案 B，单臂旁路由都<strong>强烈建议关闭内核的 ICMP Redirect 发送功能</strong>。否则旁路由内核会持续向局域网客户端广播“下一跳主路由更近”，诱使桌面操作系统动态修改本地路由缓存，造成分流策略时灵时不灵：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 写入旁路由 /etc/sysctl.conf 彻底禁用同网段 ICMP 重定向通告
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.br-lan.send_redirects = 0
+# 同步关闭接收重定向，确保自身路由表不被干扰
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 旁路由高发隐患排查清单：VLAN 隔离、IPv6 RA 与断电逃生
+                        </h2>
+                        <ul class="list-disc pl-5 space-y-2.5 text-sm text-slate-300">
+                            <li><strong>利用 VLAN 彻底消灭三角形非对称路由：</strong>如果你有支持 802.1Q VLAN 的交换机或主路由，最佳工业方案是把旁路由划分为单独接口子网（例如旁路由互联段 <code>192.168.10.0/24</code>，客户端段 <code>192.168.1.0/24</code>）。这样主路由回包时因为目标不在同一二层域，必然严格按路由表原路退回旁路由，既不用开 Masquerade 又能保留全部真实源 IP。</li>
+                            <li><strong>阻止主路由 IPv6 RA 绕过旁路由：</strong>IPv6 没有 DHCP Option 3，客户端默认网关由路由器通告（ICMPv6 RA）决定。如果主路由对局域网发送高优先级 RA，终端的 IPv6 流量会直接无视旁路由走主路由直连出站，导致双栈网页策略失效。排查方法是在客户端查看 IPv6 默认网关链路本地地址（<code>fe80::...</code>）的 MAC 归属是否确实为旁路由。</li>
+                            <li><strong>切勿把旁路由的默认网关也写成自己：</strong>新人在图形界面配置旁路由静态 IP 时，偶尔误将旁路由自己的网关留空或填入自己的 IP，导致旁路由出不去外网。务必核对旁路由的 Gateway 和上游引导 DNS 必须稳妥地指向主路由 IP（如 <code>192.168.1.1</code>）或可信直连上游。</li>
+                            <li><strong>ARP 缓存刷新与租约延迟：</strong>调整完 DHCP Option 后，客户端不会立刻丢弃旧租约。测试前应在终端执行网络重连或释放重取（例如 Windows 下使用 <code>ipconfig /renew</code>），并通过 <code>arp -a</code> 和路由表查询核对当前实际生效的默认下一跳。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 单臂旁路由常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：单臂旁路由（旁路网关）到底改变了数据包在局域网内的什么流向？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在标准路由模式中，终端把默认网关和 DNS 都指向主路由。单臂旁路由本身作为一台同网段主机接入交换机或主路由 LAN 口，不接管物理拨号；通过修改 DHCP 下发或终端手动静态配置，将特定设备的默认网关（Option 3）和 DNS（Option 6）改为旁路由 IP，从而迫使去往外网的数据帧先经由旁路由做透明代理与规则筛选，再由旁路由交给主路由出公网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么国内直连网页经常在旁路由场景下出现卡死、打不开或只加载一半？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见的元凶是非对称路由（Asymmetric Routing）引起的内核状态防火墙丢包。当直连请求由客户端发往旁路由、再由旁路由转发给主路由出公网时，外网返回的回程包抵达主路由。由于客户端与主路由同处一个二层子网，主路由发现目标 IP 在本地 LAN 网段，便直接通过 ARP 将回程包绕过旁路由直接送给客户端。旁路由的 Netfilter 只见去包不见回包，一旦启用了无效状态（INVALID）拦截或依赖完整流状态，后续报文就会被旁路由丢弃。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在旁路由 LAN 口开启 IP 动态伪装（Masquerade）虽然能解决断流，它有什么副作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启 LAN 口 Masquerade 会把所有经由旁路由转发给主路由的报文源 IP 统一替换为旁路由自己的 IP。这样主路由回包一定经过旁路由，彻底消除非对称路径。但代价是主路由的流量统计、设备限速、DHCP 绑定识别与端口监控中全部客户端都会消失，所有流量都显示为来自旁路由一台机器，且会额外增加一次 LAN 侧 NAT 表项开销。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如何实现不开启旁路由 Masquerade，又能避免非对称路由导致的直连丢包？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">核心思路有两条：第一是在旁路由侧关闭严格状态防火墙的无效连接拦截（或者不让直连流量进入主路由再受状态限制，例如将旁路由防火墙对 LAN 区域的 INVALID 包放行或关闭 SYN-flood 类严检）；第二是在旁路由或主路由上对国内直连流量采用更干净的二层直通或合理设置双路由（如主路由仅做纯透传转发而不做激进的同网段隔离），同时关闭旁路由的 ICMP 重定向以防网关跳转混乱。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：DHCP Option 3 与 Option 6 分别控制什么，能不能只改 Option 6 不改 Option 3？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DHCP Option 3 用于下发默认网关地址（Router），Option 6 用于下发 DNS 服务器地址。如果只改 Option 6 指向旁路由而不改 Option 3，终端确实会把 DNS 查询发给旁路由，但拿回真实 IP 后的 TCP/UDP 数据包依然直接发往主路由而不经过旁路由，因此无法完成透明代理（除非旁路由同时启用极窄的静态路由注入或与 Fake-IP 结合且主路由把 Fake-IP 网段指回旁路由）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么主路由和旁路由都开启了 DHCP 服务会导致局域网设备频繁断网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">同一个二层广播域内存在两台未协调的 DHCP 服务器时，客户端发出的 DHCP Discover 广播会同时收到两个 Offer 响应，终端通常会随机采纳先到达的一份租约。如果两台设备分发的网关、掩码或地址池相互重叠，不仅会引起 IP 地址冲突，还会导致设备在不同租期续约时网关在主路由与旁路由之间反复横跳。因此同一子网通常只应保留一个活跃 DHCP 服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：什么是旁路由的“ICMP Redirect（重定向）”现象，为什么建议关闭？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当旁路由收到客户端发往公网的直连数据包，而它自己的默认网关又是同一网段的主路由时，旁路由内核发现“源主机和下一跳网关在同一子网”，便会按 RFC 规范向客户端发送一条 ICMP Type 5 Redirect 报文，通知客户端“以后发往该目标 IP 请直接找主路由，别绕我”。如果客户端接收了这条重定向，后续需要被代理检测或切换规则的流量就会直接绕开旁路由。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：当旁路由宕机或维护重启时，如何让只使用主路由的普通终端不受影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最稳妥的工程实践是主路由维持默认 DHCP 下发（网关和 DNS 仍指向主路由自己），然后利用 dnsmasq 的 MAC 地址标签（tag）机制，仅对需要代理的特定终端下发指向旁路由的 Option 3/6；或者干脆让需要代理的设备采用手动静态配置网关。这样即便旁路由完全离线，家里电视、智能家居和普通手机仍可无缝通过主路由正常联网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在单臂旁路由环境下，IPv6 的网关与 DNS 分发为什么经常不受 DHCP Option 控制？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 IPv6 主要依赖路由器通告（ICMPv6 RA，Router Advertisement）来宣告默认网关（路由器寿命 Router Lifetime）和无状态地址自动配置（SLAAC），而不是依赖 IPv4 的 DHCP Option 3。如果主路由开启了 IPv6 RA 通告且优先级高于旁路由，局域网设备就会直接通过主路由走 IPv6 流量而完全绕开旁路由。要接管 IPv6，必须关闭主路由 RA 或在旁路由上配置更高优先级的 RA 与 DHCPv6 DNS 通告。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：单臂旁路由仅有一个千兆网口，跑大流量代理时网口带宽会减半吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为千兆以太网工作在全双工（Full-Duplex）模式下，发送和接收通道各自独立拥有 1Gbps 带宽。但单臂旁路由的流量路径是“客户端 → 旁路由 → 主路由”，这意味着同一份入站/出站流量需要两次经过旁路由的单根网线（一进一出）。当纯下行下载达到 1Gbps 时，实际上占满了旁路由网口的 1Gbps RX 接收和 1Gbps TX 发送，单向峰值仍接近千兆；但如果是上下行同时满载跑对等千兆，单网口物理吞吐就会在总带宽上形成竞争。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">OpenWrt fw4 nftables 透明劫持详解 &rarr;</a>
+                            <a href="adguard-home-upstream-proxy-dns-split-guide.html" class="text-cyan-400 hover:underline">AdGuard Home 与代理前后置部署差异 &rarr;</a>
+                            <a href="../speedtest.html" class="text-emerald-400 hover:underline">晚高峰多专线实测数据看板 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

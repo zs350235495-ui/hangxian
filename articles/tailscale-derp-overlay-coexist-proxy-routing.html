@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tailscale/WireGuard 异地组网与科学代理共存指南：100.64.0.0/10 路由隔离、MagicDNS 与 Metric-0 冲突解决 - 航线引航</title>
+    <meta name="description" content="系统解决 Tailscale、ZeroTier、WireGuard 等 Overlay 异地虚拟局域网与透明代理/客户端 TUN 模式共存冲突：深入解析 100.64.0.0/10 网段路由抢占、MagicDNS（100.100.100.100）与 Fake-IP 冲突、Metric-0 接口隔离及 DERP 中继策略。">
+    <meta name="keywords" content="Tailscale 代理共存,100.64.0.0/10 路由冲突,MagicDNS Fake-IP,Metric 0 冲突,DERP 中继分流,WireGuard 透明代理">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/tailscale-derp-overlay-coexist-proxy-routing">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Tailscale/WireGuard 异地组网与科学代理共存指南：100.64.0.0/10 路由隔离、MagicDNS 与 Metric-0 冲突解决 - 航线引航">
+    <meta property="og:description" content="彻底梳理 Tailscale 异地组网与透明代理同时运行时的路由表抢占、MagicDNS 劫持与 DERP 流量策略。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/tailscale-derp-overlay-coexist-proxy-routing">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Tailscale/WireGuard 异地组网与科学代理共存指南：100.64.0.0/10 路由隔离、MagicDNS 与 Metric-0 冲突解决",
+      "description": "系统解决 Tailscale、ZeroTier、WireGuard 等 Overlay 异地虚拟局域网与透明代理/客户端 TUN 模式共存冲突：深入解析 100.64.0.0/10 网段路由抢占、MagicDNS（100.100.100.100）与 Fake-IP 冲突、Metric-0 接口隔离及 DERP 中继策略。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/tailscale-derp-overlay-coexist-proxy-routing"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么手机或电脑同时打开 Tailscale 与代理软件的 TUN 模式后，常常两者同时断网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在移动端（iOS/Android）上，操作系统同一时间通常只允许激活一个 VPN 接口句柄，因此无法同时拉起两个独立 App 的 TUN 虚拟网卡。在桌面端或 Linux 上虽然可以存在多个虚拟网卡（如 tailscale0 与 utun），但两者都在争夺默认路由或拦截 100.64.0.0/10（Tailscale 地址段）及 DNS，若未做好路由排除和 fwmark 避让，Tailscale 自己的控制信令或代理自己的出站包就会陷入相互吸包的死循环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是 100.64.0.0/10 网段，透明代理为什么绝不能把它当成普通公网流量劫持？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "100.64.0.0/10 是 RFC 6598 保留给运营商级 NAT（CGNAT）的共享地址空间，Tailscale 将其用于给所有组网节点分配虚拟内网 IP。在很多标准代理的私有地址绕过列表中，往往只写了 10.0.0.0/8、172.16.0.0/12 和 192.168.0.0/16，却漏掉了 100.64.0.0/10。结果访问家里 NAS 的 Tailscale IP 时，数据包被网关的 TPROXY 或 TUN 强行送给了境外机场节点，最终必然超时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Tailscale 的 MagicDNS（100.100.100.100）和代理软件的 Fake-IP 为什么会打架？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "MagicDNS 依赖于本地监听在 100.100.100.100:53 的内置解析器来翻译诸如 nas.tailnet-name.ts.net 等私有域名。如果代理核心开启了全局 DNS 劫持与 Fake-IP，所有去往 53 端口的查询都被拦截并送进代理自己的上游 DNS，而公共 DNS 根本不认识你的私有 ts.net 域名，或者代理给 ts.net 分配了一个 198.18.x.x 的假 IP。正确姿势是在代理 DNS 规则中将 *.ts.net 与 100.100.100.100 显式指定直连转交。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Linux 网关同时运行 Tailscale 与 Mihomo/sing-box，Metric 0 与策略路由 table 52 冲突怎么解？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Linux 下 Tailscale 会使用独立的 ip rule（通常指向 table 52）管理 100.64.0.0/10 与子网路由，并将自身加密 UDP 数据包打上特定 fwmark（例如 0x80000）。而透明代理的 TUN auto-route 或 nftables TPROXY 规则如果不识别该接口与标记，就会在路由查表或 PREROUTING 阶段干扰其报文。工程解法是在代理 TUN 的 route_exclude_address 中排除 100.64.0.0/10 和子网网段，并在 nftables 透明代理链头部按接口名 iifname / oifname tailscale0 与 fwmark 直接放行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 iOS 或 Android 手机上由于系统限制只能开一个 VPN，如何同时用 Tailscale 和代理上网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "iOS 与 Android 均不支持双 VPN App 并发，最优雅的解决思路有两种：第一是使用原生支持 WireGuard/Tailscale 协议出站的现代全能客户端（例如 sing-box 1.12+ 原生支持 tailscale endpoint，或者在 Mihomo/Shadowrocket/Surge 中导入对应的 WireGuard 配置并将 100.64.0.0/10 与 ts.net 路由至该出站）；第二是在家里路由器部署代理与 Tailscale Subnet Router（子网路由），手机端仅开其中之一或通过分流回源。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Tailscale 的 DERP 中继流量和控制面域名应该直连还是走代理？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Tailscale 控制平面（如 controlplane.tailscale.com、login.tailscale.com）以及海外公共 DERP 节点（端口通常为 HTTPS 443 与 STUN UDP 3478）在直连网络不佳或遭遇干扰时，可以通过代理加速控制面建立联系；但是，如果你自建了国内低延迟 DERP 中继服务器，或者希望两台都在国内宽带的设备之间建立直连 UDP 打洞（Direct Connection），则必须将 STUN 和自建 DERP 域名加入直连规则，否则穿透 IP 会变成机场落地 IP 导致无法国内直连打洞。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 Tailscale Exit Node（出口节点）后，如何防止与本地网关的透明代理形成嵌套套娃？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当你把家里装有透明代理的软路由设置为 Tailscale Exit Node 并从外面连接它时，外地手机把流量通过 Tailscale 隧道发给家里软路由的 tailscale0 网卡，软路由将其视为普通入站转发流量。如果软路由的 nftables/TUN 规则接管了来自 tailscale0 接口的流量，你的外地手机就能直接复用家里的透明代理规则科学上网。但切记不要在软路由再反向指认另一个 Tailscale 节点作默认网关，否则会造成双层嵌套超时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ZeroTier 虚拟局域网与透明代理共存时，需要注意哪些与 Tailscale 类似的坑？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ZeroTier 同样会创建一个虚拟网卡（如 zt...），通常使用自定义私网段（如 10.147.x.x 或 192.168.192.x）并且依赖 UDP 9993 端口进行根服务器通信与 P2P 打洞。在代理侧同样需要：一是在 nftables/TUN 中排除 ZeroTier 虚拟网段与 zt+ 接口本身；二是让 UDP 9993 端口通信及 ZeroTier 节点直连打洞数据包直出不进代理隧道，以免增加延迟或导致打洞失败。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 OpenWrt 路由器上运行 Tailscale 时，为什么常遇到系统防火墙阻止同网段内设备互访？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 的 firewall4 默认严格划分了 lan 和 wan 区域，而新创建的 tailscale0 虚拟网卡如果未分配到受信任的防火墙区域（或者未配置到 lan 的转发规则），所有从 tailscale0 进入试图访问内网 NAS 的数据包都会被默认 INPUT/FORWARD DROP 策略拦下。解决方法是在网络防火墙中新建包含 tailscale0 设备的区域，开启伪装（Masquerade）并允许其与 lan 区域双向转发。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何判断 Tailscale 节点之间当前是“直连打洞成功（direct）”还是“被迫走 DERP 中继（relay）”？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在终端或路由器 SSH 中运行 tailscale status 命令即可一目了然。如果对方节点行末尾显示 direct 且跟随了对方真实的公网 IP 和端口，说明 UDP 穿透已成功建立点对点直连，延迟最低且不受中继带宽限制；如果显示 relay 后跟城市代码（如 relay tok 或 relay hkg），则表示 UDP 打洞失败，流量正经过 DERP HTTPS 中继转发。此时应排查代理规则是否误劫持了 UDP 41641 端口或 STUN 探测流量。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">异地组网与兼容</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Overlay 路由共存 · 09</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：Tailscale / DERP / 100.64.0.0/10 / MagicDNS</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Tailscale/WireGuard 异地组网与科学代理共存指南：100.64.0.0/10 路由隔离、MagicDNS 与 Metric-0 冲突解决
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        把家里的 NAS、工作站和云服务器通过 Tailscale 或 WireGuard 组成安全内网后，一旦开启本地或网关上的透明代理，往往立刻遭遇内网节点失联、MagicDNS 解析出错甚至双双断网。本文拆解两类虚拟网络栈的底层冲突点，给出无冲突路由隔离方案。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">冲突本质：两套“全网流量抢占机制”在路由表和 DNS 53 端口正面相撞</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            无论是基于 WireGuard 的 Tailscale 还是透明代理核心（Mihomo / sing-box），它们本质上都在试图做同一件事：接管特定目标 IP 的路由表项、接管私有域名的 DNS 解析，并将虚拟网卡置于极高优先级（如 Metric 0 或高优先级 <code>ip rule</code>）。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            只要做到<strong>“地址空间明确切分 + 策略标记相互避让 + DNS 域名后缀按域转发”</strong>，两者完全可以在同一台路由器或桌面主机上稳定共生。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 路由争夺现场：100.64.0.0/10、table 52 与 Metric-0 优先级冲突
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            以 Linux 平台为例，执行 <code>ip rule show</code> 可以清晰看见冲突来源：Tailscale 默认使用表号 <code>52</code>（优先级大约在 <code>5210–5270</code>），并且通过自身加密套接字打上 fwmark（如 <code>0x80000</code>）逃避自己的出口劫持；而许多代理核心的 TUN <code>auto_route</code> 会在更靠前的位置插入一条把所有 <code>0.0.0.0/0</code> 吸进代理虚拟网卡的高优先级规则（或插入 Metric 为 0 的主路由）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Linux 策略路由优先级相撞示意图（ip rule show 抽象逻辑）</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>0:      from all lookup local
+5210:   from all fwmark 0x80000/0xff0000 lookup main   # Tailscale 加密外发包试图走主路由
+5230:   from all fwmark 0x80000/0xff0000 unreachable
+5250:   from all fwmark 0x80000/0xff0000 unreachable
+5270:   from all lookup 52                             # Tailscale table 52（含 100.64.0.0/10 与 Subnet）
+9000:   from all iif utun ...                          # 代理 TUN auto_route 若插在 5270 之前会直接截胡!
+# 危险情况：如果代理的 ip rule 优先级数值小于 5270（如 2000）且未排除 100.64.0.0/10，
+# 访问 100.x.x.x 会跳过 table 52 直接掉进代理 TUN 黑洞！</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 两大核心排雷：CGNAT 网段排除与 MagicDNS 协同
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[620px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">冲突环节</th>
+                                        <th class="p-3 font-semibold">故障表现</th>
+                                        <th class="p-3 font-semibold">精确隔离修复配置</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white"><code>100.64.0.0/10</code> 地址段</td>
+                                        <td class="p-3">能够 <code>ping</code> 通但 SSH/HTTP 进代理后超时，或代理面板显示连接去了境外节点</td>
+                                        <td class="p-3">在 nftables 绕过集、TUN <code>route_exclude_address</code> 与规则首行强制放行 <code>100.64.0.0/10</code> 与 <code>fd7a:115c:a1e0::/48</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">MagicDNS (<code>100.100.100.100</code>)</td>
+                                        <td class="p-3">访问 <code>nas.xxx.ts.net</code> 报错 NXDOMAIN 或被代理分配了 Fake-IP</td>
+                                        <td class="p-3">在代理 DNS 规则中将 <code>+.ts.net</code> 专指发往 <code>100.100.100.100</code>，并关闭 Fake-IP 对该后缀的映射</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Tailscale 虚拟网卡自身</td>
+                                        <td class="p-3">本机或路由器收发自 <code>tailscale0</code> 的流量在防火墙被误拦截</td>
+                                        <td class="p-3">在 TUN 排除接口列表加入 <code>tailscale0</code>；在 nftables 放行 <code>iifname "tailscale0"</code>（或按需放行内网）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Windows Metric 0 抢占</td>
+                                        <td class="p-3">Windows 客户端下代理与 Tailscale 同时开，每次重启或休眠后其中一方断流</td>
+                                        <td class="p-3">在 Windows 客户端分别检查接口跃点数（InterfaceMetric），并在客户端配置中排除 <code>100.64.0.0/10</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 工程实战：Mihomo/sing-box 共存配置模板与原生 Endpoint 方案
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在独立进程双开模式下（例如 Linux 网关同时运行系统级 <code>tailscaled</code> 与代理核心），下面展示关键的排除与分流配置写法：
+                        </p>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                                <p class="text-xs font-semibold text-cyan-300 mb-2">Mihomo 共存关键排除配置（YAML）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>tun:
+  enable: true
+  route-exclude-address:
+    - 100.64.0.0/10
+    - fd7a:115c:a1e0::/48
+
+dns:
+  fake-ip-filter:
+    - "+.ts.net"
+    - "+.tailscale.com"
+  nameserver-policy:
+    "+.ts.net": 100.100.100.100
+
+rules:
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ts.net,DIRECT</code></pre>
+                            </div>
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                                <p class="text-xs font-semibold text-emerald-300 mb-2">sing-box 1.12+ 原生 Tailscale Endpoint 架构（JSON）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "endpoints": [
+    {
+      "type": "tailscale",
+      "tag": "ts-ep",
+      "state_directory": "/var/lib/sing-box/ts",
+      "hostname": "my-gateway",
+      "accept_routes": true
+    }
+  ],
+  "route": {
+    "rules": [
+      { "ip_cidr": ["100.64.0.0/10"], "outbound": "ts-ep" }
+    ]
+  }
+}</code></pre>
+                            </div>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            值得重点关注右侧的 <strong>sing-box 原生 Tailscale Endpoint 融合方案</strong>（sing-box 1.12 及更新版本支持）：它把 Tailscale 用户态协议栈直接内嵌进 sing-box 进程内部，彻底省去了第二个虚拟网卡接口的维护，甚至能在仅允许单个 VPN 槽位的 iOS / Android 移动端上实现“科学代理 + Tailscale 异地访问家里内网”同时在线！
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 DERP 中继与 UDP 打洞分流策略：避免“国内互联绕道海外”
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Tailscale 的通信分为三类流量：控制面信令（HTTPS 连往 <code>controlplane.tailscale.com</code>）、打洞 STUN 探测与点对点 WireGuard 加密 UDP 隧道（默认源/目的端口常用 <code>41641</code>）、以及打洞失败后的 DERP HTTPS 中继回退。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>控制平面可按需走代理：</strong>当你所在网络访问 Tailscale 官方登录认证服务器出现高丢包时，允许 <code>controlplane.tailscale.com</code> 与 <code>log.tailscale.io</code> 走代理出站可以显著加快上线认证速度。</li>
+                            <li><strong>UDP 41641 与自建国内 DERP 必须直连：</strong>两台位于中国大陆不同城市的设备若想建立端到端毫秒级 P2P 直连，Tailscale 的 STUN 探测与 UDP 41641 隧道绝不能被送进海外机场节点！如果把 UDP 41641 误送去日本/香港节点中继，不仅延迟暴增，对端看到的反射地址也会变成节点 IP，完全破坏本地打洞逻辑。</li>
+                            <li><strong>验证端口与进程排除：</strong>在 Linux 宿主机执行 <code>tailscale status</code> 查看是否稳定维持 <code>direct</code> 状态；若看到大量非预期的 <code>relay</code>，首先核对本地防火墙是否拦截了入站 UDP，以及代理规则是否误吞了端口 <code>41641</code> 与自建 DERP 地址。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 Tailscale 与透明代理共存常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么手机或电脑同时打开 Tailscale 与代理软件的 TUN 模式后，常常两者同时断网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在移动端（iOS/Android）上，操作系统同一时间通常只允许激活一个 VPN 接口句柄，因此无法同时拉起两个独立 App 的 TUN 虚拟网卡。在桌面端或 Linux 上虽然可以存在多个虚拟网卡（如 tailscale0 与 utun），但两者都在争夺默认路由或拦截 100.64.0.0/10（Tailscale 地址段）及 DNS，若未做好路由排除和 fwmark 避让，Tailscale 自己的控制信令或代理自己的出站包就会陷入相互吸包的死循环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：什么是 100.64.0.0/10 网段，透明代理为什么绝不能把它当成普通公网流量劫持？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">100.64.0.0/10 是 RFC 6598 保留给运营商级 NAT（CGNAT）的共享地址空间，Tailscale 将其用于给所有组网节点分配虚拟内网 IP。在很多标准代理的私有地址绕过列表中，往往只写了 10.0.0.0/8、172.16.0.0/12 和 192.168.0.0/16，却漏掉了 100.64.0.0/10。结果访问家里 NAS 的 Tailscale IP 时，数据包被网关的 TPROXY 或 TUN 强行送给了境外机场节点，最终必然超时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：Tailscale 的 MagicDNS（100.100.100.100）和代理软件的 Fake-IP 为什么会打架？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">MagicDNS 依赖于本地监听在 100.100.100.100:53 的内置解析器来翻译诸如 nas.tailnet-name.ts.net 等私有域名。如果代理核心开启了全局 DNS 劫持与 Fake-IP，所有去往 53 端口的查询都被拦截并送进代理自己的上游 DNS，而公共 DNS 根本不认识你的私有 ts.net 域名，或者代理给 ts.net 分配了一个 198.18.x.x 的假 IP。正确姿势是在代理 DNS 规则中将 *.ts.net 与 100.100.100.100 显式指定直连转交。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Linux 网关同时运行 Tailscale 与 Mihomo/sing-box，Metric 0 与策略路由 table 52 冲突怎么解？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Linux 下 Tailscale 会使用独立的 ip rule（通常指向 table 52）管理 100.64.0.0/10 与子网路由，并将自身加密 UDP 数据包打上特定 fwmark（例如 0x80000）。而透明代理的 TUN auto-route 或 nftables TPROXY 规则如果不识别该接口与标记，就会在路由查表或 PREROUTING 阶段干扰其报文。工程解法是在代理 TUN 的 route_exclude_address 中排除 100.64.0.0/10 和子网网段，并在 nftables 透明代理链头部按接口名 iifname / oifname tailscale0 与 fwmark 直接放行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 iOS 或 Android 手机上由于系统限制只能开一个 VPN，如何同时用 Tailscale 和代理上网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">iOS 与 Android 均不支持双 VPN App 并发，最优雅的解决思路有两种：第一是使用原生支持 WireGuard/Tailscale 协议出站的现代全能客户端（例如 sing-box 1.12+ 原生支持 tailscale endpoint，或者在 Mihomo/Shadowrocket/Surge 中导入对应的 WireGuard 配置并将 100.64.0.0/10 与 ts.net 路由至该出站）；第二是在家里路由器部署代理与 Tailscale Subnet Router（子网路由），手机端仅开其中之一或通过分流回源。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：Tailscale 的 DERP 中继流量和控制面域名应该直连还是走代理？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Tailscale 控制平面（如 controlplane.tailscale.com、login.tailscale.com）以及海外公共 DERP 节点（端口通常为 HTTPS 443 与 STUN UDP 3478）在直连网络不佳或遭遇干扰时，可以通过代理加速控制面建立联系；但是，如果你自建了国内低延迟 DERP 中继服务器，或者希望两台都在国内宽带的设备之间建立直连 UDP 打洞（Direct Connection），则必须将 STUN 和自建 DERP 域名加入直连规则，否则穿透 IP 会变成机场落地 IP 导致无法国内直连打洞。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：开启 Tailscale Exit Node（出口节点）后，如何防止与本地网关的透明代理形成嵌套套娃？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当你把家里装有透明代理的软路由设置为 Tailscale Exit Node 并从外面连接它时，外地手机把流量通过 Tailscale 隧道发给家里软路由的 tailscale0 网卡，软路由将其视为普通入站转发流量。如果软路由的 nftables/TUN 规则接管了来自 tailscale0 接口的流量，你的外地手机就能直接复用家里的透明代理规则科学上网。但切记不要在软路由再反向指认另一个 Tailscale 节点作默认网关，否则会造成双层嵌套超时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：ZeroTier 虚拟局域网与透明代理共存时，需要注意哪些与 Tailscale 类似的坑？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ZeroTier 同样会创建一个虚拟网卡（如 zt...），通常使用自定义私网段（如 10.147.x.x 或 192.168.192.x）并且依赖 UDP 9993 端口进行根服务器通信与 P2P 打洞。在代理侧同样需要：一是在 nftables/TUN 中排除 ZeroTier 虚拟网段与 zt+ 接口本身；二是让 UDP 9993 端口通信及 ZeroTier 节点直连打洞数据包直出不进代理隧道，以免增加延迟或导致打洞失败。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 OpenWrt 路由器上运行 Tailscale 时，为什么常遇到系统防火墙阻止同网段内设备互访？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 的 firewall4 默认严格划分了 lan 和 wan 区域，而新创建的 tailscale0 虚拟网卡如果未分配到受信任的防火墙区域（或者未配置到 lan 的转发规则），所有从 tailscale0 进入试图访问内网 NAS 的数据包都会被默认 INPUT/FORWARD DROP 策略拦下。解决方法是在网络防火墙中新建包含 tailscale0 设备的区域，开启伪装（Masquerade）并允许其与 lan 区域双向转发。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何判断 Tailscale 节点之间当前是“直连打洞成功（direct）”还是“被迫走 DERP 中继（relay）”？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在终端或路由器 SSH 中运行 tailscale status 命令即可一目了然。如果对方节点行末尾显示 direct 且跟随了对方真实的公网 IP 和端口，说明 UDP 穿透已成功建立点对点直连，延迟最低且不受中继带宽限制；如果显示 relay 后跟城市代码（如 relay tok 或 relay hkg），则表示 UDP 打洞失败，流量正经过 DERP HTTPS 中继转发。此时应排查代理规则是否误劫持了 UDP 41641 端口或 STUN 探测流量。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="wireguard-vs-amneziawg-obfuscation-guide.html" class="text-cyan-400 hover:underline">WireGuard 与 AmneziaWG 隧道详解 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">Linux 无头网关运行 sing-box 指南 &rarr;</a>
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-emerald-400 hover:underline">单臂旁路由组网规范与排障 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

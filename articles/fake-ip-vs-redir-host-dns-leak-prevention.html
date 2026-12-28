@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fake-IP（198.18.0.0/16）与 Redir-Host 机制深解：DNS 污染防御机理、延迟差异与全链路 DNS 泄漏排查 - 航线引航</title>
+    <meta name="description" content="深度对比代理内核两大 DNS 运行模式：Fake-IP（RFC 2544 保留网段 198.18.0.0/16）与 Redir-Host 的报文交互时序、DNS 污染免疫原理、fake-ip-filter 豁免清单设计，以及覆盖 WebRTC/IPv6/浏览器 DoH 的全链路 DNS 泄漏排查方案。">
+    <meta name="keywords" content="Fake-IP vs Redir-Host,198.18.0.0/16,DNS 污染防御,DNS 泄漏排查,fake-ip-filter,no-resolve,sing-box fakeip">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/fake-ip-vs-redir-host-dns-leak-prevention">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Fake-IP（198.18.0.0/16）与 Redir-Host 机制深解：DNS 污染防御机理、延迟差异与全链路 DNS 泄漏排查 - 航线引航">
+    <meta property="og:description" content="彻底搞懂代理内核中 Fake-IP 与 Redir-Host 的底层时序差别、如何借 Fake-IP 彻底杜绝本地 DNS 泄漏以及完整排障步骤。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/fake-ip-vs-redir-host-dns-leak-prevention">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Fake-IP（198.18.0.0/16）与 Redir-Host 机制深解：DNS 污染防御机理、延迟差异与全链路 DNS 泄漏排查",
+      "description": "深度对比代理内核两大 DNS 运行模式：Fake-IP（RFC 2544 保留网段 198.18.0.0/16）与 Redir-Host 的报文交互时序、DNS 污染免疫原理、fake-ip-filter 豁免清单设计，以及覆盖 WebRTC/IPv6/浏览器 DoH 的全链路 DNS 泄漏排查方案。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/fake-ip-vs-redir-host-dns-leak-prevention"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 Fake-IP 普遍选择 198.18.0.0/16 这个特定 IP 段？会不会和真实公网或局域网冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "198.18.0.0/15（包含 198.18.0.0/16 与 198.19.0.0/16）是 IANA 根据 RFC 2544 专门保留给“网络设备基准测试（Benchmarking）”的专用地址段。它既不会出现在任何合法公网路由中，也不同于 192.168.0.0/16、10.0.0.0/8 等常见的企业局域网私有段，因此极其适合在本地 TUN/透明网关中充当安全、无冲突的虚拟占位 IP 池（可提供超过 65000 个独立映射地址）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Fake-IP 在减少首次网页打开延迟和防止 DNS 泄漏方面究竟是怎么做到的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在传统 Redir-Host 模式下，当应用程序访问一个网站时，客户端必须先在本地等待上游 DNS 服务器（哪怕是加密 DoH）耗费数十毫秒解析出真实 IP 才能向下一步发起 TCP 建连，且如果本地路由包含 IP 规则还会强行消耗本地解析额度导致潜在泄漏。而在 Fake-IP 模式下，内核在收到域名查询的瞬间几乎零延迟直接返回一个内存映射的 198.18.x.x 假地址，应用立刻向该地址发起连接；内核通过虚拟网卡截获发往 198.18.x.x 的数据包，瞬间反查出原始域名并直接打包域名送往远端代理服务器完成零污染解析。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "既然 Fake-IP 速度更快又防泄漏，为什么还有很多高级用户坚持使用 Redir-Host？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Fake-IP 存在两个天然工程副作用：第一，如果本地计算机或手机重启后代理软件暂未就绪，而浏览器、操作系统 DNS 缓存或应用内部还保留着旧的 198.18.x.x 地址，就会出现短暂断网直到 TTL 过期或强制刷新缓存；第二，部分特殊软件（如微信 VoIP、局域网投屏、P2P 游戏联机 STUN、以及在终端里直接用 ping/dig 验证真实 IP 的运维调试）拿到假 IP 后会出现协议错误或校验失灵。因此部分追求纯净真实 IP 状态的开发者或旁路由仍偏好 Redir-Host 配合加密 DoH 与 Sniffer 嗅探。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 Fake-IP 时，规则集中的 IP 规则（如 GEOIP,CN）还能生效吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是一个非常容易踩坑的地方。由于应用拿到的目标 IP 是 198.18.x.x 假地址，当内核反查还原出域名后，若前面的域名规则（如 GEOSITE 或 DOMAIN-SUFFIX）全部未命中，而后面紧跟一条没有加 no-resolve 的 GEOIP,CN 规则，内核为了判断这个域名到底是不是国内 IP，就被迫在本地先发一次真实的 DNS 查询！如果此时你的本地 DNS 配置不当，就会触发本地污染或 DNS 泄漏。正确做法是在 Fake-IP 模式下尽量依赖精确的域名规则，并在可信国内 DNS 分流和 IP 规则后合理标注 no-resolve。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "fake-ip-filter 豁免列表里最应该优先加入哪些类型的域名？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "所有在协议层需要知道对方真实公网或局域网 IP、或者对系统级连接状态敏感的服务都必须写入 fake-ip-filter，使其返回真实解析结果而非 198.18.x.x。核心清单包括：本地局域网域名（*.lan、*.local）、NTP 时间同步服务器（time.*.com、ntp.*.com）、游戏联机 STUN 穿透服务（*.stun.*.*、Nintendo/Xbox/PSN 联机域名）、微软网络连接状态检测（dns.msftncsi.com）以及国内即时通讯语音媒体节点。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在浏览器的安全设置中开启“安全 DNS（DoH）”反而会导致代理软件分流失效和 DNS 泄漏？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Chrome、Edge 或 Firefox 内置的浏览器级 DoH 会把 DNS 查询封装在发往指定 DoH 提供商（例如 Cloudflare 1.1.1.1 或 Google 8.8.8.8）的加密 HTTPS 443 端口流量里，完全绕过了操作系统底层 DNS 接口与代理软件的 UDP 53 端口 hijack 劫持。这不仅让代理内核拿不到原始请求域名（只能看到向外部 IP 发起的 443 连接），还会让国内网站被海外 DoH 解析到境外 CDN 节点，或者反之把敏感查询直接泄露给本地设置的直连 DoH。使用系统级代理或 TUN 时，强烈建议关闭浏览器自带的 DoH 开关。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何理解代理配置中 nameserver、fallback 与 default-nameserver 的防泄漏分工？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "default-nameserver 仅用于解析 nameserver 与 fallback 中填写的 DoH/DoT 服务器自身域名（如 dns.alidns.com），因此必须填写纯 IP 地址；在 Redir-Host 架构下，nameserver 通常配置国内高速加密 DNS 负责快速解析国内站点，而 fallback 配置境外加密 DoH/DoT 并配合 fallback-filter（如 geoip: true）把解析结果落在中国大陆之外的域名二次交由境外通道解析，或更现代地利用 nameserver-policy 按域名直接切分解析出口，从源头彻底隔绝境外域名发往境内 DNS。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启了代理且配置了 Fake-IP，在线泄漏检测网站却依然测出了本地运营商的 DNS 地址？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见的四大真凶是：第一，操作系统或路由器向设备下发了原生 IPv6 DNS（如运营商 240e/2408 段的 DNS），而代理配置里仅劫持了 IPv4 53 端口或关闭了 IPv6 代理，导致检测网站通过 IPv6 通道直接回连运营商 DNS；第二，浏览器开启了独立内置 DoH；第三，Windows 多网卡环境下未开启 strict-route，导致系统向物理网卡并行的非 TUN 接口并发发送 DNS 查询；第四，配置里错误使用了普通 UDP 53 或国内 DNS 作为最终 fallback 兜底。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "WebRTC 在 DNS 泄漏与真实 IP 暴露中扮演什么角色？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "WebRTC（网页实时通信）允许浏览器脚本跳过常规 HTTP 代理，直接通过 UDP STUN/ICE 协议向外部 STUN 服务器探测本机内网 IP 与真实物理公网出口 IP。即便你的 HTTP 与 DNS 链路做到滴水不漏，只要未使用全局支持 UDP 转发的 TUN 接管或者未限制浏览器 WebRTC 策略，检测网站依然能通过 STUN 探测包直接暴露你本地的物理宽带公网 IP。应对方法是在开启支持 UDP 的 TUN 接管的同时，在浏览器设置将 WebRTC IP 处理策略限制为 disable_non_proxied_udp。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mihomo 和 sing-box 中，Fake-IP 映射表持久化（store-fake-ip / cache_file）有什么重要作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Fake-IP 本质上是一张动态自增分配的“虚拟 IP 与真实域名”双向映射字典。如果每次重启客户端或路由器都把这张字典清空重置，而浏览器或后台进程手里还缓存着重连前的 198.18.x.x 地址，一旦发包进来就会出现“查无此域名”或者串台错连到新分配的别的网站上。开启 store-fake-ip（Mihomo）或 experimental.cache_file.store_fakeip（sing-box）可以把映射表写入本地缓存数据库，哪怕进程重启也能秒级恢复映射关系，彻底消灭重启断流尴尬。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">DNS 引擎与泄漏防御</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">全链路防泄漏 · 020</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Fake-IP / Redir-Host / RFC 2544 / DNS Leak</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Fake-IP（198.18.0.0/16）与 Redir-Host 机制深解：DNS 污染防御机理、延迟差异与全链路 DNS 泄漏排查
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么同样一条海外节点，开启 Fake-IP 模式后首屏打开快如闪电、完全无视本地 DNS 污染，而在另一些局域网或游戏联机环境里却必须退回 Redir-Host？本篇将沿着每一次 DNS UDP 53 查询与 TCP 建连时序，彻底讲透两大解析范式的工程权衡，并给出一份覆盖 IPv6、DoH 与 WebRTC 的全链路 DNS 泄漏自检清单。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">核心痛点：三层虚拟网卡（TUN）为什么看不见域名？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            当你使用浏览器系统的 HTTP/SOCKS5 代理端口时，浏览器直接把原始域名字符串（例如 <code>www.google.com</code>）交给代理软件，因此内核天然知道域名并可以轻松送去远端解析。然而，一旦进入 <strong>TUN 虚拟网卡</strong> 或 <strong>路由器透明网关（TProxy）</strong>，情况就完全变了：操作系统内的绝大多数程序都是<strong>“先向 DNS 询问目标 IP，再用拿到的纯 IP 地址向三层网卡发起 TCP/UDP 连接”</strong>。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            为了在三层纯 IP 数据包抵达代理内核时，依然能准确辨别它究竟要访问哪个域名、并防止本机第一步查 DNS 时就遭遇明文投毒污染，现代代理内核演化出了两种截然不同的应答架构：<strong>Redir-Host</strong> 与 <strong>Fake-IP</strong>。
+                        </p>
+                    </div>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 时序拆解：Redir-Host vs Fake-IP（198.18.0.0/16）底层链路对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            两者的分水岭发生在应用发起请求的第 1 毫秒——当代理内核的内置 DNS 模块收到一条域名查询请求时，究竟是“老老实实去远端查出真 IP 再答复”，还是“先发个本地记账用的假 IP 骗过应用”：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[Redir-Host 交互时序]
+App 询问 example.com ─► 本地内核向上游 DoH/DoT 发起真实查询 (耗时 20~150ms)
+                     ◄─ 拿到真实 IP (93.184.216.34) ── 返回给 App
+App 连接 93.184.216.34 ─► 虚拟网卡接管 ─► 匹配 IP/域名映射或 Sniffer SNI ─► 路由出站
+
+[Fake-IP 交互时序]
+App 询问 example.com ─► 本地内核瞬间从 198.18.0.0/16 分配 198.18.0.105 并记账 (耗时 &lt; 0.1ms)
+                     ◄─ 立即返回假 IP 198.18.0.105 给 App
+App 连接 198.18.0.105 ─► 虚拟网卡接管 ─► 内核反查字典得出 example.com ─► 直接将域名打包送至远端节点解析出站</code></pre>
+                        </div>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">对比维度</th>
+                                        <th class="p-3 font-semibold">Fake-IP 模式（198.18.0.0/16）</th>
+                                        <th class="p-3 font-semibold">Redir-Host 模式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">本地首包 DNS 延迟</td>
+                                        <td class="p-3 text-emerald-400">极低（微秒级内存分配响应，零网络往返等待）</td>
+                                        <td class="p-3 text-amber-300">较高（需等待本地/远端 DoH 完成真实解析后才放行建连）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">DNS 污染与泄漏防御</td>
+                                        <td class="p-3 text-emerald-400">极强（代理流量全程不发生本地真实解析，远端服务器直查最干净结果）</td>
+                                        <td class="p-3">强依赖干净的上游加密 DoH/DoT 与精细的 <code>nameserver-policy</code> 分流</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">CDN 就近调度精准度</td>
+                                        <td class="p-3">境外服务极准（由落地节点直接就近解析），但国内直连必须确保分流正确</td>
+                                        <td class="p-3">国内与全局依赖本地解析器位置，容易出现代理节点跨区拉取海外老旧缓存 IP</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">软件/系统兼容副作用</td>
+                                        <td class="p-3">重启若未开启映射持久化易因残留系统缓存断流；STUN/内网设备需豁免</td>
+                                        <td class="p-3 text-emerald-400">应用拿到的永远是真实物理 IP，旁路由关闭后无残留缓存污染</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            为什么 IANA 标准中的 <code>198.18.0.0/16</code> 被选作 Fake-IP 地址池？根据 RFC 2544 规范，<code>198.18.0.0/15</code> 专门保留给网络设备测试基准使用，绝对不会出现在互联网公共路由表中，也与家庭常用的 <code>192.168.x.x</code> 零交集。但在配置时务必同步打开 <code>store-fake-ip: true</code>（Mihomo）或 <code>experimental.cache_file.store_fakeip: true</code>（sing-box），这样重启内核后旧有浏览器标签页手里的假 IP 映射依然有效，不会白白断连。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 生产级防污染配置实战：fake-ip-filter 与 nameserver-policy 隔离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论是使用 Mihomo 还是 sing-box，单纯打开 Fake-IP 开关而不配置过滤清单（<code>fake-ip-filter</code>）与分流解析策略（<code>nameserver-policy</code>）是极易翻车的：一方面需要把敏感物理协议放回真实 IP 轨道，另一方面对于确认直连的国内站点则直接通过国内高速加密 DNS 返回真 IP，避免国内直连业务走一圈假 IP 映射绕弯：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo 零泄漏 Fake-IP + nameserver-policy 黄金防污染模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>dns:
+  enable: true
+  ipv6: false
+  listen: 0.0.0.0:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  # 严格豁免必须拿到真实物理 IP 的协议与本地域名
+  fake-ip-filter:
+    - "RULE-SET:cn-domain"
+    - "+.lan"
+    - "+.local"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "+.stun.*.*"
+    - "dns.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+  # 仅用于解析 DoH 主机名，必须为纯 IP
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  # 境外域名全部通过代理隧道查询远端可信 DoH，彻底隔绝境内本地 DNS
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+  nameserver-policy:
+    "rule-set:cn-domain":
+      - https://223.5.5.5/dns-query
+      - https://1.12.12.12/dns-query
+  nameserver:
+    - https://dns.google/dns-query#PROXY
+    - https://cloudflare-dns.com/dns-query#PROXY</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            仔细体会上面配置中的隔离逻辑：<code>proxy-server-nameserver</code> 专供内核解析机场节点域名自身，避免因代理未连上导致的死锁；<code>nameserver-policy</code> 把命中 <code>cn-domain</code> 的国内域名精准喂给阿里/腾讯的加密 DoH，同时配合 <code>fake-ip-filter</code> 中的 <code>RULE-SET:cn-domain</code> 让国内站点直接拿到最优本地 CDN 物理 IP；而所有未知与海外域名则落入主 <code>nameserver</code> 并强制附加 <code>#PROXY</code> 锚点穿出代理隧道（或直接靠 Fake-IP 在远端节点解析），<strong>境外请求自始至终不会接触境内运营商 53 端口半个字节</strong>。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 全链路 DNS 泄漏排查指南：消灭四大隐形逃逸通道
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            不少用户在客户端配置完加密 DNS 后，打开在线测试站点执行 DNS Leak Test，却依然在报告单里惊恐地看到本地宽带运营商的地区节点名称。想要做到 100% 干净的零泄漏，必须顺着以下四个隐蔽侧信道逐一查杀：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2.5 text-sm text-slate-300">
+                            <li><strong>1. IPv6 旁路逃逸（头号泄漏源）：</strong>国内三大运营商家庭宽带与 5G 现已广泛下发原生 IPv6 地址及 IPv6 DNS 服务器。如果你的代理机场节点仅支持 IPv4 出口，且你在客户端里没有启用 TUN 的 IPv6 接管或未拦截 IPv6 DNS，系统就会在 IPv4 被代理的同时，偷偷通过物理网卡向运营商 IPv6 DNS 发送 AAAA 与 A 记录解析。排障方法：若无纯正双栈代理节点支持，应在代理内核 DNS 中设定 <code>ipv6: false</code> 并由 TUN 阻断或接管外部 UDP/TCP 53 的 IPv6 报文，必要时关闭操作系统网卡的 IPv6 协议栈。</li>
+                            <li><strong>2. 浏览器自带“安全 DNS（DoH）”绕过：</strong>Chrome、Edge、Brave 与 Firefox 均默认或在引导中开启了内置加密 DoH 功能。开启后，浏览器不再向操作系统的 DNS Stub Resolver 提问，而是直接构建 HTTPS 请求连往预设外部 DoH（很多时候被默认设为本地可达的国内或国际公共 DoH），从而绕开客户端分流与域名识别，不仅破坏分流精准度，更可能将本应直连或代理的查询打乱。在专业代理客户端环境下，务必进入浏览器隐私设置彻底关闭“使用安全 DNS”。</li>
+                            <li><strong>3. 规则表中缺失 <code>no-resolve</code> 诱发提前解析：</strong>在规则集（<code>rules</code>）的前半段放域名规则、后半段放 <code>GEOIP,CN,DIRECT</code> 兜底时，忘记在 <code>GEOIP</code> 或 <code>IP-CIDR</code> 规则末尾加上 <code>no-resolve</code>。结果只要一个新域名的域名规则没命中，内核就立刻为了算它是不是中国 IP 而在本地提前发起 DNS 请求。结合上面的防泄漏解析策略与严格附加 <code>no-resolve</code>，能彻底堵住这一漏洞。</li>
+                            <li><strong>4. WebRTC 跨过代理直连探测真实出口：</strong>虽然严格来说属于 IP 泄漏而非单纯 DNS 泄漏，但在安全检测时常一并出现。浏览器加载 WebRTC API 时会绕过 HTTP/SOCKS5 端口直接向外部 STUN 服务器发包从而暴露本地物理宽带 IP。彻底关闭隐患需双管齐下：在客户端开启全系统 TUN 虚拟网卡接管非 TCP UDP 流量，同时在浏览器端安装或配置隐私策略强制禁用非代理 UDP（WebRTC IP Handling Policy）。</li>
+                        </ol>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 Fake-IP 与 DNS 防泄漏常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 Fake-IP 普遍选择 198.18.0.0/16 这个特定 IP 段？会不会和真实公网或局域网冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">198.18.0.0/15（包含 198.18.0.0/16 与 198.19.0.0/16）是 IANA 根据 RFC 2544 专门保留给“网络设备基准测试（Benchmarking）”的专用地址段。它既不会出现在任何合法公网路由中，也不同于 192.168.0.0/16、10.0.0.0/8 等常见的企业局域网私有段，因此极其适合在本地 TUN/透明网关中充当安全、无冲突的虚拟占位 IP 池（可提供超过 65000 个独立映射地址）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Fake-IP 在减少首次网页打开延迟和防止 DNS 泄漏方面究竟是怎么做到的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在传统 Redir-Host 模式下，当应用程序访问一个网站时，客户端必须先在本地等待上游 DNS 服务器（哪怕是加密 DoH）耗费数十毫秒解析出真实 IP 才能向下一步发起 TCP 建连，且如果本地路由包含 IP 规则还会强行消耗本地解析额度导致潜在泄漏。而在 Fake-IP 模式下，内核在收到域名查询的瞬间几乎零延迟直接返回一个内存映射的 198.18.x.x 假地址，应用立刻向该地址发起连接；内核通过虚拟网卡截获发往 198.18.x.x 的数据包，瞬间反查出原始域名并直接打包域名送往远端代理服务器完成零污染解析。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：既然 Fake-IP 速度更快又防泄漏，为什么还有很多高级用户坚持使用 Redir-Host？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Fake-IP 存在两个天然工程副作用：第一，如果本地计算机或手机重启后代理软件暂未就绪，而浏览器、操作系统 DNS 缓存或应用内部还保留着旧的 198.18.x.x 地址，就会出现短暂断网直到 TTL 过期或强制刷新缓存；第二，部分特殊软件（如微信 VoIP、局域网投屏、P2P 游戏联机 STUN、以及在终端里直接用 ping/dig 验证真实 IP 的运维调试）拿到假 IP 后会出现协议错误或校验失灵。因此部分追求纯净真实 IP 状态的开发者或旁路由仍偏好 Redir-Host 配合加密 DoH 与 Sniffer 嗅探。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：使用 Fake-IP 时，规则集中的 IP 规则（如 GEOIP,CN）还能生效吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是一个非常容易踩坑的地方。由于应用拿到的目标 IP 是 198.18.x.x 假地址，当内核反查还原出域名后，若前面的域名规则（如 GEOSITE 或 DOMAIN-SUFFIX）全部未命中，而后面紧跟一条没有加 no-resolve 的 GEOIP,CN 规则，内核为了判断这个域名到底是不是国内 IP，就被迫在本地先发一次真实的 DNS 查询！如果此时你的本地 DNS 配置不当，就会触发本地污染或 DNS 泄漏。正确做法是在 Fake-IP 模式下尽量依赖精确的域名规则，并在可信国内 DNS 分流和 IP 规则后合理标注 no-resolve。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：fake-ip-filter 豁免列表里最应该优先加入哪些类型的域名？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">所有在协议层需要知道对方真实公网或局域网 IP、或者对系统级连接状态敏感的服务都必须写入 fake-ip-filter，使其返回真实解析结果而非 198.18.x.x。核心清单包括：本地局域网域名（*.lan、*.local）、NTP 时间同步服务器（time.*.com、ntp.*.com）、游戏联机 STUN 穿透服务（*.stun.*.*、Nintendo/Xbox/PSN 联机域名）、微软网络连接状态检测（dns.msftncsi.com）以及国内即时通讯语音媒体节点。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在浏览器的安全设置中开启“安全 DNS（DoH）”反而会导致代理软件分流失效和 DNS 泄漏？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Chrome、Edge 或 Firefox 内置的浏览器级 DoH 会把 DNS 查询封装在发往指定 DoH 提供商（例如 Cloudflare 1.1.1.1 或 Google 8.8.8.8）的加密 HTTPS 443 端口流量里，完全绕过了操作系统底层 DNS 接口与代理软件的 UDP 53 端口 hijack 劫持。这不仅让代理内核拿不到原始请求域名（只能看到向外部 IP 发起的 443 连接），还会让国内网站被海外 DoH 解析到境外 CDN 节点，或者反之把敏感查询直接泄露给本地设置的直连 DoH。使用系统级代理或 TUN 时，强烈建议关闭浏览器自带的 DoH 开关。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何理解代理配置中 nameserver、fallback 与 default-nameserver 的防泄漏分工？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">default-nameserver 仅用于解析 nameserver 与 fallback 中填写的 DoH/DoT 服务器自身域名（如 dns.alidns.com），因此必须填写纯 IP 地址；在 Redir-Host 架构下，nameserver 通常配置国内高速加密 DNS 负责快速解析国内站点，而 fallback 配置境外加密 DoH/DoT 并配合 fallback-filter（如 geoip: true）把解析结果落在中国大陆之外的域名二次交由境外通道解析，或更现代地利用 nameserver-policy 按域名直接切分解析出口，从源头彻底隔绝境外域名发往境内 DNS。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么开启了代理且配置了 Fake-IP，在线泄漏检测网站却依然测出了本地运营商的 DNS 地址？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见的四大真凶是：第一，操作系统或路由器向设备下发了原生 IPv6 DNS（如运营商 240e/2408 段的 DNS），而代理配置里仅劫持了 IPv4 53 端口或关闭了 IPv6 代理，导致检测网站通过 IPv6 通道直接回连运营商 DNS；第二，浏览器开启了独立内置 DoH；第三，Windows 多网卡环境下未开启 strict-route，导致系统向物理网卡并行的非 TUN 接口并发发送 DNS 查询；第四，配置里错误使用了普通 UDP 53 或国内 DNS 作为最终 fallback 兜底。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：WebRTC 在 DNS 泄漏与真实 IP 暴露中扮演什么角色？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">WebRTC（网页实时通信）允许浏览器脚本跳过常规 HTTP 代理，直接通过 UDP STUN/ICE 协议向外部 STUN 服务器探测本机内网 IP 与真实物理公网出口 IP。即便你的 HTTP 与 DNS 链路做到滴水不漏，只要未使用全局支持 UDP 转发的 TUN 接管或者未限制浏览器 WebRTC 策略，检测网站依然能通过 STUN 探测包直接暴露你本地的物理宽带公网 IP。应对方法是在开启支持 UDP 的 TUN 接管的同时，在浏览器设置将 WebRTC IP 处理策略限制为 disable_non_proxied_udp。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在 Mihomo 和 sing-box 中，Fake-IP 映射表持久化（store-fake-ip / cache_file）有什么重要作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Fake-IP 本质上是一张动态自增分配的“虚拟 IP 与真实域名”双向映射字典。如果每次重启客户端或路由器都把这张字典清空重置，而浏览器或后台进程手里还缓存着重连前的 198.18.x.x 地址，一旦发包进来就会出现“查无此域名”或者串台错连到新分配的别的网站上。开启 store-fake-ip（Mihomo）或 experimental.cache_file.store_fakeip（sing-box）可以把映射表写入本地缓存数据库，哪怕进程重启也能秒级恢复映射关系，彻底消灭重启断流尴尬。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Mihomo 内核 Sniffer 与 .mrs 迁移 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash Verge Rev 桌面 TUN 与 strict-route &rarr;</a>
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box v1.12+ hijack-dns 动作详解 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IPv6 双栈代理泄漏全解：AAAA 记录直连抢跑、Teredo 隧道绕过与桌面/路由器 v6 分流修复策略 - 航线引航</title>
+    <meta name="description" content="剖析双栈宽带环境下开启代理依然发生真实 IP 暴露或页面卡死的底层原因：拆解 Happy Eyeballs 协议对 AAAA 记录的优先竞速、Windows Teredo/6to4 隧道旁路、ULA 地址优先级陷阱以及 Clash/Mihomo 与 sing-box 的 IPv6 策略配置方案。">
+    <meta name="keywords" content="IPv6 代理泄漏,AAAA 记录抢跑,Happy Eyeballs,Teredo 隧道,ULA IPv6,sing-box IPv6 策略,Mihomo ipv6">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/ipv6-dual-stack-proxy-leak-ula-teredo-fix">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="IPv6 双栈代理泄漏全解：AAAA 记录直连抢跑、Teredo 隧道绕过与桌面/路由器 v6 分流修复策略 - 航线引航">
+    <meta property="og:description" content="详解国内家庭双栈宽带普及后引发的 IPv6 抢跑直连、DNS AAAA 泄漏与 Teredo 隧道逃逸问题，提供完整的内核与系统调优清单。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/ipv6-dual-stack-proxy-leak-ula-teredo-fix">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "IPv6 双栈代理泄漏全解：AAAA 记录直连抢跑、Teredo 隧道绕过与桌面/路由器 v6 分流修复策略",
+      "description": "剖析双栈宽带环境下开启代理依然发生真实 IP 暴露或页面卡死的底层原因：拆解 Happy Eyeballs 协议对 AAAA 记录的优先竞速、Windows Teredo/6to4 隧道旁路、ULA 地址优先级陷阱以及 Clash/Mihomo 与 sing-box 的 IPv6 策略配置方案。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/ipv6-dual-stack-proxy-leak-ula-teredo-fix"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "什么是双栈环境下的 IPv6 代理泄漏和 AAAA 记录抢跑？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当你的家庭宽带同时分配了公网 IPv4 与公网 IPv6 地址，而代理客户端仅配置了 IPv4 劫持或未开启 IPv6 规则分流时，操作系统收到目标域名返回的 A 记录（v4）和 AAAA 记录（v6）后，会依照 RFC 8305 Happy Eyeballs 机制优先尝试连接 IPv6 地址。由于代理 TUN 或规则表未能匹配该 IPv6 流量，数据包就会跳过代理直接从本地物理网卡发出，直接向目标网站暴露你真实的家庭宽带 IPv6 地址。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启代理访问某些双栈网站时，明明 IPv4 是通的，网页却卡顿几百毫秒甚至报超时？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这种情况常见于代理节点本身不支持 IPv6 出站（或仅是单栈 IPv4 VPS），但客户端 DNS 模块却向上游解析并下发了 AAAA 记录，或者开启了 ipv6: true 但没有正确配置回落。当浏览器拿到 AAAA 记录尝试走代理 IPv6 出口时，远端节点因没有 v6 路由而触发 Network Unreachable，直到 250ms 至数秒的超时阈值到达后浏览器才降级回 IPv4，从而产生明显的顿挫感。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Windows 系统里的 Teredo 和 6to4 过渡隧道为什么会导致规则旁路？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Teredo 是一种将 IPv6 数据包封装在 IPv4 UDP 3544 端口中传输的过渡隧道协议。在部分企业内网或特定桌面软件触发下，Windows 可能启用虚拟 Teredo 隧道接口。因为很多常规 IPv4 路由规则只放行普通单播路由或未涵盖 Teredo 封装的 UDP 流，应用程序可能借由 Teredo 隧道绕开浏览器代理直连海外 IPv6 服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "IPv6 独特本地地址 ULA（fd00::/8）为什么常常让系统误判 IPv4 比 IPv6 更优先？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 RFC 6724 地址选择策略，IPv6 ULA（fc00::/7，常用于内网或 Fake-IP v6 池）的默认优先级标签（Label 与 Precedence）低于公网 IPv4（::ffff:0:0/96）。如果本地代理 TUN 网卡给自己仅配置了 ULA 段地址，而物理网卡拥有公网 IPv4 或全球单播 IPv6，操作系统就会判定 ULA 不可直接到达公网，从而忽略 TUN 网卡并改走物理网卡直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mihomo（Clash Meta）与 sing-box 中，对待 IPv6 最稳妥的策略是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果确认你所使用的代理节点全部支持双栈出站且国内直连需要 IPv6（如高校教育网资源），可以开启内核 ipv6: true 并确保 TUN 配置同时分配 IPv4 与公网前缀或正确路由的 IPv6 地址段。但对于绝大多数混合节点池且只为解决合规外网访问的桌面用户，最省心、零泄漏的做法是在代理 DNS 模块启用策略禁止向代理域返回 AAAA 记录，并在 TUN 中拦截或仅允许代理接管 v6 流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "直接禁用本地网卡的 IPv6 协议勾选是否值得推荐？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不建议在不需要时一刀切关闭网卡 IPv6。如今国内宽带直连的阿里云/腾讯云服务、NAS 远程公网直连以及部分高校内网资源严重依赖 IPv6 带来的公网可达性。更合理的做法是保持物理网卡的 IPv6 正常用于国内直连，而在代理客户端内通过 Fake-IP 过滤、DNS 策略（prefer_ipv4 / ipv4_only）和 TUN v6 路由表实现精准分流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果代理客户端已经开启了 TUN 模式，为什么有时测 IP 网站还是会显示本地运营商的 IPv6？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见的原因是 TUN 网卡配置中只设置了 inet4_address（例如 172.19.0.1/30）而忘记设置 inet6_address（如 fdfe:dcba:9876::1/126）及对应的 IPv6 默认路由劫持。操作系统收到网站的 AAAA 记录后，发现 TUN 网卡没有 IPv6 默认网关，于是直接顺着物理网卡上的电信/联通/移动 IPv6 网关直连出去。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "旁路由（OpenWrt）架构下，为什么手机连上 Wi-Fi 后 IPv6 依然绕过旁路由直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "IPv6 的地址下发通常依靠主路由光猫通过 SLAAC（无状态地址自动配置，RA 广播）与 DHCPv6 完成。旁路由一般只接管了 DHCPv4 下发的 IPv4 网关与 DNS，而光猫或主路由依然向局域网内所有终端广播原生的 IPv6 网关和运营商 IPv6 DNS。手机拿到原生 IPv6 网关后，所有 IPv6 流量便完全绕过旁路由直达公网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 中的 domain_strategy 设置为 ipv4_only 和 prefer_ipv4 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "prefer_ipv4 表示同时向 DNS 请求 A 和 AAAA 记录，若存在 IPv4 地址则优先使用 IPv4 连接，仅在目标纯 IPv6 时使用 AAAA；而 ipv4_only 会彻底只查询或只采纳 A 记录，直接丢弃 AAAA 响应。在纯 IPv4 节点占比高的代理环境中，针对代理出站启用 ipv4_only 或在规则侧屏蔽未知 IPv6 泄漏是最稳妥的。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何验证自己的代理链路是否存在 IPv6 泄漏？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以通过双栈检测页面或分别在终端执行 curl -4 https://api64.ipify.org 与 curl -6 https://api64.ipify.org 进行对比测试。如果 -4 返回代理落地 IP，而 -6 要么返回了本地宽带运营商分配的 240e/2409/2408 开头的公网 IPv6，要么在无代理 v6 的情况下绕行直连成功，就说明存在明确的 IPv6 泄漏。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">双栈网络与路由治理</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30">双栈路由排障 · 04</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心协议：RFC 8305 / RFC 6724 / Teredo / TUN</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        IPv6 双栈代理泄漏全解：AAAA 记录直连抢跑、Teredo 隧道绕过与桌面/路由器 v6 分流修复策略
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        随着国内家庭宽带与移动 5G 全面普及原生公网 IPv6，传统以 IPv4 为中心的代理客户端与旁路由拓扑暴露出了大量隐蔽泄漏面。本文从 Happy Eyeballs 竞速机制与 RFC 6724 源地址优先级入手，定位 IPv6 抢跑直连、ULA 黑洞与旁路逃逸的根源并给出跨端配置解法。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 故障机制流程图 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Happy Eyeballs（RFC 8305）是如何引发 AAAA 抢跑直连的？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            现代操作系统与浏览器为了加速双栈互联网迁移，普遍实现了 RFC 8305（Happy Eyeballs v2）算法。当应用请求一个同时具备 IPv4（A 记录）与 IPv6（AAAA 记录）的海外域名时，系统会并发发起连接并在默认策略下给予 IPv6 约 250ms 的先发竞速窗口。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-amber-300 font-mono leading-relaxed"><code>双栈泄漏路径还原（未接管 v6 TUN 或规则遗漏 IPv6 时）：
+[浏览器查询 example.com]
+   ├── 收到 A 记录 (v4)    --&gt; 命中本地代理规则，准备走隧道
+   └── 收到 AAAA 记录 (v6) --&gt; 客户端 TUN 未配 inet6_address 或路由表未覆盖 2000::/3
+                                ↓
+                 [操作系统直接通过光猫分配的 240e::/2409:: 物理网关直连发出！]
+                 结果：目标站点收到真实家庭宽带 IPv6，或因链路阻断导致连接挂起超时</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            更隐蔽的情况是，即使部分代理客户端配置了 <code>GEOIP,CN,DIRECT</code>，如果规则内核在解析阶段未正确启用 <code>ipv6: true</code>，或者系统路由表里缺少一条覆盖全局单播 IPv6（<code>2000::/3</code>）指向 TUN 设备的路由，所有基于域名未命中代理而回退到 IP 的 v6 连接，都会从物理网卡溜走。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 三大隐蔽陷阱：ULA 优先级降级、Teredo 隧道与旁路由 RA 逃逸
+                        </h2>
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-rose-300">1. ULA 地址的 RFC 6724 陷阱</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    在 RFC 6724 默认地址选择表中，IPv6 唯一本地地址 ULA（<code>fc00::/7</code>）的优先级（Precedence=3, Label=13）低于传统 IPv4（Precedence=35）。如果仅给虚拟 TUN 网卡分配 ULA，某些双栈程序发现本机没有全球单播 v6 出口时会自动回退并绕开 TUN。
+                                </p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-amber-300">2. Windows Teredo / 6to4 旁路</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    当纯 IPv4 局域网中存在游戏联机或 P2P 客户端激活了 Windows Teredo 隧道接口时，系统会把 IPv6 报文打包进发往外部 Teredo Server 的 UDP 3544 报文里。若代理规则漏放了相关 UDP 隧道流量，v6 数据将穿透出站。
+                                </p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                                <h3 class="text-sm font-bold text-cyan-300">3. 旁路由（OpenWrt）SLAAC 绕行</h3>
+                                <p class="text-xs text-slate-300 leading-relaxed">
+                                    家庭网中常见的单臂旁路由只修改了局域网 DHCPv4 下发的 IPv4 默认网关。主路由（或光猫）仍在持续通过 ICMPv6 RA（Router Advertisement）广播自己的原生 IPv6 网关与运营商 DNS，导致手机与电脑的 v6 流量根本不经过旁路由。
+                                </p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 桌面内核与终端治理配置：sing-box、Mihomo 与 Windows 清理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            治理双栈代理泄漏的核心原则是：<strong>要么让代理内核与落地节点完整接管双栈流量（含 TUN inet6 地址与远端双栈出站），要么在代理 DNS 环节干净地截断 AAAA 记录并阻断旁路 TUN 逃逸。</strong>切忌处于“DNS 放行了 AAAA、TUN 却不接管 IPv6”的半吊子状态。
+                        </p>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                                <p class="text-xs font-semibold text-cyan-300">1. sing-box 双栈 TUN 完整接管 + 代理域优先 IPv4</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "dns": {
+    "strategy": "prefer_ipv4",
+    "rules": [
+      { "outbound": "any", "server": "dns_direct" },
+      { "rule_set": "geosite-geolocation-!cn", "server": "dns_proxy", "strategy": "ipv4_only" }
+    ]
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "strict_route": true
+    }
+  ]
+}</code></pre>
+                            </div>
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                                <p class="text-xs font-semibold text-emerald-300">2. Mihomo 配置与 Windows 禁用冗余 Teredo 命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># Mihomo config.yaml 关键开关
+ipv6: true # 仅当需要国内直连 v6 或节点支持双栈时开启
+dns:
+  enable: true
+  ipv6: false # 对代理域名屏蔽 AAAA，避免单栈落地节点卡顿泄漏
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+
+# Windows 管理员 PowerShell 禁用 Teredo 与 6to4 过渡隧道：
+netsh interface teredo set state disabled
+netsh interface 6to4 set state disabled</code></pre>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 家庭路由器与不同需求场景下的 v6 开关决策表
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[620px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">网络环境与使用场景</th>
+                                        <th class="p-3 font-semibold">物理网口 IPv6</th>
+                                        <th class="p-3 font-semibold">代理 DNS AAAA 策略</th>
+                                        <th class="p-3 font-semibold">推荐路由防泄漏举措</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">家用单机办公 / 节点仅单栈 IPv4</td>
+                                        <td class="p-3">保持开启（国内直连）</td>
+                                        <td class="p-3">海外域禁用 AAAA（<code>ipv4_only</code>）</td>
+                                        <td class="p-3">开启桌面 TUN 并包含 <code>fdfe::/126</code>，直接拦截非预期出站 v6</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">自建双栈节点 + 需要访问纯 v6 学术资源</td>
+                                        <td class="p-3">保持开启</td>
+                                        <td class="p-3">允许双栈（<code>prefer_ipv4</code>）</td>
+                                        <td class="p-3">确保落地 VPS 具备完整 IPv6 出站且规则库加载 <code>geoip-cn</code> v6 段</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">OpenWrt 旁路由覆盖全屋手机/TV</td>
+                                        <td class="p-3">主路由关闭 DHCPv6/RA 广播，或由旁路由统一代管</td>
+                                        <td class="p-3">按规则分组过滤 AAAA</td>
+                                        <td class="p-3">防止终端拿到光猫原生 v6 DNS 绕过旁路由；使用 <code>ip6tables/nftables</code> 接管转发</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">高敏感合规风控隔离环境</td>
+                                        <td class="p-3">容器/虚拟机内部仅分配单栈或全量 TUN 接管</td>
+                                        <td class="p-3">严格禁止本地直查 AAAA</td>
+                                        <td class="p-3">结合 <a href="webrtc-ip-leak-canvas-timezone-isolation-guide.html" class="text-cyan-400 hover:underline">WebRTC 与环境隔离策略</a> 双重验证 <code>api64.ipify.org</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            每次修改路由或内核配置后，务必同时测试 <code>curl -4 https://api64.ipify.org</code> 与 <code>curl -6 https://api64.ipify.org</code>（或访问双栈 IP 检验页），确认没有出现本地宽带前缀的 IPv6 地址，才算真正封堵双栈泄漏入口。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 IPv6 双栈代理常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：什么是双栈环境下的 IPv6 代理泄漏和 AAAA 记录抢跑？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当你的家庭宽带同时分配了公网 IPv4 与公网 IPv6 地址，而代理客户端仅配置了 IPv4 劫持或未开启 IPv6 规则分流时，操作系统收到目标域名返回的 A 记录（v4）和 AAAA 记录（v6）后，会依照 RFC 8305 Happy Eyeballs 机制优先尝试连接 IPv6 地址。由于代理 TUN 或规则表未能匹配该 IPv6 流量，数据包就会跳过代理直接从本地物理网卡发出，直接向目标网站暴露你真实的家庭宽带 IPv6 地址。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么开启代理访问某些双栈网站时，明明 IPv4 是通的，网页却卡顿几百毫秒甚至报超时？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这种情况常见于代理节点本身不支持 IPv6 出站（或仅是单栈 IPv4 VPS），但客户端 DNS 模块却向上游解析并下发了 AAAA 记录，或者开启了 ipv6: true 但没有正确配置回落。当浏览器拿到 AAAA 记录尝试走代理 IPv6 出口时，远端节点因没有 v6 路由而触发 Network Unreachable，直到 250ms 至数秒的超时阈值到达后浏览器才降级回 IPv4，从而产生明显的顿挫感。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：Windows 系统里的 Teredo 和 6to4 过渡隧道为什么会导致规则旁路？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Teredo 是一种将 IPv6 数据包封装在 IPv4 UDP 3544 端口中传输的过渡隧道协议。在部分企业内网或特定桌面软件触发下，Windows 可能启用虚拟 Teredo 隧道接口。因为很多常规 IPv4 路由规则只放行普通单播路由或未涵盖 Teredo 封装的 UDP 流，应用程序可能借由 Teredo 隧道绕开浏览器代理直连海外 IPv6 服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：IPv6 独特本地地址 ULA（fd00::/8）为什么常常让系统误判 IPv4 比 IPv6 更优先？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 RFC 6724 地址选择策略，IPv6 ULA（fc00::/7，常用于内网或 Fake-IP v6 池）的默认优先级标签（Label 与 Precedence）低于公网 IPv4（::ffff:0:0/96）。如果本地代理 TUN 网卡给自己仅配置了 ULA 段地址，而物理网卡拥有公网 IPv4 或全球单播 IPv6，操作系统就会判定 ULA 不可直接到达公网，从而忽略 TUN 网卡并改走物理网卡直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 Mihomo（Clash Meta）与 sing-box 中，对待 IPv6 最稳妥的策略是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果确认你所使用的代理节点全部支持双栈出站且国内直连需要 IPv6（如高校教育网资源），可以开启内核 ipv6: true 并确保 TUN 配置同时分配 IPv4 与公网前缀或正确路由的 IPv6 地址段。但对于绝大多数混合节点池且只为解决合规外网访问的桌面用户，最省心、零泄漏的做法是在代理 DNS 模块启用策略禁止向代理域返回 AAAA 记录，并在 TUN 中拦截或仅允许代理接管 v6 流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：直接禁用本地网卡的 IPv6 协议勾选是否值得推荐？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不建议在不需要时一刀切关闭网卡 IPv6。如今国内宽带直连的阿里云/腾讯云服务、NAS 远程公网直连以及部分高校内网资源严重依赖 IPv6 带来的公网可达性。更合理的做法是保持物理网卡的 IPv6 正常用于国内直连，而在代理客户端内通过 Fake-IP 过滤、DNS 策略（prefer_ipv4 / ipv4_only）和 TUN v6 路由表实现精准分流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如果代理客户端已经开启了 TUN 模式，为什么有时测 IP 网站还是会显示本地运营商的 IPv6？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见的原因是 TUN 网卡配置中只设置了 inet4_address（例如 172.19.0.1/30）而忘记设置 inet6_address（如 fdfe:dcba:9876::1/126）及对应的 IPv6 默认路由劫持。操作系统收到网站的 AAAA 记录后，发现 TUN 网卡没有 IPv6 默认网关，于是直接顺着物理网卡上的电信/联通/移动 IPv6 网关直连出去。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：旁路由（OpenWrt）架构下，为什么手机连上 Wi-Fi 后 IPv6 依然绕过旁路由直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">IPv6 的地址下发通常依靠主路由光猫通过 SLAAC（无状态地址自动配置，RA 广播）与 DHCPv6 完成。旁路由一般只接管了 DHCPv4 下发的 IPv4 网关与 DNS，而光猫或主路由依然向局域网内所有终端广播原生的 IPv6 网关和运营商 IPv6 DNS。手机拿到原生 IPv6 网关后，所有 IPv6 流量便完全绕过旁路由直达公网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：sing-box 中的 domain_strategy 设置为 ipv4_only 和 prefer_ipv4 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">prefer_ipv4 表示同时向 DNS 请求 A 和 AAAA 记录，若存在 IPv4 地址则优先使用 IPv4 连接，仅在目标纯 IPv6 时使用 AAAA；而 ipv4_only 会彻底只查询或只采纳 A 记录，直接丢弃 AAAA 响应。在纯 IPv4 节点占比高的代理环境中，针对代理出站启用 ipv4_only 或在规则侧屏蔽未知 IPv6 泄漏是最稳妥的。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何验证自己的代理链路是否存在 IPv6 泄漏？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以通过双栈检测页面或分别在终端执行 curl -4 https://api64.ipify.org 与 curl -6 https://api64.ipify.org 进行对比测试。如果 -4 返回代理落地 IP，而 -6 要么返回了本地宽带运营商分配的 240e/2409/2408 开头的公网 IPv6，要么在无代理 v6 的情况下绕行直连成功，就说明存在明确的 IPv6 泄漏。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="webrtc-ip-leak-canvas-timezone-isolation-guide.html" class="text-cyan-400 hover:underline">WebRTC ICE/mDNS 与浏览器隔离指南 &rarr;</a>
+                            <a href="proxy-troubleshooting-systematic-checklist-2027.html" class="text-cyan-400 hover:underline">跨境网络 5 层故障定位 SOP &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">桌面与路由器端避坑全手册 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

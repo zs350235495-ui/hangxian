@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OpenWrt 22.03+/23.05+ fw4 nftables 透明劫持实战：prerouting/output 钩子、meta mark 与 table 100 策略路由 - 航线引航</title>
+    <meta name="description" content="全面拆解 OpenWrt fw4（firewall4）下的 nftables 透明代理劫持原理，涵盖 inet 家族钩子执行时序、tproxy meta mark 策略路由表 100 闭环、本机 output 二次重路由及常见回环排障方法。">
+    <meta name="keywords" content="OpenWrt fw4,nftables 透明代理,tproxy meta mark,ip rule table 100,prerouting output 钩子,firewall4 nft">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/nftables-fw4-transparent-proxy-hijack-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="OpenWrt 22.03+/23.05+ fw4 nftables 透明劫持实战：prerouting/output 钩子、meta mark 与 table 100 策略路由 - 航线引航">
+    <meta property="og:description" content="深入讲解 OpenWrt fw4 nftables TPROXY 规则写法、策略路由 table 100 配置与路由器本机流量防环路工程实践。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/nftables-fw4-transparent-proxy-hijack-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "OpenWrt 22.03+/23.05+ fw4 nftables 透明劫持实战：prerouting/output 钩子、meta mark 与 table 100 策略路由",
+      "description": "全面拆解 OpenWrt fw4（firewall4）下的 nftables 透明代理劫持原理，涵盖 inet 家族钩子执行时序、tproxy meta mark 策略路由表 100 闭环、本机 output 二次重路由及常见回环排障方法。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/nftables-fw4-transparent-proxy-hijack-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 OpenWrt 22.03 之后要用 fw4 和 nftables 替代传统的 fw3 iptables？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 22.03 起默认内核将 Netfilter 核心彻底切换为 nftables 子系统。相比分散在 iptables、ip6tables 和 ipset 中的多套工具，nftables 通过统一的 inet 地址族实现 IPv4 与 IPv6 规则合写，内置原生高性能集合（set）与区间（interval）匹配，并且支持原子化规则表替换，消除了旧版热重载期间的规则真空期。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么配置了 tproxy to :7893 后，仍然必须配合 ip rule add fwmark 1 table 100？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Linux 内核中，nftables 的 tproxy 语句本身只负责寻找或关联开启了 IP_TRANSPARENT 选项的本地监听套接字，并不会自动改变数据包的路由下一跳。如果报文的目的地址是公网 IP，完成 PREROUTING 后内核路由查找依然会试图将其发往默认 WAN 网关。只有先给报文打上标记，并通过 ip rule 引导查询 local 类型的 100 号路由表，内核才会把报文投递给本机回环以交给代理进程读取。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 nftables 中，meta mark 与 ct mark 有什么本质区别，透明代理应该用哪一个？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "meta mark（对应内核数据包结构 skb 的 mark 字段）是附着在单个网络数据包缓冲区上的临时标记，每次进出内核路由查找（如 ip rule fwmark）读取的都是 meta mark；而 ct mark 是存储在 Netfilter 连接追踪表（conntrack）中针对整条连接生命周期的持久化标记。标准写法是在首包决策后保存为 ct mark，后续同连接报文在 prerouting 阶段直接将 ct mark 恢复为 meta mark，从而避免重复匹配复杂的 IP 集合。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 inet 表中写 tproxy 语句时，有时会出现端口接管失败或语法报错？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 inet 双栈家族链中使用 tproxy to :port 时，nftables 必须能够明确区分当前报文的三层协议族（IPv4 还是 IPv6）才能完成目标套接字查找。如果在没有预先限定 meta nfproto 或 ip/ip6 匹配的通用规则里直接写 tproxy to :7893，旧版内核或 nft 用户态工具会报冲突错误。规范写法是显式指定 tproxy ip to :7893 和 tproxy ip6 to :7893，或对 IPv4/IPv6 规则分离。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何阻止代理核心自己发出的境外连接被 OUTPUT 链再次劫持造成死循环？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最可靠的隔离方式有两种：一是给代理进程配置专属系统用户（如 sing-box 或 mihomo 用户），在 OUTPUT 链首行通过 meta skuid 判断直接 return 放行；二是为代理核心配置 outbound 套接字标记（如 routing-mark 或 SO_MARK），在 OUTPUT 链匹配 meta mark 等于该标记值时直接放行。两者结合还能在重路由阶段提供双重保险。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 OpenWrt 中，为什么在 mangle 钩子上写透明代理优先级要高于或注意避让 fw4 默认链？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "fw4 默认在多个标准优先级（如 dstnat -100、filter 0、srcnat 100）建立自己的链。透明代理的 TPROXY 劫持链通常需要设定 priority mangle（即 -150），确保在常规 NAT 和 filter 之前完成标记与分流；同时对于已经被代理接管的连接，应避免进入 fw4 的 offload 流卸载规则，否则后续报文会绕过代理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "启用了 tproxy 的路由器上，为什么已经建立的国内长连接有时会被误劫持或断线？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见原因是没有在策略规则前跳过已放行集合，或者在规则重载时未清理已有 conntrack 状态。此外，如果路由表 100 中的 local 路由覆盖了本机与上游网关之间的控制报文（如 DHCP、PPPoE 维持包或 WAN 口入站管理连接），也会导致掉线。因此必须在规则头部强制放行 iifname 为 lo、本地接口地址以及私有和组播网段。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 meta l4proto { tcp, udp } socket transparent 1 预判有什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是 TPROXY 经典优化“TPROXY divert”在 nftables 中的等价实现。在 PREROUTING 链中，对于已经存在对应本地透明监听或已接管套接字的后续数据包，匹配 socket transparent 1 可以直接给它打上 fwmark 1 并 return 跳过后续所有规则与集合查询，极大降低高带宽长连接下的防火墙匹配 CPU 消耗。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 fw4 下直接调用 nft -f 加载自定义文件，重启防火墙 service firewall restart 后规则为什么会丢失？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 OpenWrt 的 firewall4 服务每次启动或接口变动重加载时，都会刷新整个 inet fw4 表或重新编译 UCI 配置。手动通过命令行导入独立表或塞入 fw4 的规则会被覆盖或脱离管理。正确的持久化姿势是将自定义 nft 片段配置在 /etc/config/firewall 的 include 区块，或写入 /usr/share/nftables.d/ 目录下的标准挂载钩子文件夹内。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何快速验证一条数据包是否真正命中了 nftables 的 TPROXY 规则和 table 100？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最直接的工程手段是在关键规则后加上 counter 和 log prefix 关键字，随后使用 nft list table inet proxy_table 观察计数器是否随请求递增。同时可以在终端执行 ip route get 1.1.1.1 mark 1 来测试策略路由表 100 是否准确返回 local 1.1.1.1 dev lo，并使用 ss -tlpn 或 ss -ulpn 确认代理进程套接字处于监听且带有透明标志。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">网关透明代理</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">防火墙与策略路由 · 02</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：fw4 / nftables / ip rule / TPROXY</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        OpenWrt 22.03+/23.05+ fw4 nftables 透明劫持实战：prerouting/output 钩子、meta mark 与 table 100 策略路由
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        自 OpenWrt 22.03 全面引入 firewall4（fw4）以来，传统的 iptables 与 ipset 组合已被原生的 nftables 子系统替代。本文彻底拆解 inet 双栈家族下 prerouting 与 output 钩子的协同、TPROXY 与策略路由表 100 的闭环逻辑，以及生产环境持久化挂载规范。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">为什么透明代理的成败 80% 取决于防火墙钩子时序？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            很多工程故障并非代理核心本身有 Bug，而是数据包在进入代理端口之前就已经在 Netfilter 中走偏：例如忘记排除代理进程的出站报文引发本机回环 CPU 100%，或者未清除高优先级的 Flow Offloading 导致已建立连接半途脱轨。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在 nftables 体系下，所有的表（table）、链（chain）、集合（set）都由显式的钩子（hook）和数字优先级（priority）驱动。掌握这几个数字的先后顺序，就能在任何 Linux 发行版或 OpenWrt 固件上从零构建干净、零泄露的透明劫持链路。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Netfilter 钩子时序：外部转发流与路由器本机流的两条路径
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Linux 内核对“来自局域网其他设备的数据包”和“路由器自己进程发出的主动请求”执行完全不同的 Netfilter 挂钩顺序。由于内核硬性规定 <code>tproxy</code> 动作<strong>只能</strong>挂载在 <code>prerouting</code> 钩子上，这就迫使本机出站流量必须经历一次“打标触发重路由（reroute）”才能借道进入 <code>prerouting</code>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Netfilter 钩子流转与重路由闭环时序图</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>1) 局域网主机转发流（LAN -&gt; Router -&gt; Proxy）:
+   [eth/br-lan 收包]
+      --&gt; hook prerouting (priority mangle / -150)
+          |-- 跳过局域网私有IP / 绕过集合
+          |-- 命中需要代理的目标: 执行 meta mark set 1 &amp; tproxy ip to :7893
+      --&gt; [路由判定 Routing Decision]
+          |-- 匹配 ip rule fwmark 1 lookup 100 (local 0.0.0.0/0 dev lo)
+      --&gt; hook input --&gt; 本地 Socket (代理进程接收原始目的地址)
+
+2) 路由器本机出站流（Router Local Process -&gt; Proxy）:
+   [路由器本地应用产生报文]
+      --&gt; [首次路由判定] (默认查主表指向 WAN)
+      --&gt; hook output (priority mangle / -150)
+          |-- 检查 meta skuid 或 meta mark == 6666 (代理自身出站): 直接 accept 放行
+          |-- 其余普通本机报文: 执行 meta mark set 1 (修改 skb-&gt;mark 触发重路由!)
+      --&gt; [内核检测到 output 阶段 mark 变更 -&gt; 强制执行 Reroute Check]
+          |-- 命中 ip rule fwmark 1 lookup 100 (指向 dev lo)
+      --&gt; 报文被回环重新投递至 lo 接口 -&gt; 进入上述 hook prerouting 接管</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 策略路由 table 100 与 IPv4/IPv6 双栈路由闭环
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            单靠防火墙打标并不会把发往公网 IP（例如 <code>1.1.1.1</code>）的数据包留在路由器本地。内核路由模块在 <code>prerouting</code> 之后查表时，仍需要一条“无论目的地是什么，只要带有 <code>fwmark 1</code> 就一律视为发往本地环回设备”的强制指令。这正是 <code>table 100</code>（表号可自定义，社区习惯用 100）存在的意义。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">IPv4 与 IPv6 策略路由标准初始化命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. IPv4 策略规则与本地回环路由表 100
+ip rule add fwmark 1 table 100
+ip route add local 0.0.0.0/0 dev lo table 100
+
+# 2. IPv6 策略规则与本地回环路由表 100（开启双栈透明代理时必需）
+ip -6 rule add fwmark 1 table 100
+ip -6 route add local ::/0 dev lo table 100
+
+# 3. 校验命令：模拟携带 fwmark 1 查表，正常应返回 local 1.1.1.1 dev lo
+ip route get 1.1.1.1 mark 1</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意在 OpenWrt 中，如果网络接口经历重拨（如 PPPoE 断线重连），<code>netifd</code> 的接口重置行为一般不会删除全局 <code>ip rule</code>，但部分自定义热插拔脚本或老旧服务脚本可能触发策略表清理。建议在 <code>/etc/hotplug.d/iface/</code> 或代理核心的 <code>procd</code> 启动脚本中加入幂等检查，确保规则始终存在且不重复堆叠。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 生产级 nftables（inet 家族）完整规则解剖
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            以下展示一套符合 OpenWrt fw4 最佳实践的独立 <code>inet proxy</code> 规则表结构。它采用独立的表名与 fw4 主表隔离，避免升级系统固件时直接破坏防火墙基础策略，同时使用原生 <code>set</code> 集合实现纳秒级保留网段过滤：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">/etc/nftables.d/99-tproxy.nft 生产规则模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>table inet tproxy_proxy {
+    # 私有地址、组播与环回地址绕过集合（v4）
+    set reserved_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+            169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16,
+            224.0.0.0/4, 240.0.0.0/4
+        }
+    }
+
+    # 私有与链路本地地址绕过集合（v6）
+    set reserved_v6 {
+        type ipv6_addr
+        flags interval
+        elements = {
+            ::/128, ::1/128, ::ffff:0:0/96, fe80::/10,
+            fc00::/7, ff00::/8
+        }
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+
+        # 1. 绝不接管代理核心自身打标出的加密隧道流量（防止二次环路）
+        meta mark 6666 return
+
+        # 2. 如果属于已被 TPROXY 接管的已有连接套接字，直接恢复标记跳过规则匹配
+        meta l4proto { tcp, udp } socket transparent 1 meta mark set 1 return
+
+        # 3. 放行非 TCP/UDP 报文与局域网/组播保留网段（注意排除 Fake-IP 网段 198.18.0.0/15）
+        meta l4proto != { tcp, udp } return
+        ip daddr @reserved_v4 return
+        ip6 daddr @reserved_v6 return
+
+        # 4. 按协议族显式调用 tproxy 动作并打上 fwmark 1
+        meta l4proto { tcp, udp } tproxy ip to :7893 meta mark set 1 accept
+        meta l4proto { tcp, udp } tproxy ip6 to :7893 meta mark set 1 accept
+    }
+
+    chain output {
+        type route hook output priority mangle; policy accept;
+
+        # 1. 关键防环路：放行代理核心自身的出站标记或专用运行用户 UID
+        meta mark 6666 return
+        # 若代理进程以独立用户运行，可追加: meta skuid "mihomo" return
+
+        # 2. 放行本机发往私有网段的管理流量与非四层报文
+        meta l4proto != { tcp, udp } return
+        ip daddr @reserved_v4 return
+        ip6 daddr @reserved_v6 return
+
+        # 3. 为路由器本机产生的公网请求打标，触发 reroute 重新走 lo 进入 prerouting
+        meta l4proto { tcp, udp } meta mark set 1
+    }
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-amber-950/20 border border-amber-700/40 text-xs sm:text-sm text-amber-200 space-y-2">
+                            <p class="font-semibold text-amber-300">关于 198.18.0.0/15（RFC 2544 测试网段）与 Fake-IP 的避坑提醒：</p>
+                            <p>
+                                千万不要把 <code>198.18.0.0/15</code> 加入到 <code>reserved_v4</code> 绕过集合中！大多数透明代理核心（Mihomo、sing-box）默认将 <code>198.18.0.1/16</code> 或 <code>198.18.0.0/15</code> 作为 Fake-IP 虚拟地址池分配给局域网客户端。一旦错误地将该网段视为保留地址予以 <code>return</code> 放行，客户端对域名的所有访问请求都会被当成直连流量直接丢给 WAN 口运营商网关，导致全球外网全面瘫痪。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 fw4 持久化集成与常见故障排查决策表
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 OpenWrt 22.03 及更新版本中，可以通过 <code>/etc/config/firewall</code> 引入自定义 nftables 文件，或直接利用 fw4 的原生目录挂载机制：将仅包含表/链或片段的文件放置在受支持路径并配合 <code>fw4 check</code> 校验。排查异常时可参照下表逐项定位：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">故障现象</th>
+                                        <th class="p-3 font-semibold">核心根因定位</th>
+                                        <th class="p-3 font-semibold">命令行验证与修复手段</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">开启代理后 CPU 瞬间飙升至 100%，日志疯狂刷屏</td>
+                                        <td class="p-3"><code>output</code> 链未放行代理核心出站报文，导致代理连接机场节点时又被自己劫持形成死循环</td>
+                                        <td class="p-3">核对代理配置的 <code>routing-mark</code>（如 6666）与 nft 规则中 <code>meta mark 6666 return</code> 是否严格一致</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">TCP 网页正常打开，但所有 UDP 流量超时</td>
+                                        <td class="p-3">多见于未关闭反向路径校验 <code>rp_filter</code>，或代理核心未开启 TPROXY 套接字的 UDP 透明监听</td>
+                                        <td class="p-3">检查 <code>sysctl net.ipv4.conf.all.rp_filter</code> 必须为 0，并用 <code>ss -ulnp</code> 确认 7893 端口存在 UDP 监听</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">开启几秒后连接突然断开，计数器停止增长</td>
+                                        <td class="p-3">OpenWrt 启用了软件/硬件 Flow Offloading，导致后续包绕过 nftables <code>mangle</code> 钩子</td>
+                                        <td class="p-3">在网络-防火墙中关闭 Flow Offloading，或在 fw4 forward 链的 offload 规则前排除带有代理标记的连接</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">局域网正常代理，但路由器本机 curl 外网失败</td>
+                                        <td class="p-3"><code>chain output</code> 的 type 误写成了 <code>filter</code> 而非 <code>route</code>，未能触发内核二次路由查找</td>
+                                        <td class="p-3">确保 output 链头声明为 <code>type route hook output priority mangle;</code> 才能使 mark 变更生效重路由</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 fw4 nftables 透明劫持常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 OpenWrt 22.03 之后要用 fw4 和 nftables 替代传统的 fw3 iptables？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 22.03 起默认内核将 Netfilter 核心彻底切换为 nftables 子系统。相比分散在 iptables、ip6tables 和 ipset 中的多套工具，nftables 通过统一的 inet 地址族实现 IPv4 与 IPv6 规则合写，内置原生高性能集合（set）与区间（interval）匹配，并且支持原子化规则表替换，消除了旧版热重载期间的规则真空期。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么配置了 tproxy to :7893 后，仍然必须配合 ip rule add fwmark 1 table 100？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Linux 内核中，nftables 的 tproxy 语句本身只负责寻找或关联开启了 IP_TRANSPARENT 选项的本地监听套接字，并不会自动改变数据包的路由下一跳。如果报文的目的地址是公网 IP，完成 PREROUTING 后内核路由查找依然会试图将其发往默认 WAN 网关。只有先给报文打上标记，并通过 ip rule 引导查询 local 类型的 100 号路由表，内核才会把报文投递给本机回环以交给代理进程读取。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在 nftables 中，meta mark 与 ct mark 有什么本质区别，透明代理应该用哪一个？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">meta mark（对应内核数据包结构 skb 的 mark 字段）是附着在单个网络数据包缓冲区上的临时标记，每次进出内核路由查找（如 ip rule fwmark）读取的都是 meta mark；而 ct mark 是存储在 Netfilter 连接追踪表（conntrack）中针对整条连接生命周期的持久化标记。标准写法是在首包决策后保存为 ct mark，后续同连接报文在 prerouting 阶段直接将 ct mark 恢复为 meta mark，从而避免重复匹配复杂的 IP 集合。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么在 inet 表中写 tproxy 语句时，有时会出现端口接管失败或语法报错？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 inet 双栈家族链中使用 tproxy to :port 时，nftables 必须能够明确区分当前报文的三层协议族（IPv4 还是 IPv6）才能完成目标套接字查找。如果在没有预先限定 meta nfproto 或 ip/ip6 匹配的通用规则里直接写 tproxy to :7893，旧版内核或 nft 用户态工具会报冲突错误。规范写法是显式指定 tproxy ip to :7893 和 tproxy ip6 to :7893，或对 IPv4/IPv6 规则分离。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如何阻止代理核心自己发出的境外连接被 OUTPUT 链再次劫持造成死循环？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最可靠的隔离方式有两种：一是给代理进程配置专属系统用户（如 sing-box 或 mihomo 用户），在 OUTPUT 链首行通过 meta skuid 判断直接 return 放行；二是为代理核心配置 outbound 套接字标记（如 routing-mark 或 SO_MARK），在 OUTPUT 链匹配 meta mark 等于该标记值时直接放行。两者结合还能在重路由阶段提供双重保险。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在 OpenWrt 中，为什么在 mangle 钩子上写透明代理优先级要高于或注意避让 fw4 默认链？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">fw4 默认在多个标准优先级（如 dstnat -100、filter 0、srcnat 100）建立自己的链。透明代理的 TPROXY 劫持链通常需要设定 priority mangle（即 -150），确保在常规 NAT 和 filter 之前完成标记与分流；同时对于已经被代理接管的连接，应避免进入 fw4 的 offload 流卸载规则，否则后续报文会绕过代理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：启用了 tproxy 的路由器上，为什么已经建立的国内长连接有时会被误劫持或断线？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见原因是没有在策略规则前跳过已放行集合，或者在规则重载时未清理已有 conntrack 状态。此外，如果路由表 100 中的 local 路由覆盖了本机与上游网关之间的控制报文（如 DHCP、PPPoE 维持包或 WAN 口入站管理连接），也会导致掉线。因此必须在规则头部强制放行 iifname 为 lo、本地接口地址以及私有和组播网段。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 meta l4proto { tcp, udp } socket transparent 1 预判有什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是 TPROXY 经典优化“TPROXY divert”在 nftables 中的等价实现。在 PREROUTING 链中，对于已经存在对应本地透明监听或已接管套接字的后续数据包，匹配 socket transparent 1 可以直接给它打上 fwmark 1 并 return 跳过后续所有规则与集合查询，极大降低高带宽长连接下的防火墙匹配 CPU 消耗。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 fw4 下直接调用 nft -f 加载自定义文件，重启防火墙 service firewall restart 后规则为什么会丢失？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 OpenWrt 的 firewall4 服务每次启动或接口变动重加载时，都会刷新整个 inet fw4 表或重新编译 UCI 配置。手动通过命令行导入独立表或塞入 fw4 的规则会被覆盖或脱离管理。正确的持久化姿势是将自定义 nft 片段配置在 /etc/config/firewall 的 include 区块，或写入 /usr/share/nftables.d/ 目录下的标准挂载钩子文件夹内。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何快速验证一条数据包是否真正命中了 nftables 的 TPROXY 规则和 table 100？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最直接的工程手段是在关键规则后加上 counter 和 log prefix 关键字，随后使用 nft list table inet proxy_table 观察计数器是否随请求递增。同时可以在终端执行 ip route get 1.1.1.1 mark 1 来测试策略路由表 100 是否准确返回 local 1.1.1.1 dev lo，并使用 ss -tlpn 或 ss -ulpn 确认代理进程套接字处于监听且带有透明标志。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY vs TUN 透明代理架构对比 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">Linux 无头网关部署 sing-box 与 IPv6 双栈 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">路由器安全与出海避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Linux 无头网关运行 sing-box TUN 与 TPROXY：IPv6 双栈分流、auto_redirect 与 systemd CAP_NET_ADMIN 权限隔离 - 航线引航</title>
+    <meta name="description" content="面向 Debian 与 Ubuntu 无头网关主机，深度拆解 sing-box 原生 TUN auto_route、auto_redirect 内核加速、IPv6 双栈 DNS 策略与基于 systemd CAP_NET_ADMIN 的最小权限隔离配置方案。">
+    <meta name="keywords" content="sing-box Linux 网关,sing-box TUN auto_redirect,IPv6 双栈代理,systemd CAP_NET_ADMIN,Debian 透明网关,sing-box TPROXY">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sing-box-linux-gateway-direct-tun-ipv6-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Linux 无头网关运行 sing-box TUN 与 TPROXY：IPv6 双栈分流、auto_redirect 与 systemd CAP_NET_ADMIN 权限隔离 - 航线引航">
+    <meta property="og:description" content="讲解 Debian/Ubuntu 无头服务器部署 sing-box 透明网关的 auto_redirect 架构、IPv6 分流防泄露及 systemd 能力隔离。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sing-box-linux-gateway-direct-tun-ipv6-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Linux 无头网关运行 sing-box TUN 与 TPROXY：IPv6 双栈分流、auto_redirect 与 systemd CAP_NET_ADMIN 权限隔离",
+      "description": "面向 Debian 与 Ubuntu 无头网关主机，深度拆解 sing-box 原生 TUN auto_route、auto_redirect 内核加速、IPv6 双栈 DNS 策略与基于 systemd CAP_NET_ADMIN 的最小权限隔离配置方案。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sing-box-linux-gateway-direct-tun-ipv6-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么越来越多极客选择在 Debian 或 Ubuntu 虚拟机上跑 sing-box，而不是传统 OpenWrt 固件？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "标准 Linux 发行版（如 Debian Bookworm 或 Alpine）拥有更新的内核版本、更干净的 systemd 服务管理与更稳定的软件源，不存在第三方 OpenWrt 固件中 LuCI 插件与底层防火墙版本错配的问题。同时，sing-box 原生集成了 TUN、TPROXY、DNS 分流、rule-set 规则集与自动化 nftables 注入，单进程即可承担透明网关全部核心职能。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box TUN 入站中的 auto_redirect 与 auto_route 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "auto_route 通过往 Linux 内核注入多条策略路由规则和默认路由，将流量吸入虚拟网卡，所有数据包均需经历 TUN 用户态协议栈拆包；而 auto_redirect 会在启用 auto_route 基础上进一步自动生成 nftables 规则，对需要接管的 TCP 流直接用内核 REDIRECT 导向内部监听口，或者跳过 TUN 协议栈开销，从而大幅提升网关场景下 TCP 大流量的转发吞吐并降低 CPU 占用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 systemd 非 root 专用用户运行 sing-box 时，至少需要授予哪些 Linux Capabilities？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "若启用 TUN 入站并由 sing-box 自动创建网卡和修改策略路由或 nftables，必须授予 CAP_NET_ADMIN 能力；如果服务需要直接监听 53 号 DNS 端口或 443 等 1024 以下特权端口，还必须补充 CAP_NET_BIND_SERVICE；若采用 TPROXY 且需绑定特定进程或非本地地址，部分场景也需要 CAP_NET_ADMIN 配合 IP_TRANSPARENT 套接字选项。切记不可在生产环境盲目赋予全部 root 权限。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Linux 主机作为透明网关转发局域网流量时，必须修改哪些 sysctl 内核转发参数？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "首要条件是在 /etc/sysctl.d/ 中开启 net.ipv4.ip_forward = 1 与 net.ipv6.conf.all.forwarding = 1，否则 Linux 内核会默认丢弃非发往本机 IP 的三层转发报文。此外若搭配 TPROXY 或多网口非对称结构，必须将 rp_filter 设为 0 或 2（宽松模式），并在启用 IPv6 转发后注意将接受 RA 的参数 accept_ra 设为 2，以免主机开启转发后自动停止接收上级光猫的 IPv6 路由通告。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 sing-box 1.11+ 的新路由模型下，route.auto_detect_interface 为什么在无头网关上极其关键？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当 TUN 或 auto_route 修改默认路由表把全部流量引向虚拟网卡时，sing-box 自己向远程节点发起的加密出站连接如果不绑定到物理出口网卡，就会被自己的路由表再次吸回 TUN 设备造成死循环。开启 route.auto_detect_interface 后，sing-box 会自动探测默认物理出口网卡并将所有 direct 和代理出站套接字绑定到该接口，彻底杜绝流量回环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么接入双栈网络后，直连国内网站经常先卡顿几秒再打开？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常源于 IPv6 半通环境或 DNS 返回了不可达的 AAAA 记录。比如局域网内虽然分配了本地链路或虚假 IPv6 前缀，或者代理节点自身并不支持 IPv6 出站，而浏览器按 Happy Eyeballs 算法优先尝试连接 IPv6 地址。在确定节点与上级链路具备完整双栈连通性前，可以通过将国内域名 DNS 策略设为 prefer_ipv4 或在特定出站上设定 domain_strategy 为 ipv4_only 来消除降级等待耗时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在无头 Linux 网关上部署 sing-box，为什么有时会出现大量 TIME_WAIT 或文件描述符耗尽？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "桌面或服务器发行版默认的单进程打开文件数上限（ulimit -n / LimitNOFILE）往往只有 1024。作为全网几十台设备共享的网关，浏览器并发请求、测速和 UDP 会话很容易突破千级并发套接字，进而导致代理核心报 too many open files 错误。在 systemd service 单元中务必显式设置 LimitNOFILE=1048576。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 的 strict_route 选项在网关模式下开启会带来什么影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "strict_route 为 true 时，sing-box 会注入更严格的路由阻断规则，防止部分应用或系统在特定网段（特别是 IPv6 或多网卡宿主机）逃逸出 TUN 接管范围。在单纯终端设备上这有助于防泄露；但在兼任 Docker 宿主机、KVM 宿主机或需要提供局域网本地网段共享访问的 Linux 网关上，strict_route 有可能误阻断某些内部网桥或局域网广播通信，务必配合 route_exclude_address 仔细放行内网地址段。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果不使用 Fake-IP，sing-box 网关如何通过真实 IP 实现精准域名分流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box 支持通过 route.rules 中的 action: sniff（在早期版本为 inbound.sniff）对进入的 TCP（TLS ClientHello SNI、HTTP Host）与 UDP（QUIC Initial、DNS）首包进行协议嗅探。客户端从本地 DNS 拿到真实 IP 后发起建连，网关嗅探出请求域名后直接按域名规则决定走直连还是代理，同时保留了系统自带的真实 IP 网络诊断体验。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何实时监控 systemd 下无头 sing-box 网关的规则命中与内存占用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以通过 journalctl -u sing-box -f 实时追踪路由决策日志，搭配在配置文件中启用 experimental.clash_api 监听内网管理端口（如 127.0.0.1:9090 或内网段绑定），使用浏览器访问面板即可实时查看每条连接的命中规则、出站节点和内存走势。同时可通过 systemctl status sing-box 检查当前进程所获得的精确 Capabilities 和 cgroup 内存统计。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">网关透明代理</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Linux 原生网关 · 04</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：sing-box / auto_redirect / IPv6 / systemd</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Linux 无头网关运行 sing-box TUN 与 TPROXY：IPv6 双栈分流、auto_redirect 与 systemd CAP_NET_ADMIN 权限隔离
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        用极简的 Debian 或 Alpine 无头主机运行 sing-box 充当旁路网关或主网关，已经取代臃肿的第三方固件成为硬核网络工程师的首选方案。本文深入梳理 sing-box 现代版本下的 auto_redirect 混合接管、IPv6 双栈防泄露及 systemd 非特权沙箱部署规范。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">为什么通用 Linux + sing-box 比定制图形固件更可控？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            定制旁路由固件往往将防火墙脚本、DNS 转发器、第三方 UI 插件和代理二进制耦合在一起，一旦发生版本更迭或接口变动，排障非常困难。相比之下，在干净的 Debian 12/13 或 Ubuntu LTS 上通过单一二进制运行 sing-box，所有路由表、nftables 规则和二进制规则集（<code>.srs</code>）均由一份声明式 JSON 驱动。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            借助 systemd 的 <code>DynamicUser</code> 或专用低权限账号搭配精确的 Linux Capabilities，还能避免代理进程以完整 <code>root</code> 身份暴露在公网订阅解析风险下。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 sing-box 入站机制演进：纯 TUN、TPROXY 与 auto_redirect
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Linux 网关上部署 sing-box 时，入站接管方式主要围绕以下三种路径展开。其中 <code>auto_redirect</code> 是 sing-box 针对 Linux 透明网关场景推出的标志性加速特性：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[620px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">接管模式</th>
+                                        <th class="p-3 font-semibold">底层驱动机制</th>
+                                        <th class="p-3 font-semibold">工程利弊与适用边界</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">TUN + <code>auto_route</code></td>
+                                        <td class="p-3">创建虚拟网卡并写入系统路由表，全流量进用户态协议栈</td>
+                                        <td class="p-3">开箱即用，支持 IPv4/IPv6 与全协议，但高带宽 TCP 吞吐受限于用户态协议栈拷贝</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">TUN + <code>auto_redirect</code></td>
+                                        <td class="p-3">自动生成 nftables 规则，将 TCP 透明重定向，保留 UDP 走 TUN</td>
+                                        <td class="p-3">兼具一键部署便利性与内核级 TCP 加速，显著降低 CPU 软中断，Linux 网关首选</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">独立 <code>tproxy</code> 入站</td>
+                                        <td class="p-3">人工编写独立 nftables 规则集与 <code>ip rule</code> 配合四层监听</td>
+                                        <td class="p-3">允许在防火墙层先行剥离直连流量不进代理进程，适合极低功耗硬件精细控制</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要注意的是，启用 <code>auto_redirect</code> 需要宿主机的 Linux 内核具备完整 nftables 支援（推荐内核 5.10 及以上，且包含 <code>nf_tables</code>、<code>nft_redir</code> 或 <code>nft_tproxy</code> 模块）。如果在极简容器（LXC 非特权容器）中缺少对应内核模块，应回退为纯 <code>auto_route</code> 或手动配置常规 TPROXY。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 IPv6 双栈分流策略与网关内核参数基准
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 IPv4 与 IPv6 共存的家庭宽带中，最大痛点在于“本地宽带有公网 IPv6，但代理服务端或下游规则对 IPv6 处理不完整”。这会导致部分网站解析出 AAAA 记录后既无法走通代理又被直连阻断，引发长达 10 秒以上的连接超时降级。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">sing-box 无头网关 TUN + IPv6 双栈核心片段（config.json）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "dns": {
+    "servers": [
+      { "tag": "dns_local", "type": "udp", "server": "223.5.5.5" },
+      { "tag": "dns_proxy", "type": "https", "server": "1.1.1.1", "detour": "proxy_out" }
+    ],
+    "rules": [
+      { "rule_set": "geosite-cn", "server": "dns_local" }
+    ],
+    "final": "dns_proxy",
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "address": [ "172.19.0.1/30", "fdfe:dcba:9876::1/126" ],
+      "auto_route": true,
+      "auto_redirect": true,
+      "strict_route": false,
+      "route_exclude_address": [ "192.168.0.0/16", "10.0.0.0/8", "fc00::/7" ],
+      "stack": "mixed"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "rules": [
+      { "action": "sniff" },
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "ip_is_private": true, "outbound": "direct" },
+      { "rule_set": "geoip-cn", "outbound": "direct" }
+    ]
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            上述配置中有三个关键工程细节：第一，<code>dns.strategy</code> 设为 <code>prefer_ipv4</code> 可以在国内直连具备双栈的同时避免境外节点无 IPv6 时的 AAAA 抢跑死等；第二，<code>route_exclude_address</code> 显式排除了内网私有 IPv4 与 IPv6 ULA（<code>fc00::/7</code>）网段，保障局域网 NAS 和 SSH 管理通信绝不进入 TUN；第三，对于网关宿主机自身，必须在 <code>/etc/sysctl.d/99-gateway.conf</code> 中锁定转发和 RA 行为：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+# 极其关键：开启 forwarding=1 后 Linux 默认丢弃上游 RA，设为 2 才能继续从主路由获得 IPv6 默认路由
+net.ipv6.conf.eth0.accept_ra = 2
+net.ipv4.conf.all.rp_filter = 0</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 systemd 最小权限隔离：以非 root 身份持有 CAP_NET_ADMIN
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在现代 Linux 服务器上直接用 <code>User=root</code> 运行任何解析外部订阅和复杂网络协议的代理进程是不符合安全规范的。通过 Linux Capabilities（能力集）机制，我们可以创建一个没有登录 Shell 的普通系统用户 <code>sing-box</code>，仅授予它操作网络栈所需的精确内核能力，并结合 systemd 沙箱指令锁定文件系统只读边界：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">/etc/systemd/system/sing-box.service 生产级单元配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[Unit]
+Description=sing-box Transparent Gateway Service
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sing-box
+Group=sing-box
+
+# 仅授予网络管理、特权端口绑定与原始套接字能力
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+# 最小化系统暴露面与资源防溢保护
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sing-box
+StateDirectory=sing-box
+LimitNOFILE=1048576
+
+ExecStart=/usr/bin/sing-box run -c /etc/sing-box/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            配置完成后执行 <code>systemd-analyze security sing-box.service</code>，你会发现该服务的安全暴露评分远低于裸跑的 root 守护进程。由于配置了 <code>ReadWritePaths=/var/lib/sing-box</code>，诸如 <code>cache.db</code> 持久化数据库和自动下载的 <code>.srs</code> 规则集应当统一存放在 <code>/var/lib/sing-box/</code> 目录下，而配置目录 <code>/etc/sing-box/</code> 则保持只读。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 无头网关日常巡检与异常定位命令行速查
+                        </h2>
+                        <ul class="list-disc pl-5 space-y-2.5 text-sm text-slate-300">
+                            <li><strong>核查自动注入的 nftables 规则表：</strong>当开启 <code>auto_redirect</code> 时，运行 <code>nft list tables</code> 应当能看到由 sing-box 维护的 <code>inet sing-box</code> 表；如果重启或异常退出后有残留表导致断网，可通过 <code>nft delete table inet sing-box</code> 手动清理。</li>
+                            <li><strong>验证 IPv6 网关可达性：</strong>执行 <code>ip -6 route show</code> 确认上游接口（如 <code>eth0</code>）存在 <code>default via fe80::...</code> 路由；如果开启转发后该条默认路由神秘消失，十有八九是忘记设置 <code>accept_ra = 2</code>。</li>
+                            <li><strong>检查文件句柄与 Go 内存回收压力：</strong>在低内存嵌入式网关（例如 512MB RAM 的小主机）上，可通过在 systemd 单元中添加环境变量 <code>Environment="GOMEMLIMIT=256MiB"</code>，引导 Go 运行时在逼近内存阈值前主动触发垃圾回收，防止 OOM Killer 误杀代理进程。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 Linux sing-box 无头网关常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么越来越多极客选择在 Debian 或 Ubuntu 虚拟机上跑 sing-box，而不是传统 OpenWrt 固件？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">标准 Linux 发行版（如 Debian Bookworm 或 Alpine）拥有更新的内核版本、更干净的 systemd 服务管理与更稳定的软件源，不存在第三方 OpenWrt 固件中 LuCI 插件与底层防火墙版本错配的问题。同时，sing-box 原生集成了 TUN、TPROXY、DNS 分流、rule-set 规则集与自动化 nftables 注入，单进程即可承担透明网关全部核心职能。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：sing-box TUN 入站中的 auto_redirect 与 auto_route 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">auto_route 通过往 Linux 内核注入多条策略路由规则和默认路由，将流量吸入虚拟网卡，所有数据包均需经历 TUN 用户态协议栈拆包；而 auto_redirect 会在启用 auto_route 基础上进一步自动生成 nftables 规则，对需要接管的 TCP 流直接用内核 REDIRECT 导向内部监听口，或者跳过 TUN 协议栈开销，从而大幅提升网关场景下 TCP 大流量的转发吞吐并降低 CPU 占用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：使用 systemd 非 root 专用用户运行 sing-box 时，至少需要授予哪些 Linux Capabilities？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">若启用 TUN 入站并由 sing-box 自动创建网卡和修改策略路由或 nftables，必须授予 CAP_NET_ADMIN 能力；如果服务需要直接监听 53 号 DNS 端口或 443 等 1024 以下特权端口，还必须补充 CAP_NET_BIND_SERVICE；若采用 TPROXY 且需绑定特定进程或非本地地址，部分场景也需要 CAP_NET_ADMIN 配合 IP_TRANSPARENT 套接字选项。切记不可在生产环境盲目赋予全部 root 权限。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Linux 主机作为透明网关转发局域网流量时，必须修改哪些 sysctl 内核转发参数？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">首要条件是在 /etc/sysctl.d/ 中开启 net.ipv4.ip_forward = 1 与 net.ipv6.conf.all.forwarding = 1，否则 Linux 内核会默认丢弃非发往本机 IP 的三层转发报文。此外若搭配 TPROXY 或多网口非对称结构，必须将 rp_filter 设为 0 或 2（宽松模式），并在启用 IPv6 转发后注意将接受 RA 的参数 accept_ra 设为 2，以免主机开启转发后自动停止接收上级光猫的 IPv6 路由通告。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 sing-box 1.11+ 的新路由模型下，route.auto_detect_interface 为什么在无头网关上极其关键？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当 TUN 或 auto_route 修改默认路由表把全部流量引向虚拟网卡时，sing-box 自己向远程节点发起的加密出站连接如果不绑定到物理出口网卡，就会被自己的路由表再次吸回 TUN 设备造成死循环。开启 route.auto_detect_interface 后，sing-box 会自动探测默认物理出口网卡并将所有 direct 和代理出站套接字绑定到该接口，彻底杜绝流量回环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么接入双栈网络后，直连国内网站经常先卡顿几秒再打开？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常源于 IPv6 半通环境或 DNS 返回了不可达的 AAAA 记录。比如局域网内虽然分配了本地链路或虚假 IPv6 前缀，或者代理节点自身并不支持 IPv6 出站，而浏览器按 Happy Eyeballs 算法优先尝试连接 IPv6 地址。在确定节点与上级链路具备完整双栈连通性前，可以通过将国内域名 DNS 策略设为 prefer_ipv4 或在特定出站上设定 domain_strategy 为 ipv4_only 来消除降级等待耗时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在无头 Linux 网关上部署 sing-box，为什么有时会出现大量 TIME_WAIT 或文件描述符耗尽？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">桌面或服务器发行版默认的单进程打开文件数上限（ulimit -n / LimitNOFILE）往往只有 1024。作为全网几十台设备共享的网关，浏览器并发请求、测速和 UDP 会话很容易突破千级并发套接字，进而导致代理核心报 too many open files 错误。在 systemd service 单元中务必显式设置 LimitNOFILE=1048576。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：sing-box 的 strict_route 选项在网关模式下开启会带来什么影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">strict_route 为 true 时，sing-box 会注入更严格的路由阻断规则，防止部分应用或系统在特定网段（特别是 IPv6 或多网卡宿主机）逃逸出 TUN 接管范围。在单纯终端设备上这有助于防泄露；但在兼任 Docker 宿主机、KVM 宿主机或需要提供局域网本地网段共享访问的 Linux 网关上，strict_route 有可能误阻断某些内部网桥或局域网广播通信，务必配合 route_exclude_address 仔细放行内网地址段。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如果不使用 Fake-IP，sing-box 网关如何通过真实 IP 实现精准域名分流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box 支持通过 route.rules 中的 action: sniff（在早期版本为 inbound.sniff）对进入的 TCP（TLS ClientHello SNI、HTTP Host）与 UDP（QUIC Initial、DNS）首包进行协议嗅探。客户端从本地 DNS 拿到真实 IP 后发起建连，网关嗅探出请求域名后直接按域名规则决定走直连还是代理，同时保留了系统自带的真实 IP 网络诊断体验。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何实时监控 systemd 下无头 sing-box 网关的规则命中与内存占用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以通过 journalctl -u sing-box -f 实时追踪路由决策日志，搭配在配置文件中启用 experimental.clash_api 监听内网管理端口（如 127.0.0.1:9090 或内网段绑定），使用浏览器访问面板即可实时查看每条连接的命中规则、出站节点和内存走势。同时可通过 systemctl status sing-box 检查当前进程所获得的精确 Capabilities 和 cgroup 内存统计。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY vs TUN 透明代理架构对比 &rarr;</a>
+                            <a href="geoip-geosite-srs-rule-database-maintenance.html" class="text-cyan-400 hover:underline">.srs 规则集结构与规则库维护指南 &rarr;</a>
+                            <a href="tailscale-derp-overlay-coexist-proxy-routing.html" class="text-emerald-400 hover:underline">Tailscale 异地组网与代理路由共存配置 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>v2rayN 多内核调度架构：Xray-core 与 sing-box 协同路由、协议版本兼容与自定义路由模板实战 - 航线引航</title>
+    <meta name="description" content="深度解析跨平台客户端 v2rayN 的多内核调度架构，阐述其如何在 Xray-core 与 sing-box 双引擎之间自动分配协议栈（VLESS XHTTP/Reality、Hysteria2、TUIC）、处理 TUN 模式接管、版本升级兼容以及编写跨内核统一的 JSON 路由规则集模板。">
+    <meta name="keywords" content="v2rayN 多内核,Xray-core vs sing-box,v2rayN 路由模板,v2rayN TUN 模式,协议兼容矩阵,CoreType">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/v2rayn-multi-core-routing-xray-singbox-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="v2rayN 多内核调度架构：Xray-core 与 sing-box 协同路由、协议版本兼容与自定义路由模板实战 - 航线引航">
+    <meta property="og:description" content="搞懂 v2rayN 7.x 跨平台客户端底层的 Xray 与 sing-box 双内核调度逻辑、TUN 模式分流与自定义路由规则设计。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/v2rayn-multi-core-routing-xray-singbox-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "v2rayN 多内核调度架构：Xray-core 与 sing-box 协同路由、协议版本兼容与自定义路由模板实战",
+      "description": "深度解析跨平台客户端 v2rayN 的多内核调度架构，阐述其如何在 Xray-core 与 sing-box 双引擎之间自动分配协议栈（VLESS XHTTP/Reality、Hysteria2、TUIC）、处理 TUN 模式接管、版本升级兼容以及编写跨内核统一的 JSON 路由规则集模板。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/v2rayn-multi-core-routing-xray-singbox-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "v2rayN 为什么要同时内置 Xray-core 与 sing-box 两个代理内核，而不是只保留一个？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "两大内核在协议生态演进上形成了天然互补：Xray-core 是 XTLS Vision 流控、REALITY 以及 XHTTP（SplitHTTP）的原生发源地，更新速度快且对 VLESS 专属特性支持最完整；而 sing-box 则在现代 UDP 传输协议（Hysteria2、TUIC v5、AnyTLS、WireGuard）以及跨平台原生 TUN 虚拟网卡接管、.srs 规则集引擎方面遥遥领先。v2rayN 采用多内核架构，能够让用户在同一个界面下无感调用两个生态的最强实现。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 v2rayN 中，如果我选中一个 VLESS 节点并开启 TUN 模式，后台到底运行了几个内核？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "默认情况下，v2rayN 会在开启 TUN 模式时采用双进程接力或单核切替策略：如果当前节点类型为 Xray 专属协议（例如 XHTTP 或特定 Xray 配置），v2rayN 会启动 sing-box 负责接管底层 TUN 虚拟网卡流量和 DNS 劫持，再把命中代理规则的流量通过本地 SOCKS 端口转发给后台同步运行的 Xray-core 出站；而如果节点是 Hysteria2 或标准 VLESS，则可以直接由 sing-box 单内核同时完成 TUN 入站与协议出站，消除额外回环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 v2rayN 的 CoreType 设置中指定某个协议强制使用 Xray 或 sing-box？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 v2rayN 设置中的 CoreType（内核类型配置）菜单下，你可以按协议类别（如 VLESS、VMess、Trojan、Shadowsocks、Socks、Hysteria2、TUIC、WireGuard）分别绑定默认内核，也可以在编辑单条服务器节点时手动覆写其运行内核。常见最佳实践是将 VLESS、VMess 与 XHTTP 默认绑定到 Xray，而将 Hysteria2、TUIC、AnyTLS 与 WireGuard 绑定到 sing-box。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么升级了最新版的 sing-box 内核文件到 v2rayN 目录后，启动却报配置格式错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box 在 v1.11 与 v1.12 版本连续引入了破坏性配置语法变更（例如废弃 inbound sniff、重构 dns.servers 对象结构并下线 legacy geoip 模块）。如果主程序 v2rayN 本身的版本停留在较早发布期，其内置的配置生成器生成的依然是旧版 JSON Schema，直接手动替换新版 sing-box 二进制文件就会触发内核校验报错。必须确保 v2rayN GUI 主程序版本与所搭配的 sing-box 核心版本处于官方兼容矩阵内。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayN 的高级路由规则集（Routing）如何在 Xray 和 sing-box 之间通用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "v2rayN 在应用层抽象出了一套统一的中立路由规则模型（包含 domain、ip、port、protocol、network、process 等条件）。用户只需在 GUI 路由规则编辑器内维护一套逻辑规则集，v2rayN 在启动特定内核前会自动把这套中立规则翻译并渲染成对应内核所需的原生配置语法（Xray 的 routing.rules 格式或 sing-box 的 route.rules 与 rule_set 格式）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 v2rayN 中使用 process（进程名）分流规则时，只有开启 TUN 模式才稳定生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在普通的系统代理（HTTP/SOCKS5 本地端口）模式下，浏览器或应用连接的是本地 127.0.0.1 端口，部分多进程软件或中转服务由子进程发起代理请求，甚至系统内仅暴露出本地回环转发进程，导致内核无法准确追踪原始业务进程名。开启 TUN 模式后，sing-box 直接在操作系统网络套接字表（Socket Table）层面抓取每个外发 IP 包对应的 PID 与可执行文件名，进程分流准确度可达百分之百。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 v2rayN 7.x 跨平台版本（Linux / macOS）上如何使用原生的系统代理和 TUN？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "v2rayN 自 7.x 起重构为基于 .NET Avalonia 的跨平台架构，已原生支持 Windows、macOS 与主流 Linux 桌面环境（Ubuntu/Arch/Debian）。在 macOS 和 Linux 上开启 TUN 同样依赖内核提权，可在设置中开启提权运行或通过系统密码授权赋予 sing-box 二进制 CAP_NET_ADMIN 能力或 root 权限拉起虚拟网卡。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayN 导入 Clash Meta（Mihomo）格式的订阅链接时需要注意什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "虽然 v2rayN 支持直接导入订阅并尝试解析部分 Clash YAML 节点，但它本身并不是基于 Mihomo 内核设计的客户端，无法直接运行 Mihomo 配置文件里复杂的 proxy-groups 策略组与 rule-providers 规则集。若订阅提供的是纯节点列表，v2rayN 可提取节点并交由自身路由引擎调度；若依赖机场内置的复杂 YAML 策略组，建议改用基于 Mihomo 的客户端或在 v2rayN 内重新配置对应的通用路由模板。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xray-core 的 domainStrategy（域名策略）在 v2rayN 中设成 IPIfNonMatch 还是 AsIs 更好？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果路由规则以域名和 geosite 为主，且期望最大程度防止本地 DNS 泄漏、把域名直接打包给代理节点远端解析，建议设为 AsIs 或配合嗅探使用；只有当你的路由表里包含大量需要靠目标 IP 归属国家（如 geoip:cn）做兜底直连的规则时，才应设为 IPIfNonMatch，这样只有前面的域名规则都未命中时，Xray 才会触发本地 DNS 查询去匹配后续 IP 规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayN 启动双内核协同（sing-box TUN + Xray 出站）会带来明显的性能损耗吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "数据包在本地会经历 TUN 进入 sing-box 再经本地环回（127.0.0.1）转发给 Xray-core，虽然多了一次用户态本地回环拷贝，但在现代多核桌面 CPU 上额外延迟通常不足 0.2 毫秒，千兆以内带宽几乎感知不到瓶颈。只有当你在低功耗老旧主机跑极高并发测速时，才建议直接将通用节点切为 sing-box 单核直管以节省一次本地内存转发开销。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">多内核客户端实践</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">双内核调度 · 015</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：v2rayN 7.x / Xray-core / sing-box</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        v2rayN 多内核调度架构：Xray-core 与 sing-box 协同路由、协议版本兼容与自定义路由模板实战
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        v2rayN 已从早期的单一 Windows V2Ray 壳工具，演进为跨 Windows / macOS / Linux 的多内核调度中心。面对 Xray-core 与 sing-box 两大平行演进的开源生态，理解其底层是如何分配协议、协同接力 TUN 流量并规避内核版本不匹配报错，是构建高可用桌面网络工作站的关键一步。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">为什么多内核“分工调度”比单一全能内核更具工程弹性？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在开源协议发展的两条主要技术路线上，<strong>Xray-core</strong> 始终占据着 VLESS 生态的前沿阵地：诸如 <code>xtls-rprx-vision</code> 流控以及近期迭代极快的 <code>XHTTP</code>（SplitHTTP）和上下行分离机制，都由 Xray 率先定义并持续调优。而 <strong>sing-box</strong> 则在通用性上表现卓越：不仅原生支撑 <code>Hysteria2</code>、<code>TUIC v5</code>、<code>AnyTLS</code>、<code>WireGuard</code> 与 <code>ShadowTLS</code>，更内置了一流的跨平台 TUN 虚拟网卡、进程级别分流和 <code>.srs</code> 二进制规则引擎。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            v2rayN 的架构师没有强行押注某一个内核，而是在前端做了一层配置编译器（Config Generator）和内核调度器：根据用户当前选择的节点类型和工作模式，动态生成相应内核的原生 JSON 配置并管理其子进程生命周期。
+                        </p>
+                    </div>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 协议绑定矩阵（CoreType）与 TUN 双核接力链路
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 v2rayN 的“设置 &rarr; 内核类型配置（CoreType）”中，用户决定了每一种传输协议应当交给哪枚引擎执行。然而一旦打开了底部的 <strong>TUN 模式开关</strong>，调度拓扑就会发生精妙的变化——因为 Xray-core 本身并不适合担任桌面系统的全平台 TUN 控制器，此时 sing-box 会承担起三层虚拟网卡总管的职责：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">节点协议类型</th>
+                                        <th class="p-3 font-semibold">推荐 CoreType 绑定</th>
+                                        <th class="p-3 font-semibold">系统代理模式链路</th>
+                                        <th class="p-3 font-semibold">TUN 模式实际运行拓扑</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">VLESS (XHTTP / Vision / Reality)</td>
+                                        <td class="p-3 text-emerald-300 font-semibold">Xray-core</td>
+                                        <td class="p-3">本地 10808 &rarr; Xray-core 直连出站</td>
+                                        <td class="p-3">Wintun &rarr; sing-box (分流/DNS) &rarr; 本地 Socks &rarr; Xray-core 出站</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Hysteria2 / TUIC v5 / AnyTLS</td>
+                                        <td class="p-3 text-cyan-300 font-semibold">sing-box</td>
+                                        <td class="p-3">本地 10808 &rarr; sing-box 直连出站</td>
+                                        <td class="p-3">Wintun &rarr; sing-box 单内核完成分流与协议出站（零本地回环）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">VMess / Trojan / SS-2022</td>
+                                        <td class="p-3">Xray 或 sing-box 均可</td>
+                                        <td class="p-3">按选定内核单进程出站</td>
+                                        <td class="p-3">若绑定 sing-box 则单核直通；若绑定 Xray 则走双核接力</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-200">WireGuard</td>
+                                        <td class="p-3 text-cyan-300 font-semibold">sing-box</td>
+                                        <td class="p-3">本地 10808 &rarr; sing-box WireGuard 出站</td>
+                                        <td class="p-3">Wintun &rarr; sing-box 单核直连封装（支持自定义 MTU 与 Reserved）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            理解这张表格可以立刻解释一个常见困惑：为什么开启 TUN 模式且使用 Xray 节点时，在任务管理器里会同时看到 <code>sing-box.exe</code> 和 <code>xray.exe</code> 两个进程？这是因为 v2rayN 让 sing-box 负责管理复杂的 Wintun 驱动、拦截 53 端口 DNS 并在本地完成初始路由分流（直连流量直接由 sing-box 放出），然后只把真正需要走代理的数据包通过回环端口喂给后面的 Xray 进程加密发出，既保留了 Xray 协议的完整支持，又享受到 sing-box 的系统级接管能力。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 跨内核统一路由模板设计与导出调试
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            v2rayN 在“路由设置（Routing Setting）”中设计了一套与内核解耦的高级规则编辑器。你在这里建立的每一条规则，都会在运行时分别被编译成 Xray 的 <code>routing.rules</code> 以及 sing-box 的 <code>route.rules</code>。为了避免出现“切到 Xray 分流正常，切到 sing-box 却漏网”的割裂体验，编写通用模板时应遵守几项兼容准则：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>优先采用标准 Geosite / GeoIP 语义标签：</strong>使用如 <code>geosite:cn</code>、<code>geosite:geolocation-!cn</code>、<code>geosite:openai</code>、<code>geoip:private</code>、<code>geoip:cn</code> 等标准社区标签，v2rayN 会自动将其映射为 Xray 的 <code>geosite.dat</code> 或 sing-box 对应 <code>.srs</code> 规则集下载与挂载。</li>
+                            <li><strong>慎用专有正则与过深进程匹配：</strong>在 <code>domain</code> 规则中使用 <code>domain:</code>（后缀匹配）和 <code>full:</code>（精确匹配）在两大内核上高度一致；若使用正则表达式，Xray 采用 Go RE2 语法，因此尽量避免使用环视断言等 PCRE 独有特性。对于 <code>process</code> 进程名匹配，记住在 TUN 模式下由 sing-box 直接提取，效果远高于系统代理模式。</li>
+                            <li><strong>自定义基础模板覆盖与导出检验：</strong>v2rayN 允许高级用户导入导出整个路由规则集 JSON，还支持查看实际生成的底层内核配置文件（在软件界面选择“导出所选服务器配置为客户端配置”或直接检查运行目录 <code>guiConfigs/config.json</code> 与 <code>configPre.json</code>）。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">v2rayN 通用中立路由规则集导入 JSON 示例（兼顾直连加速、广告屏蔽与 AI 专线）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[
+  {
+    "remarks": "1-阻断广告与隐私追踪",
+    "outboundTag": "block",
+    "domain": ["geosite:category-ads-all"],
+    "enabled": true
+  },
+  {
+    "remarks": "2-强制 UDP 443 降级避免 QUIC 断流",
+    "outboundTag": "block",
+    "network": "udp",
+    "port": "443",
+    "enabled": true
+  },
+  {
+    "remarks": "3-AI 研发服务走高净值节点组",
+    "outboundTag": "proxy",
+    "domain": ["geosite:openai", "geosite:anthropic", "domain:claude.ai"],
+    "enabled": true
+  },
+  {
+    "remarks": "4-内网与国内站点直连",
+    "outboundTag": "direct",
+    "domain": ["geosite:cn", "geosite:private"],
+    "ip": ["geoip:private", "geoip:cn"],
+    "enabled": true
+  }
+]</code></pre>
+                        </div>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 致命坑位排查：版本步进错位、DNS 策略与端口占用
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            由于 v2rayN 允许用户随时单独下载更新本地 <code>bin/xray</code> 和 <code>bin/sing_box</code> 目录下的可执行文件，版本步进错位是日常报错的头号元凶。以下是工程排障时的三大关键核对点：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2.5 text-sm text-slate-300">
+                            <li><strong>遵循主程序与内核的兼容窗口：</strong>特别是从 sing-box v1.10 跨向 v1.11/v1.12 时，由于官方移除了入站 <code>sniff</code> 参数并改造了 <code>dns.servers</code> 结构，<strong>切勿</strong>给旧版 v2rayN 硬塞最新版 sing-box 核心，应当先将 v2rayN 升级至最新对应发行版，再使用内置的“检查更新 &rarr; 核心更新”一键同步经过适配验证的内核版本。</li>
+                            <li><strong>明确区分 <code>domainStrategy</code>（Xray）与 DNS 解析策略：</strong>在 v2rayN 的基础设置中，Xray 默认推荐 <code>IPIfNonMatch</code>。这意味着前面所有纯域名规则（如 <code>geosite:cn</code>）匹配失败后，Xray 才会在本地调用配置好的上游 DNS 解析成 IP 再去对比 <code>geoip:cn</code>。如果你有极高的防 DNS 泄漏要求且无需靠 IP 兜底分流，可将其改为 <code>AsIs</code>，令未命中域名的流量无条件转交远端节点解析。</li>
+                            <li><strong>检查本地多核端口冲突（10808 / 10809 / 10810）：</strong>当开启双核协同模式时，sing-box 与 Xray 会按递增值占用相邻的本地监听端口。如果此时系统后台还运行着 Clash、Docker 容器或残留的旧内核僵尸进程，会导致内核拉起直接退出并报错 <code>bind: Only one usage of each socket address is normally permitted</code>。此时应打开系统资源监视器清理残留进程，或在设置里把起始本地监听端口改为高位非冲突端口（如 <code>20808</code>）。</li>
+                        </ol>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 v2rayN 多内核协同常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：v2rayN 为什么要同时内置 Xray-core 与 sing-box 两个代理内核，而不是只保留一个？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">两大内核在协议生态演进上形成了天然互补：Xray-core 是 XTLS Vision 流控、REALITY 以及 XHTTP（SplitHTTP）的原生发源地，更新速度快且对 VLESS 专属特性支持最完整；而 sing-box 则在现代 UDP 传输协议（Hysteria2、TUIC v5、AnyTLS、WireGuard）以及跨平台原生 TUN 虚拟网卡接管、.srs 规则集引擎方面遥遥领先。v2rayN 采用多内核架构，能够让用户在同一个界面下无感调用两个生态的最强实现。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在 v2rayN 中，如果我选中一个 VLESS 节点并开启 TUN 模式，后台到底运行了几个内核？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">默认情况下，v2rayN 会在开启 TUN 模式时采用双进程接力或单核切替策略：如果当前节点类型为 Xray 专属协议（例如 XHTTP 或特定 Xray 配置），v2rayN 会启动 sing-box 负责接管底层 TUN 虚拟网卡流量和 DNS 劫持，再把命中代理规则的流量通过本地 SOCKS 端口转发给后台同步运行的 Xray-core 出站；而如果节点是 Hysteria2 或标准 VLESS，则可以直接由 sing-box 单内核同时完成 TUN 入站与协议出站，消除额外回环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如何在 v2rayN 的 CoreType 设置中指定某个协议强制使用 Xray 或 sing-box？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 v2rayN 设置中的 CoreType（内核类型配置）菜单下，你可以按协议类别（如 VLESS、VMess、Trojan、Shadowsocks、Socks、Hysteria2、TUIC、WireGuard）分别绑定默认内核，也可以在编辑单条服务器节点时手动覆写其运行内核。常见最佳实践是将 VLESS、VMess 与 XHTTP 默认绑定到 Xray，而将 Hysteria2、TUIC、AnyTLS 与 WireGuard 绑定到 sing-box。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么升级了最新版的 sing-box 内核文件到 v2rayN 目录后，启动却报配置格式错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box 在 v1.11 与 v1.12 版本连续引入了破坏性配置语法变更（例如废弃 inbound sniff、重构 dns.servers 对象结构并下线 legacy geoip 模块）。如果主程序 v2rayN 本身的版本停留在较早发布期，其内置的配置生成器生成的依然是旧版 JSON Schema，直接手动替换新版 sing-box 二进制文件就会触发内核校验报错。必须确保 v2rayN GUI 主程序版本与所搭配的 sing-box 核心版本处于官方兼容矩阵内。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：v2rayN 的高级路由规则集（Routing）如何在 Xray 和 sing-box 之间通用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">v2rayN 在应用层抽象出了一套统一的中立路由规则模型（包含 domain、ip、port、protocol、network、process 等条件）。用户只需在 GUI 路由规则编辑器内维护一套逻辑规则集，v2rayN 在启动特定内核前会自动把这套中立规则翻译并渲染成对应内核所需的原生配置语法（Xray 的 routing.rules 格式或 sing-box 的 route.rules 与 rule_set 格式）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在 v2rayN 中使用 process（进程名）分流规则时，只有开启 TUN 模式才稳定生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在普通的系统代理（HTTP/SOCKS5 本地端口）模式下，浏览器或应用连接的是本地 127.0.0.1 端口，部分多进程软件或中转服务由子进程发起代理请求，甚至系统内仅暴露出本地回环转发进程，导致内核无法准确追踪原始业务进程名。开启 TUN 模式后，sing-box 直接在操作系统网络套接字表（Socket Table）层面抓取每个外发 IP 包对应的 PID 与可执行文件名，进程分流准确度可达百分之百。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在 v2rayN 7.x 跨平台版本（Linux / macOS）上如何使用原生的系统代理和 TUN？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">v2rayN 自 7.x 起重构为基于 .NET Avalonia 的跨平台架构，已原生支持 Windows、macOS 与主流 Linux 桌面环境（Ubuntu/Arch/Debian）。在 macOS 和 Linux 上开启 TUN 同样依赖内核提权，可在设置中开启提权运行或通过系统密码授权赋予 sing-box 二进制 CAP_NET_ADMIN 能力或 root 权限拉起虚拟网卡。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：v2rayN 导入 Clash Meta（Mihomo）格式的订阅链接时需要注意什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">虽然 v2rayN 支持直接导入订阅并尝试解析部分 Clash YAML 节点，但它本身并不是基于 Mihomo 内核设计的客户端，无法直接运行 Mihomo 配置文件里复杂的 proxy-groups 策略组与 rule-providers 规则集。若订阅提供的是纯节点列表，v2rayN 可提取节点并交由自身路由引擎调度；若依赖机场内置的复杂 YAML 策略组，建议改用基于 Mihomo 的客户端或在 v2rayN 内重新配置对应的通用路由模板。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Xray-core 的 domainStrategy（域名策略）在 v2rayN 中设成 IPIfNonMatch 还是 AsIs 更好？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果路由规则以域名和 geosite 为主，且期望最大程度防止本地 DNS 泄漏、把域名直接打包给代理节点远端解析，建议设为 AsIs 或配合嗅探使用；只有当你的路由表里包含大量需要靠目标 IP 归属国家（如 geoip:cn）做兜底直连的规则时，才应设为 IPIfNonMatch，这样只有前面的域名规则都未命中时，Xray 才会触发本地 DNS 查询去匹配后续 IP 规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：v2rayN 启动双内核协同（sing-box TUN + Xray 出站）会带来明显的性能损耗吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">数据包在本地会经历 TUN 进入 sing-box 再经本地环回（127.0.0.1）转发给 Xray-core，虽然多了一次用户态本地回环拷贝，但在现代多核桌面 CPU 上额外延迟通常不足 0.2 毫秒，千兆以内带宽几乎感知不到瓶颈。只有当你在低功耗老旧主机跑极高并发测速时，才建议直接将通用节点切为 sing-box 单核直管以节省一次本地内存转发开销。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="xray-core-xhttp-splithttp-transport-guide.html" class="text-cyan-400 hover:underline">Xray XHTTP/SplitHTTP 传输深度剖析 &rarr;</a>
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box v1.12+ 规则动作与 .srs 编译 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash Verge Rev Wintun 与协议栈对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

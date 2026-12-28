@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>四/七层端口中转软件对比：Realm 零拷贝 TOML、HAProxy send-proxy-v2 与 Gost 评估 - 航线引航</title>
+    <meta name="description" content="全面横评跨境中转服务器三大主流转发工具 Realm、HAProxy 与 Gost v3，深入拆解 Realm 的 Rust 异步与 zero-copy 性能、HAProxy TCP mode 与 send-proxy-v2 真实 IP 透传、Gost v3 加密隧道打包，并提供生产可用配置模板。">
+    <meta name="keywords" content="Realm 端口转发,Realm config.toml,HAProxy send-proxy-v2,Gost v3 proxyProtocol,零拷贝转发,中转机负载均衡,PROXY protocol v2">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/realm-haproxy-gost-port-forwarding-relay-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="四/七层端口中转软件对比：Realm 零拷贝 TOML、HAProxy send-proxy-v2 与 Gost 评估 - 航线引航">
+    <meta property="og:description" content="对比 Realm、HAProxy 与 Gost v3 在中转节点上的内存/CPU 占用、UDP 转发、健康检查与 PROXY protocol v2 透传细节。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/realm-haproxy-gost-port-forwarding-relay-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "四/七层端口中转软件对比：Realm 零拷贝 TOML、HAProxy send-proxy-v2 与 Gost 评估",
+      "description": "全面横评跨境中转服务器三大主流转发工具 Realm、HAProxy 与 Gost v3，深入拆解 Realm 的 Rust 异步与 zero-copy 性能、HAProxy TCP mode 与 send-proxy-v2 真实 IP 透传、Gost v3 加密隧道打包，并提供生产可用配置模板。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/realm-haproxy-gost-port-forwarding-relay-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "在自建跨境中转机上，Realm、HAProxy 和 Gost 三者的核心定位差异是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Realm 是基于 Rust 异步运行时（Tokio）编写的极简纯四层 TCP/UDP 端口转发器，以极低的内存占用与支持 Linux splice 零拷贝著称；HAProxy 是工业级高可用 TCP/HTTP 负载均衡器，擅长多后端健康检查、权重故障转移与精细连接限流，但本身不支持 UDP 转发；Gost v3 则是全能型 Go 语言网络隧道套件，除了端口转发外还能在“入口端到落地端”之间构建额外加密隧道（如 relay+tls 或 ws），适合国内到境外需要二次封装传输层的公网中转。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Realm 的“zero-copy（零拷贝）”机制是如何节省中转机 CPU 的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统的用户态代理转发每次收发数据时，需要将数据包从内核态 Socket 缓冲区拷贝进用户态应用内存，然后再从用户态拷贝回发往后端的内核态 Socket，产生两次内存拷贝与多次上下文切换。而在 Linux 平台运行 Realm 并开启默认特性（或 zero_copy 相关选项）时，程序会调用内核级 splice 系统调用，直接在两个内核管道描述符之间搬运页缓存指针，让大流量吞吐下的 CPU 占用大幅下降。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是 PROXY protocol v2（send-proxy-v2），中转为什么要开启它？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当用户流量经过中转机转发到后端的落地代理或 Nginx/Xray 时，如果没有额外元数据通知，后端看到的源 IP 全都是中转机的内网或公网 IP，导致后端审计日志失真、单用户连接数限流无法区分真实终端。开启 PROXY protocol v2 后，中转端会在 TCP 建立后立刻发送一段紧凑二进制头，将用户的真实源 IP 和源端口无损透传给后端支持 accept-proxy 的服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 send-proxy-v2 或 Realm 的 send_proxy = true 后，为什么有时节点直接连不上？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是由于中转端与落地端协议不匹配导致的。PROXY protocol v2 必须在“发送端（中转机）”和“接收端（落地机）”同时成对开启：如果中转机在发出数据时强行在包头最前面插了二进制的 PROXY v2 头部，而落地端的 Xray/sing-box/Nginx 没有开启对应的 acceptProxyProtocol 解析，落地端就会把 PROXY 头部当成非法 TLS ClientHello 字节并直接复位断开连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么说如果在公网直接中转裸加密流量，Realm 和 HAProxy 会有被特征识别的风险，而 Gost 不会？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Realm 和 HAProxy 只做透明端口搬运，不改变数据包里面的任何字节特征。如果你在中转机与落地机之间穿越的是普通公网而不是 IEPL/IPLC 物理内网专线，且后端跑的是早年裸 Shadowsocks 等弱特征协议，流量依然直接暴露在国际出口 DPI 审查视野下。而 Gost v3 可以在中转机和落地机之间再包一层标准的 TLS、WebSocket 或 WSS 隧道（中转解密卸载、落地再拆封），能有效抹平公网长途段的原始协议特征。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "HAProxy 不支持 UDP 转发，如果我需要同时中转 TCP 和 QUIC/Hysteria2 怎么办？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在需要高频故障切换（Failover）的复杂场景下，可以采用混合部署模式：用 HAProxy 专门接管 443 TCP 入口并配置多后端健康探针（check inter 3s）以保证网页和 API 高可用；同时在同台机器另起轻量级的 Realm 进程专门接管目标端口的 UDP 流量，或者直接全面改用原生支持 TCP 与 UDP 双协议栈转发的 Realm 配合外部健康监控脚本动态重载配置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Realm 在配置 TOML 时，为什么最好把 UDP 超时和 use_udp 显式规划好？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "虽然在 Realm 的 [network] 全局段启用 use_udp = true 即可同时监听同端口的 TCP 与 UDP，但如果你只在公网用不到 UDP 的业务上盲目放开大并发 UDP，或者在开启 send_proxy = true 的同时转发 UDP（注意标准 PROXY protocol v2 面向连接流，一般代理内核的 accept-proxy 仅针对 TCP 流，不能随便向普通后端 UDP 端口塞入 PROXY 头），会导致 UDP 包被后端错误丢弃。建议在 [endpoints.network] 里按端口粒度和协议需求单独覆盖。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "相比直接写内核 iptables NAT 转发，为什么现在运维更推荐用 Realm 或 HAProxy？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "iptables PREROUTING/MASQUERADE 内核转发虽然几乎零额外开销，但在落地机使用动态 DDNS 域名时，iptables 只会在规则加载瞬间把域名解析成死 IP，一旦落地换了 IP 转发就立刻瘫痪；而且内核 conntrack 表在高并发下调优门槛高、无法做应用层负载探针或透传 PROXY protocol。Realm 内置定期 DNS 动态重解析且配置直观，HAProxy 则自带完善的状态探针与连接监控面板，运维可维护性高出数倍。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 Gost v3 进行“端口转发 + 隧道加密”时，应该如何防范双层嵌套引发的 MTU 问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当 Gost 仅仅作为 tcp/udp 透明端口转发（不启用外层 TLS 或 WSS）时，中转端和客户机共享常规的 TCP MSS 协商，一般不会带来额外 MTU 缩水；但如果 Gost 启用了跨公网的 relay+tls 或 kcp/quic 隧道打包，就必须注意中转机的外层网卡与路径 MTU，并在软路由或中转出口配置好 TCP MSS Clamping，防止大尺寸数据包在隧道封装边界触发分片卡死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "单台 1核 512MB 内存的小规格中转 VPS，运行这三款工具的并发承载力如何？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 512MB 极限内存下，静态编译的 Realm 表现最惊艳，空载内存往往仅 5MB 至 15MB，万级并发连接下依然极其稳健；HAProxy（单进程事件驱动 epoll 模型）内存占用同样非常克制（通常 20MB–40MB 左右）且 TCP 吞吐极高；而基于 Go 语言编写的 Gost v3 由于带有 Goroutine 调度栈与运行时 GC，在万级并发或高频加密转发时的常驻内存会明显高于前两者，建议至少保留 512MB 以上余量并合理设置 GOMEMLIMIT。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">中转与转发架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">组网与中转 · 10</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：Realm TOML / HAProxy send-proxy-v2 / Gost v3</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        四/七层端口中转软件对比：Realm 零拷贝 TOML、HAProxy send-proxy-v2 与 Gost 评估
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        拥有自己的国内 BGP 入口机或香港 IEPL 跳板机后，中转端该用什么软件把流量最轻量、最稳定地投递到海外落地机？本文从零拷贝内核机制、UDP 并发支持度、健康探测以及 <code>PROXY protocol v2</code> 真实源 IP 透传四大工程维度，深度横评 <strong>Realm</strong>、<strong>HAProxy</strong> 与 <strong>Gost v3</strong>。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 leading-relaxed text-sm sm:text-base">
+                    <section>
+                        <h2 class="text-xl sm:text-2xl font-bold mt-2 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、三大中转转发器核心架构与能力矩阵
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full text-left border-collapse rounded-xl overflow-hidden bg-[#0b1329] border border-slate-800 text-xs sm:text-sm">
+                                <thead>
+                                    <tr class="bg-slate-900/90 text-cyan-300 border-b border-slate-800">
+                                        <th class="p-3 font-semibold">评估维度</th>
+                                        <th class="p-3 font-semibold">Realm (Rust)</th>
+                                        <th class="p-3 font-semibold">HAProxy (C)</th>
+                                        <th class="p-3 font-semibold">Gost v3 (Go)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800/80 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">核心定位</td>
+                                        <td class="p-3 text-emerald-300">极致轻量化四层 TCP/UDP 转发</td>
+                                        <td class="p-3 text-cyan-300">企业级高可用四/七层负载均衡</td>
+                                        <td class="p-3 text-amber-300">全功能多协议隧道封装与中继</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">零拷贝 (zero-copy)</td>
+                                        <td class="p-3 font-semibold text-emerald-400">支持 Linux splice 零拷贝搬运</td>
+                                        <td class="p-3">TCP mode 支持内核 <code>splice</code></td>
+                                        <td class="p-3">用户态 io.Copy 内存拷贝（无 splice）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">UDP 端口转发</td>
+                                        <td class="p-3 text-emerald-400">原生双栈支持 (Hysteria2/TUIC 友好)</td>
+                                        <td class="p-3 text-rose-400">不支持（仅 TCP / HTTP / QUIC 前端）</td>
+                                        <td class="p-3 text-emerald-400">支持（并支持 UDP-over-TCP 打包）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">PROXY Protocol v2</td>
+                                        <td class="p-3 font-mono text-xs"><code>send_proxy_version = 2</code></td>
+                                        <td class="p-3 font-mono text-xs"><code>send-proxy-v2</code> / <code>accept-proxy</code></td>
+                                        <td class="p-3 font-mono text-xs"><code>proxyProtocol: 2</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">动态负载与健康探针</td>
+                                        <td class="p-3">基础轮询与定期 DNS 刷新</td>
+                                        <td class="p-3 text-emerald-400">极强（多后端权重、故障毫秒秒切）</td>
+                                        <td class="p-3">支持基础策略分发与隧道加密传输</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <section>
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、Realm 生产级 TOML 配置：零拷贝与 PROXY Protocol v2 透传
+                        </h2>
+                        <p class="mb-4">
+                            对于绝大多数已经使用内网专线（IEPL/IPLC）或拥有干净公网直连隧道的场景，<strong>Realm</strong> 几乎是单机中转性能的天花板：单个静态二进制、5–15MB 极低内存占满、原生支持动态 DDNS 重解析与 Linux <code>splice</code> 零拷贝。同时，通过 <code>send_proxy</code> 还能把终端真实 IP 无损传递给后端落地机上的 Xray/sing-box 或 Nginx：
+                        </p>
+<pre class="p-4 rounded-xl bg-[#070d1f] border border-slate-800 text-xs font-mono text-cyan-200 overflow-x-auto leading-relaxed"># /etc/realm/config.toml
+[log]
+level = "warn"
+output = "/var/log/realm.log"
+
+[dns]
+# 定期自动重解析落地机的动态 DDNS 域名
+mode = "ipv4_and_ipv6"
+protocol = "tcp_and_udp"
+min_ttl = 60
+max_ttl = 300
+
+[network]
+no_tcp = false
+use_udp = true
+zero_copy = true          # 开启 Linux splice 内核零拷贝减少 CPU 上下文切换
+tcp_timeout = 5
+udp_timeout = 30
+
+# 端口1：纯四层透传至海外 Reality 节点（关闭 send_proxy，防止破坏原版 TLS 指纹或未启用 acceptProxy 的落地）
+[[endpoints]]
+listen = "0.0.0.0:18443"
+remote = "lax-reality.example.com:443"
+
+# 端口2：为后端开启了 acceptProxyProtocol 的落地机透传真实访客 IP（需后端成对配置）
+[[endpoints]]
+listen = "0.0.0.0:28443"
+remote = "203.0.113.50:443"
+[endpoints.network]
+use_udp = false           # PROXY Protocol v2 仅面向 TCP 流；禁用本端口 UDP 避免错插报头
+send_proxy = true
+send_proxy_version = 2</pre>
+                    </section>
+
+                    <section>
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、HAProxy 多后端高可用调度与 Gost v3 公网加密隧道打包
+                        </h2>
+                        <p class="mb-4">
+                            当你拥有多条跨境海缆出口（例如同时接入香港、新加坡两台落地）希望主备自动切换，或者需要在没有专线保护的公网中转段“隐匿原始协议特征”时，就轮到 <strong>HAProxy</strong> 与 <strong>Gost v3</strong> 登场：
+                        </p>
+
+                        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 my-4">
+                            <div>
+                                <div class="text-xs font-mono text-cyan-300 mb-2">HAProxy (haproxy.cfg) — 主备故障切换 + send-proxy-v2</div>
+<pre class="p-4 rounded-xl bg-[#070d1f] border border-slate-800 text-xs font-mono text-cyan-200 overflow-x-auto leading-relaxed">defaults
+    mode tcp
+    option tcplog
+    option splice-auto
+    timeout connect 5s
+    timeout client  60s
+    timeout server  60s
+
+frontend relay_in
+    bind *:443
+    default_backend exit_pool
+
+backend exit_pool
+    balance roundrobin
+    # 主后端异常时，3 秒连续失败自动切至 backup 节点，并发送 PROXY v2 真实 IP
+    server hk_node 198.51.100.10:443 check inter 3s fall 3 rise 2 send-proxy-v2
+    server sg_bak  198.51.100.20:443 check inter 3s fall 3 rise 2 send-proxy-v2 backup</pre>
+                            </div>
+                            <div>
+                                <div class="text-xs font-mono text-amber-300 mb-2">Gost v3 (config.yaml) — 接收 PROXY v2 与加密中转</div>
+<pre class="p-4 rounded-xl bg-[#070d1f] border border-slate-800 text-xs font-mono text-amber-200 overflow-x-auto leading-relaxed">services:
+  # 场景 A：中转机作为入口打包进标准 TLS 隧道发往海外 Gost 落地
+  - name: public-relay-entry
+    addr: ":10443"
+    handler:
+      type: tcp
+    listener:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: tunnel-exit
+          addr: "203.0.113.88:443"
+          connector:
+            type: relay
+          dialer:
+            type: tls
+
+  # 场景 B：作为后端接收来自 Realm/HAProxy 的 PROXY v2 头
+  - name: downstream-acceptor
+    addr: ":443"
+    handler:
+      type: tcp
+      metadata:
+        proxyProtocol: 2
+    listener:
+      type: tcp</pre>
+                            </div>
+                        </div>
+
+                        <div class="p-4 rounded-xl bg-[#0b1329] border-l-4 border-emerald-500 text-xs sm:text-sm space-y-2 mt-6">
+                            <p class="font-bold text-emerald-300">生产选型决策准则：</p>
+                            <p class="text-slate-300">
+                                1. <strong>纯粹物理专线 / 公网透传加密协议（VLESS Reality / Trojan）：</strong> 首选 <strong>Realm</strong>，单文件极省内存，原生同时放行 TCP 与 UDP，开启 <code>zero_copy</code> 即可跑满万兆。<br>
+                                2. <strong>企业多后端高可用容灾（纯 TCP 业务）：</strong> 首选 <strong>HAProxy</strong>，强大的健康探针、限流控制与实时统计面板无可替代。<br>
+                                3. <strong>国内公网跳板机 &rarr; 境外非加密或弱协议落地：</strong> 必须选用 <strong>Gost v3</strong> 的加密中继隧道（<code>relay+tls</code> / <code>wss</code>）在长途跨境段重新加密包壳，以免暴露裸流量；若不需在云端部署，也可参考客户端本地编排方案 <a href="multi-hop-proxy-chaining-dialer-proxy-detour.html" class="text-cyan-400 hover:underline">Mihomo/sing-box 链式代理</a> 或底层专线解析 <a href="iepl-vs-iplc-network-topology-guide.html" class="text-cyan-400 hover:underline">IEPL 与 IPLC 内网拓扑</a>。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 端口中转软件常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：在自建跨境中转机上，Realm、HAProxy 和 Gost 三者的核心定位差异是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Realm 是基于 Rust 异步运行时（Tokio）编写的极简纯四层 TCP/UDP 端口转发器，以极低的内存占用与支持 Linux splice 零拷贝著称；HAProxy 是工业级高可用 TCP/HTTP 负载均衡器，擅长多后端健康检查、权重故障转移与精细连接限流，但本身不支持 UDP 转发；Gost v3 则是全能型 Go 语言网络隧道套件，除了端口转发外还能在“入口端到落地端”之间构建额外加密隧道（如 relay+tls 或 ws），适合国内到境外需要二次封装传输层的公网中转。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Realm 的“zero-copy（零拷贝）”机制是如何节省中转机 CPU 的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统的用户态代理转发每次收发数据时，需要将数据包从内核态 Socket 缓冲区拷贝进用户态应用内存，然后再从用户态拷贝回发往后端的内核态 Socket，产生两次内存拷贝与多次上下文切换。而在 Linux 平台运行 Realm 并开启默认特性（或 zero_copy 相关选项）时，程序会调用内核级 splice 系统调用，直接在两个内核管道描述符之间搬运页缓存指针，让大流量吞吐下的 CPU 占用大幅下降。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：什么是 PROXY protocol v2（send-proxy-v2），中转为什么要开启它？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当用户流量经过中转机转发到后端的落地代理或 Nginx/Xray 时，如果没有额外元数据通知，后端看到的源 IP 全都是中转机的内网或公网 IP，导致后端审计日志失真、单用户连接数限流无法区分真实终端。开启 PROXY protocol v2 后，中转端会在 TCP 建立后立刻发送一段紧凑二进制头，将用户的真实源 IP 和源端口无损透传给后端支持 accept-proxy 的服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：开启 send-proxy-v2 或 Realm 的 send_proxy = true 后，为什么有时节点直接连不上？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是由于中转端与落地端协议不匹配导致的。PROXY protocol v2 必须在“发送端（中转机）”和“接收端（落地机）”同时成对开启：如果中转机在发出数据时强行在包头最前面插了二进制的 PROXY v2 头部，而落地端的 Xray/sing-box/Nginx 没有开启对应的 acceptProxyProtocol 解析，落地端就会把 PROXY 头部当成非法 TLS ClientHello 字节并直接复位断开连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么说如果在公网直接中转裸加密流量，Realm 和 HAProxy 会有被特征识别的风险，而 Gost 不会？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Realm 和 HAProxy 只做透明端口搬运，不改变数据包里面的任何字节特征。如果你在中转机与落地机之间穿越的是普通公网而不是 IEPL/IPLC 物理内网专线，且后端跑的是早年裸 Shadowsocks 等弱特征协议，流量依然直接暴露在国际出口 DPI 审查视野下。而 Gost v3 可以在中转机和落地机之间再包一层标准的 TLS、WebSocket 或 WSS 隧道（中转解密卸载、落地再拆封），能有效抹平公网长途段的原始协议特征。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：HAProxy 不支持 UDP 转发，如果我需要同时中转 TCP 和 QUIC/Hysteria2 怎么办？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在需要高频故障切换（Failover）的复杂场景下，可以采用混合部署模式：用 HAProxy 专门接管 443 TCP 入口并配置多后端健康探针（check inter 3s）以保证网页和 API 高可用；同时在同台机器另起轻量级的 Realm 进程专门接管目标端口的 UDP 流量，或者直接全面改用原生支持 TCP 与 UDP 双协议栈转发的 Realm 配合外部健康监控脚本动态重载配置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：Realm 在配置 TOML 时，为什么最好把 UDP 超时和 use_udp 显式规划好？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">虽然在 Realm 的 [network] 全局段启用 use_udp = true 即可同时监听同端口的 TCP 与 UDP，但如果你只在公网用不到 UDP 的业务上盲目放开大并发 UDP，或者在开启 send_proxy = true 的同时转发 UDP（注意标准 PROXY protocol v2 面向连接流，一般代理内核的 accept-proxy 仅针对 TCP 流，不能随便向普通后端 UDP 端口塞入 PROXY 头），会导致 UDP 包被后端错误丢弃。建议在 [endpoints.network] 里按端口粒度和协议需求单独覆盖。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：相比直接写内核 iptables NAT 转发，为什么现在运维更推荐用 Realm 或 HAProxy？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">iptables PREROUTING/MASQUERADE 内核转发虽然几乎零额外开销，但在落地机使用动态 DDNS 域名时，iptables 只会在规则加载瞬间把域名解析成死 IP，一旦落地换了 IP 转发就立刻瘫痪；而且内核 conntrack 表在高并发下调优门槛高、无法做应用层负载探针或透传 PROXY protocol。Realm 内置定期 DNS 动态重解析且配置直观，HAProxy 则自带完善的状态探针与连接监控面板，运维可维护性高出数倍。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：使用 Gost v3 进行“端口转发 + 隧道加密”时，应该如何防范双层嵌套引发的 MTU 问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当 Gost 仅仅作为 tcp/udp 透明端口转发（不启用外层 TLS 或 WSS）时，中转端和客户机共享常规的 TCP MSS 协商，一般不会带来额外 MTU 缩水；但如果 Gost 启用了跨公网的 relay+tls 或 kcp/quic 隧道打包，就必须注意中转机的外层网卡与路径 MTU，并在软路由或中转出口配置好 TCP MSS Clamping，防止大尺寸数据包在隧道封装边界触发分片卡死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：单台 1核 512MB 内存的小规格中转 VPS，运行这三款工具的并发承载力如何？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 512MB 极限内存下，静态编译的 Realm 表现最惊艳，空载内存往往仅 5MB 至 15MB，万级并发连接下依然极其稳健；HAProxy（单进程事件驱动 epoll 模型）内存占用同样非常克制（通常 20MB–40MB 左右）且 TCP 吞吐极高；而基于 Go 语言编写的 Gost v3 由于带有 Goroutine 调度栈与运行时 GC，在万级并发或高频加密转发时的常驻内存会明显高于前两者，建议至少保留 512MB 以上余量并合理设置 GOMEMLIMIT。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="multi-hop-proxy-chaining-dialer-proxy-detour.html" class="text-cyan-400 hover:underline">客户端多跳链式代理：dialer-proxy 与 detour 对比 &rarr;</a>
+                            <a href="iepl-vs-iplc-network-topology-guide.html" class="text-cyan-400 hover:underline">IEPL 与 IPLC 专线中转物理拓扑 &rarr;</a>
+                            <a href="mtu-mss-clamping-pppoe-double-tunnel-fix.html" class="text-emerald-400 hover:underline">隧道嵌套 MTU 黑洞与 MSS Clamping 修复 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

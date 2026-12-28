@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hysteria2 与 Brutal 拥塞控制深解：高丢包弱网下的 UDP 速率保障与端口跳跃机理 - 航线引航</title>
+    <meta name="description" content="依据 Hysteria 2 官方文档解析基于 HTTP/3 (QUIC) 的 Brutal 拥塞控制模型、up/down 带宽参数标定、Salamander 载荷混淆、Port Hopping 端口跳跃原理与运营商 UDP QoS 限速排障指南。">
+    <meta name="keywords" content="Hysteria2 Brutal,Hysteria2 原理,QUIC UDP 代理,Salamander 混淆,端口跳跃 Port Hopping,UDP QoS 限速,Brutal 拥塞控制">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/hysteria2-brutal-udp-congestion-control-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Hysteria2 与 Brutal 拥塞控制深解：高丢包弱网下的 UDP 速率保障与端口跳跃机理 - 航线引航">
+    <meta property="og:description" content="解析 Hysteria 2 Brutal 拥塞控制在丢包环境下的恒定发包机制、Salamander 混淆权衡与多端口跳跃配置。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/hysteria2-brutal-udp-congestion-control-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Hysteria2 与 Brutal 拥塞控制深解：高丢包弱网下的 UDP 速率保障与端口跳跃机理",
+      "description": "依据 Hysteria 2 官方文档解析基于 HTTP/3 (QUIC) 的 Brutal 拥塞控制模型、up/down 带宽参数标定、Salamander 载荷混淆、Port Hopping 端口跳跃原理与运营商 UDP QoS 限速排障指南。",
+      "datePublished": "2026-12-28T17:00:00+08:00",
+      "dateModified": "2026-12-28T17:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/hysteria2-brutal-udp-congestion-control-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Hysteria 2 的 Brutal 拥塞控制与传统 BBR 有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "BBR 和 Cubic 等标准算法会通过探测延迟与丢包率动态估计网络瓶颈容量并在拥塞时缩减发包速率；而 Brutal 拥塞控制基于用户显式声明的物理带宽上限，假定链路丢包属于非拥塞随机丢包（如跨境国际出口丢包），从而在检测到丢包时不仅不降速，反而依据实时 acked 与 lost 比例反向提升发包补偿率以保证有效交付速率。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Hysteria 2 客户端中的 up 与 down 带宽参数应该如何科学填写？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "up 与 down 应当如实填写本地宽带的实际物理上行与下行带宽（或略低于实测瓶颈的 80%–90%），绝对不能盲目虚标成 1000 Mbps。如果虚标远超本地宽带或路由器处理能力的速率，Brutal 会持续以超额速率泛洪发包，导致路由器排队缓冲膨胀（Bufferbloat）、高延迟飙升与严重卡顿，甚至触发本地运营商限速。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "端口跳跃（Port Hopping）在对抗晚高峰限速中起什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分运营商或中间网关会对长期停留在单一 UDP 端口（如 443）上的大流量会话实施连接追踪限速（QoS Shaping）。开启 Port Hopping 后，客户端会按设定的 hopInterval（如每 30 秒）在一个端口区间（如 20000-50000）内周期切换目标 UDP 端口，利用 QUIC 连接迁移特性保持上层会话不断开，从而绕过基于单端口五元组的限流规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "启用 Salamander 混淆（obfs）有什么代价和权衡？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Salamander 会使用预共享密码对 QUIC 报文头和载荷进行加扰，使其在网络上呈现为高熵随机 UDP 数据流，有效躲避基于 QUIC 协议特征的识别拦截。但代价是服务端无法再向普通 HTTP/3 浏览器或探测工具伪装成标准 Web 网站（因为未配置混淆密码的合法 QUIC 报文将被丢弃），且必须保证服务端与客户端的混淆密码完全一致。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果服务端或客户端完全不填写 up/down 带宽参数会怎么样？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 Hysteria 2 官方行为规范，如果客户端或服务端未指定带宽数值（或任意一端为 0），系统会自动回落使用标准的 BBR 拥塞控制算法而不是 Brutal。这在低丢包专线环境下反而更柔和友好，但在 10% 以上高丢包公网链路上将失去 Brutal 的抗丢包吞吐保障。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么部分用户在校园网或企业网下 Hysteria 2 完全无法连接？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Hysteria 2 全程运行在 UDP 之上（RFC 9000 QUIC）。许多高校校园网、酒店网关及严格的企业防火墙默认封锁除 DNS 53 以外的出站 UDP 流量，或者彻底屏蔽高端口 UDP 通信。在此类 UDP 受阻环境下，无论端口如何跳跃都无法建连，需切换至基于 TCP 的 VLESS Reality 或 Trojan 协议。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何判断自己的本地宽带是否遭遇了运营商的 UDP QoS 限速？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "典型现象是 Hysteria 2 在连接刚建立的前 5–10 秒能跑出极高速度，随后速率断崖式跌落至 1–5 Mbps 甚至完全断流，而同一时间切换为基于 TCP 的代理节点速度却正常；或在切换为手机 5G 热点测试后 Hysteria 2 立刻恢复满速，即可确认为本地宽带网关对 UDP 实施了 QoS 整形。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Hysteria 2 在手机端为什么普遍比 TCP 类协议稍微更耗电一些？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "QUIC 协议栈运行在用户态而非操作系统内核态，每一次 UDP 包收发、加密校验与定时器唤醒都需要经过客户端进程本身进行内存拷贝与 CPU 调度；如果还配置了较高发包率的 Brutal 参数或高频端口跳跃，移动处理器射频模块与 CPU 唤醒频率会增加，因此在高丢包弱网时更适合作为提速或备用节点按需启用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Hysteria 2 的伪装（masquerade）功能是如何应对主动探测的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在未开启 Salamander 混淆的情况下，Hysteria 2 基于标准 HTTP/3（QUIC）建立连接。如果客户端发送的 HTTP/3 请求未携带正确认证头部或由普通浏览器访问，服务端会返回预设的 masquerade 伪装内容（如反向代理某个合法网站或返回指定静态网页与 404 响应），使主动探测者只能看到一个常规 HTTP/3 Web 服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mihomo 和 sing-box 客户端中使用 Hysteria 2 端口跳跃需要注意什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "客户端必须使用支持 Hysteria 2 的现代内核（如 Mihomo、sing-box 1.5+ 或官方 Hysteria 2 客户端），并在配置文件中通过 ports 字段指定多端口范围（如 20000-50000）以及合理的 hop-interval（建议 30s 以上）。跳跃间隔切忌设得过短（如 1–3 秒），否则会在家庭路由器上快速产生海量废旧 NAT 映射表导致路由卡死。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">协议深度科普</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">传输协议深解 · 03</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Hysteria v2 / RFC 9000 QUIC / Brutal</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Hysteria2 与 Brutal 拥塞控制深解：高丢包弱网下的 UDP 速率保障与端口跳跃机理
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解析 Hysteria 2 如何重构 HTTP/3（QUIC）握手认证、用固定速率补偿算法破解跨境公网丢包塌陷，以及 Salamander 混淆与多端口跳跃在实际部署中的参数调优与副作用边界。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么高丢包跨境公网上，传统 TCP 协议吞吐会断崖式下跌？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在晚高峰经过民用国际出口（如电信 163 或普通国际中转）的高丢包长肥网络（LFN）中，传统 TCP 拥塞控制算法（如 Cubic/Reno）把任何丢包都解释为链路彻底饱和，因而反复触发拥塞窗口减半，导致原本物理可用 100Mbps 的通道单线程速率仅剩 1–3 Mbps。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            <strong>Hysteria 2</strong> 从协议底座（RFC 9000 QUIC 与 HTTP/3 语义）出发，引入专为存在随机丢包但仍有剩余带宽的恶劣链路设计的 <strong>Brutal 拥塞控制算法</strong>，同时提供面向运营商 UDP 端口整形的 <strong>Port Hopping（端口跳跃）</strong> 与对抗协议特征识别的 <strong>Salamander 混淆层</strong>。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Brutal 拥塞控制原理：固定速率模型与丢包补偿机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            与 BBR 通过实时探测最小 RTT 和最大带宽动态收敛发包速率不同，Brutal 要求通信双方显式提供物理带宽声明（<code>up</code> / <code>down</code>）。服务端与客户端在握手后的 HTTP/3 认证响应头中互相交换各自的上行/下行声明值，最终每个方向均取“发送端上限”与“接收端期望上限”的较小值作为目标有效交付速率 <code class="px-1 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono">R<sub>target</sub></code>。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            当通道检测到最近滑动时间窗内的真实确认率（Ack Rate）低于 100%（例如存在 15% 丢包，Ack Rate = 0.85）时，Brutal 不会降速退避，而是按公式 <code class="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono">R<sub>send</sub> = R<sub>target</sub> / AckRate</code> 主动提高冗余发包节奏以抵消丢包损失，确保上层应用接收端依旧维持接近 <code class="px-1 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono">R<sub>target</sub></code> 的稳态交付吞吐。
+                        </p>
+                        <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs sm:text-sm text-amber-200 leading-relaxed">
+                            <strong>工程边界警告（禁止虚标）：</strong> 如果用户本地只有 100Mbps 上行或老旧路由器无法承受高速 UDP 发包，却将客户端 <code>down</code>/<code>up</code> 虚标为 <code>1000 Mbps</code>，Brutal 会毫无节制地向本地网关倾泻数据包，造成严重的排队缓冲膨胀（Bufferbloat）、高抖动与整体网络卡顿。科学取值应为本地实际测得稳定物理带宽的 <strong>80%–90%</strong>。
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 Salamander 混淆与 Port Hopping 端口跳跃参数对比
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">机制 / 配置项</th>
+                                        <th class="p-3 font-semibold">对应解决的网络问题</th>
+                                        <th class="p-3 font-semibold">关键参数与官方语法</th>
+                                        <th class="p-3 font-semibold">副作用与工程取舍</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">默认 HTTP/3 伪装</td>
+                                        <td class="p-3">对抗 HTTP/3 主动探测</td>
+                                        <td class="p-3 font-mono">masquerade (proxy / string)</td>
+                                        <td class="p-3">未带认证请求返回正常网页或 404；若启用 Salamander 则此伪装失效</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Salamander (<code>obfs</code>)</td>
+                                        <td class="p-3">规避 DPI 对 QUIC 报文头识别</td>
+                                        <td class="p-3 font-mono">obfs: salamander + password</td>
+                                        <td class="p-3">加扰全部 QUIC 包头呈高熵随机 UDP，可能被部分严格白名单网关拦截</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-blue-300">Port Hopping</td>
+                                        <td class="p-3">对抗单 UDP 端口长连接 QoS 限速</td>
+                                        <td class="p-3 font-mono text-xs">官方客户端：<code>hopInterval: 30s</code>；Mihomo：<code>ports: 20000-50000</code> + <code>hop-interval: 30</code>（整数秒）</td>
+                                        <td class="p-3">周期切换端口；若跳跃间隔过短（&lt;10s）易打满家用路由器 NAT 表</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">留空带宽（BBR 回落）</td>
+                                        <td class="p-3">低丢包线路节能与公平共享</td>
+                                        <td class="p-3 font-mono">up / down 设为 0 或省略</td>
+                                        <td class="p-3">自动回落到标准 BBR 拥塞控制，丢失高丢包强抗性但避免过度发包</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 标准配置示范（官方 YAML / Mihomo 客户端）与排障指南
+                        </h2>
+                        <div class="space-y-4">
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                                <p class="text-xs font-semibold text-cyan-300 mb-2">1. Hysteria 2 官方客户端端口跳跃片段（hopInterval 与多端口语法）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>server: example.com:20000-50000
+auth: your_strong_password
+bandwidth:
+  up: 50 mbps
+  down: 200 mbps
+transport:
+  type: udp
+  udp:
+    hopInterval: 30s</code></pre>
+                            </div>
+                            <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                                <p class="text-xs font-semibold text-emerald-300 mb-2">2. Mihomo（Clash Meta）客户端对应格式</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>- name: "Hy2-PortHopping"
+  type: hysteria2
+  server: example.com
+  port: 443
+  ports: 20000-50000
+  hop-interval: 30
+  up: "50 Mbps"
+  down: "200 Mbps"
+  password: "your_strong_password"
+  sni: example.com
+  alpn:
+    - h3</code></pre>
+                            </div>
+                        </div>
+                        <div class="p-5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                            <h3 class="text-base font-bold text-white">UDP QoS 限速排查与替代降级路径</h3>
+                            <p class="text-sm text-slate-300 leading-relaxed">
+                                如果观察到 Hysteria 2 在刚连接的前 10 秒速率极快，随后迅速被压制到 1–2 Mbps 或完全超时，请先用手机 5G 热点做 30 秒对比验证。若 5G 下高速流畅而宽带下被锁死，说明当地宽带或出口路由器对长期高频 UDP 实施了 QoS 整形。此时可先尝试启用 Port Hopping（<code>30s</code> 间隔）与 Salamander 混淆；若运营商直接按策略封锁全端口大流量 UDP，则应回退至基于 TCP 的 <a href="vless-reality-tls-fingerprint-handshake-guide.html" class="text-cyan-400 underline">VLESS + Reality + Vision</a> 节点。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 Hysteria2 与 Brutal 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Hysteria 2 的 Brutal 拥塞控制与传统 BBR 有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">BBR 和 Cubic 等标准算法会通过探测延迟与丢包率动态估计网络瓶颈容量并在拥塞时缩减发包速率；而 Brutal 拥塞控制基于用户显式声明的物理带宽上限，假定链路丢包属于非拥塞随机丢包（如跨境国际出口丢包），从而在检测到丢包时不仅不降速，反而依据实时 acked 与 lost 比例反向提升发包补偿率以保证有效交付速率。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Hysteria 2 客户端中的 up 与 down 带宽参数应该如何科学填写？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">up 与 down 应当如实填写本地宽带的实际物理上行与下行带宽（或略低于实测瓶颈的 80%–90%），绝对不能盲目虚标成 1000 Mbps。如果虚标远超本地宽带或路由器处理能力的速率，Brutal 会持续以超额速率泛洪发包，导致路由器排队缓冲膨胀（Bufferbloat）、高延迟飙升与严重卡顿，甚至触发本地运营商限速。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：端口跳跃（Port Hopping）在对抗晚高峰限速中起什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分运营商或中间网关会对长期停留在单一 UDP 端口（如 443）上的大流量会话实施连接追踪限速（QoS Shaping）。开启 Port Hopping 后，客户端会按设定的 hopInterval（如每 30 秒）在一个端口区间（如 20000-50000）内周期切换目标 UDP 端口，利用 QUIC 连接迁移特性保持上层会话不断开，从而绕过基于单端口五元组的限流规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：启用 Salamander 混淆（obfs）有什么代价和权衡？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Salamander 会使用预共享密码对 QUIC 报文头和载荷进行加扰，使其在网络上呈现为高熵随机 UDP 数据流，有效躲避基于 QUIC 协议特征的识别拦截。但代价是服务端无法再向普通 HTTP/3 浏览器或探测工具伪装成标准 Web 网站（因为未配置混淆密码的合法 QUIC 报文将被丢弃），且必须保证服务端与客户端的混淆密码完全一致。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如果服务端或客户端完全不填写 up/down 带宽参数会怎么样？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 Hysteria 2 官方行为规范，如果客户端或服务端未指定带宽数值（或任意一端为 0），系统会自动回落使用标准的 BBR 拥塞控制算法而不是 Brutal。这在低丢包专线环境下反而更柔和友好，但在 10% 以上高丢包公网链路上将失去 Brutal 的抗丢包吞吐保障。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么部分用户在校园网或企业网下 Hysteria 2 完全无法连接？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Hysteria 2 全程运行在 UDP 之上（RFC 9000 QUIC）。许多高校校园网、酒店网关及严格的企业防火墙默认封锁除 DNS 53 以外的出站 UDP 流量，或者彻底屏蔽高端口 UDP 通信。在此类 UDP 受阻环境下，无论端口如何跳跃都无法建连，需切换至基于 TCP 的 VLESS Reality 或 Trojan 协议。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何判断自己的本地宽带是否遭遇了运营商的 UDP QoS 限速？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">典型现象是 Hysteria 2 在连接刚建立的前 5–10 秒能跑出极高速度，随后速率断崖式跌落至 1–5 Mbps 甚至完全断流，而同一时间切换为基于 TCP 的代理节点速度却正常；或在切换为手机 5G 热点测试后 Hysteria 2 立刻恢复满速，即可确认为本地宽带网关对 UDP 实施了 QoS 整形。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Hysteria 2 在手机端为什么普遍比 TCP 类协议稍微更耗电一些？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">QUIC 协议栈运行在用户态而非操作系统内核态，每一次 UDP 包收发、加密校验与定时器唤醒都需要经过客户端进程本身进行内存拷贝与 CPU 调度；如果还配置了较高发包率的 Brutal 参数或高频端口跳跃，移动处理器射频模块与 CPU 唤醒频率会增加，因此在高丢包弱网时更适合作为提速或备用节点按需启用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Hysteria 2 的伪装（masquerade）功能是如何应对主动探测的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在未开启 Salamander 混淆的情况下，Hysteria 2 基于标准 HTTP/3（QUIC）建立连接。如果客户端发送的 HTTP/3 请求未携带正确认证头部或由普通浏览器访问，服务端会返回预设的 masquerade 伪装内容（如反向代理某个合法网站或返回指定静态网页与 404 响应），使主动探测者只能看到一个常规 HTTP/3 Web 服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在 Mihomo 和 sing-box 客户端中使用 Hysteria 2 端口跳跃需要注意什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">客户端必须使用支持 Hysteria 2 的现代内核（如 Mihomo、sing-box 1.5+ 或官方 Hysteria 2 客户端），并在配置文件中通过 ports 字段指定多端口范围（如 20000-50000）以及合理的 hop-interval（建议 30s 以上）。跳跃间隔切忌设得过短（如 1–3 秒），否则会在家庭路由器上快速产生海量废旧 NAT 映射表导致路由卡死。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="tuic-v5-protocol-0rtt-udp-relay-guide.html" class="text-cyan-400 hover:underline">TUIC v5 0-RTT 与双模式 UDP 转发详解 &rarr;</a>
+                            <a href="night-peak-anti-packet-loss-guide.html" class="text-cyan-400 hover:underline">三大运营商晚高峰 QoS 防断流指引 &rarr;</a>
+                            <a href="../speedtest.html" class="text-emerald-400 hover:underline">晚高峰延迟与丢包监测中心 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

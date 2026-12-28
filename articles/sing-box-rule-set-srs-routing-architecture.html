@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sing-box v1.11+/v1.12+ 现代路由架构：规则动作 sniff 与 hijack-dns、.srs 二进制规则集与编译实战 - 航线引航</title>
+    <meta name="description" content="深入解读 sing-box v1.11 与 v1.12 版本路由管线演进，涵盖从入站嗅探向 route.rules action（sniff、hijack-dns、resolve、reject）的迁移、.srs 二进制规则集结构与 CLI 编译工作流。">
+    <meta name="keywords" content="sing-box 1.12,sing-box 规则动作,action sniff,hijack-dns,srs 二进制规则集,sing-box rule-set compile">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sing-box-rule-set-srs-routing-architecture">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="sing-box v1.11+/v1.12+ 现代路由架构：规则动作 sniff 与 hijack-dns、.srs 二进制规则集与编译实战 - 航线引航">
+    <meta property="og:description" content="掌握 sing-box 1.11/1.12 新一代基于 action 的声明式路由引擎、DNS 劫持链路以及 .srs 二进制规则集构建方法。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sing-box-rule-set-srs-routing-architecture">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "sing-box v1.11+/v1.12+ 现代路由架构：规则动作 sniff 与 hijack-dns、.srs 二进制规则集与编译实战",
+      "description": "深入解读 sing-box v1.11 与 v1.12 版本路由管线演进，涵盖从入站嗅探向 route.rules action（sniff、hijack-dns、resolve、reject）的迁移、.srs 二进制规则集结构与 CLI 编译工作流。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sing-box-rule-set-srs-routing-architecture"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 sing-box 从 1.11 版本开始废弃入站（inbound）中的 sniff 与 domain_strategy 字段？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在早期版本中，嗅探与域名解析策略绑定在单个入站端口上，导致多入站环境下配置重复且难以针对特定协议或 IP 段精细豁免嗅探。sing-box v1.11 将其提升为路由规则层面的动作（Rule Action），允许流量在 route.rules 管线中按顺序条件触发 action: sniff 或 action: resolve，彻底解耦了入站接入与路由决策。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 sing-box v1.11+ 中，sniff 动作和 hijack-dns 动作的先后顺序为什么极其重要？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "route.rules 采用自上而下的顺序流水线匹配。只有将 action: sniff 置于顶部或靠前位置，内核才会提前解析首包并把识别出的 protocol（例如 dns、tls、http）写入当前连接元数据；紧随其后的 protocol: dns 与 action: hijack-dns 才能精准捕获来自 TUN 或 TProxy 的原生 UDP 53 端口报文并转交给内置 DNS 模块。如果两者顺序颠倒，非标准端口上的 DNS 流量可能无法被正确识别劫持。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 的 hijack-dns 动作与传统创建一个 dns 类型 outbound 有何不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统写法需要在 outbounds 中显式声明一个 type 为 dns 的虚拟出站对象，再通过路由规则将流量指向该出站。v1.11 引入 action: hijack-dns 后，DNS 劫持变成了路由管线内置的一等公民动作，无需再维护多余的 dns outbound 节点，语义更直观且减少了内部转发跳数。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 v1.12 中，dns.servers 的配置架构发生了哪些破坏性更新？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box v1.12 进一步统一了 DNS 服务器声明格式，将旧版通过 address URL 字符串（如 tls://8.8.8.8 或 rcode://success）混杂配置的方式，重构为带有明确 type 字段的对象结构（如 type: tls、type: https、type: local、type: fakeip），同时移除旧式 legacy 字段并要求使用 sing-box check 检查迁移兼容性。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": ".srs 二进制规则集与老旧的 geosite.db / geoip.db 相比有哪些实质优势？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "早期 sing-box 依赖单体 .db 文件，哪怕你只用到其中两个分类，也必须随配置携带整个数兆甚至十余兆的数据库，且无法与第三方自定义规则合并编译。.srs 是单分类独立二进制规则集，不仅体积小巧、支持域名前缀和 IP 区间树零拷贝快速加载，还原生支持版本化混合条件（例如同时包含 domain_suffix、ip_cidr、port 与 process_name），并在 v1.12 中全面取代了 legacy geoip/geosite 模块。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何使用官方命令行将 JSON 源码编译为 .srs 二进制文件？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "编写好符合 version 1、version 2 或 version 3 规范的规则 JSON 源文件后，在终端执行 sing-box rule-set compile --output my_rules.srs my_rules.json 即可。编译完成后，还可以运行 sing-box rule-set decompile my_rules.srs 将二进制规则反编译回可读 JSON 以验证规则条目是否准确无误。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 route.rules 中使用 action: resolve 会带来什么额外开销或收益？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当某个入站只收到了域名（如 SOCKS5/HTTP 代理）且你后续规则需要依据目标 IP 所属国家或 CIDR 段做精细分流时，必须把该域名提前解析成 IP 才能匹配 ip_cidr 或 rule_set 中的 IP 规则。在 IP 规则之前插入一条匹配的 action: resolve（可指定 strategy 如 ipv4_only）可以精确控制何时触发解析，避免像老版本那样盲目解析所有域名导致 DNS 泄漏或延迟上升。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何利用 rule_set 与 action: reject 实现零开销的广告拦截或 QUIC 阻断？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "以前拦截广告或阻断 QUIC 需要声明一个 type 为 block 的出站，再把规则指向它。在 v1.11+ 中，可以直接在命中规则时指定 action: reject（支持 method: default 返回 RST/ICMP 不可达，或 method: drop 静默丢包）。例如阻断 QUIC 只需匹配 network: udp 与 port: 443 并执行 action: reject，既能迫使浏览器秒级回退到稳定的 HTTP/2，又省去了冗余出站定义。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "远程 rule_set 在无法联网的离线环境下启动 sing-box 会报错吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box 会自动把下载成功的远程 .srs 规则集持久化保存在 cache_file（默认为 cache.db）中。如果重启时远程 GitHub 或 CDN 暂时不可达，内核会优先从本地 cache.db 恢复上一次缓存的二进制规则保证服务正常启动，并按 update_interval 在后台异步重试更新。但对于全新部署的首次冷启动，如果无法访问规则 URL，则建议先通过代理预设 download_detour 字段。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 sing-box 编译规则集时要关注 version 字段（1、2、3）？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box 的规则集源文件格式随内核迭代不断扩充功能：version 1 支持基础域名与 IP 匹配；version 2 增加了多核优化与更多匹配键；version 3 则引入了对网络环境特征（如 wifi_ssid、network_type）以及客户端辅助匹配键的支持。如果目标客户端运行的是较旧的内核版本，编译过高 version 的 .srs 会导致加载失败，因此应依据实际运行环境的最低内核版本选择对应的 source version。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">路由架构深解</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">通用平台内核 · 012</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：sing-box v1.11+ / Rule Actions / .srs Binary</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        sing-box v1.11+/v1.12+ 现代路由架构：规则动作 sniff 与 hijack-dns、.srs 二进制规则集与编译实战
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        sing-box 已成为跨平台通用代理引擎的技术底座（包括 iOS 端、Android 端、v2rayN 与 Hiddify）。但从 1.11 到 1.12 版本，官方进行了大刀阔斧的架构去冗余改造：入站嗅探退出历史舞台，全局路由演进为“流水线规则动作（Rule Actions）”模型，老旧 geosite/geoip 数据库则被彻底剥离给 .srs 二进制规则集。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">架构演进：为什么“Rule Actions”重构了整个数据平面？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在 sing-box 1.10 及更早版本中，协议嗅探（<code>sniff</code>）和域名解析策略（<code>domain_strategy</code>）作为静态属性写死在 <code>inbounds</code> 对象内部，而拦截和 DNS 劫持又必须分别创建虚拟的 <code>block</code> 和 <code>dns</code> 出站节点。这种“分散配置 + 虚拟出站”的旧设计在规则复杂后极易产生隐性循环。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            自 v1.11 起，sing-box 将所有非路由转发的中间操作统一抽象为 <strong>Route Rule Actions</strong>，流量进入路由引擎后不再是简单的“匹配即离开”，而是可以经历“嗅探补全元数据 &rarr; 劫持 DNS 请求 &rarr; 阻断特定 UDP 负载 &rarr; 必要时触发 IP 解析 &rarr; 最终路由到出站”的可编程管线。到了 v1.12，官方进一步清理了旧版 <code>geoip</code> / <code>geosite</code> 遗留模块并统一了现代化的结构化 DNS 对象。
+                        </p>
+                    </div>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 流水线核心：Route Rule Actions 四大核心动作拆解
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在现代 sing-box 配置中，<code>inbounds</code> 应当保持极致纯净（仅定义监听端口、协议与栈类型），所有的流量识别与前置处理全权交由 <code>route.rules</code> 顶部的一组动作规则完成：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">Rule Action 类型</th>
+                                        <th class="p-3 font-semibold">管线行为机制</th>
+                                        <th class="p-3 font-semibold">典型触发条件</th>
+                                        <th class="p-3 font-semibold">替代的旧版废弃写法</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>action: "sniff"</code></td>
+                                        <td class="p-3">读取首包载荷识别协议与域名并注入上下文，<strong>不中断规则继续向下匹配</strong></td>
+                                        <td class="p-3">放在管线最前排，可按 <code>inbound</code> 或端口过滤</td>
+                                        <td class="p-3">Inbound 内的 <code>sniff: true</code> 与 <code>sniff_override_destination</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>action: "hijack-dns"</code></td>
+                                        <td class="p-3">将捕获的 DNS 数据包无缝交给内核 <code>dns</code> 模块处理并立即终结路由</td>
+                                        <td class="p-3"><code>protocol: "dns"</code> 或 <code>port: 53</code></td>
+                                        <td class="p-3">创建虚拟 <code>{"type": "dns"}</code> outbound 再转发</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>action: "resolve"</code></td>
+                                        <td class="p-3">强制调用指定策略解析域名 IP，填充目标 IP 后继续向后匹配规则</td>
+                                        <td class="p-3">在进入 <code>ip_cidr</code> 或本地分流前执行</td>
+                                        <td class="p-3">Inbound 级别的全局 <code>domain_strategy</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>action: "reject"</code></td>
+                                        <td class="p-3">直接阻断连接，支持 <code>method: "default"</code>（RST）或 <code>"drop"</code>（静默丢包）</td>
+                                        <td class="p-3">命中广告 <code>rule_set</code> 或 UDP 443（QUIC 降级）</td>
+                                        <td class="p-3">创建虚拟 <code>{"type": "block"}</code> outbound</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">sing-box v1.11+/v1.12+ 现代路由动作与结构化规则示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "route": {
+    "default_domain_resolver": "dns-local",
+    "rules": [
+      {
+        "action": "sniff",
+        "sniffer": ["http", "tls", "quic", "dns"],
+        "timeout": "300ms"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "network": "udp",
+        "port": 443,
+        "action": "reject",
+        "method": "drop"
+      },
+      {
+        "rule_set": ["geosite-cn"],
+        "outbound": "direct"
+      },
+      {
+        "action": "resolve",
+        "strategy": "prefer_ipv4"
+      },
+      {
+        "rule_set": ["geoip-cn"],
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy"
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            留意上述配置中的精妙设计：<code>geosite-cn</code>（域名规则集）被排在了 <code>action: "resolve"</code> 之前。当客户端（例如浏览器）请求访问 <code>taobao.com</code> 时，首步 <code>sniff</code> 确认了 SNI 域名，随后直接命中 <code>geosite-cn</code> 并转入 <code>direct</code> 出站，<strong>全程没有在进入 IP 规则前提前阻塞等待本地 DNS 解析</strong>。只有那些未知的海外域名或非标准网站未能命中域名规则集时，才会流经 <code>action: "resolve"</code> 完成解析并检查 <code>geoip-cn</code>。这种精确控制使得普通代理请求的零延迟直通成为可能。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 .srs 二进制规则集设计哲学与内部结构
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 v1.12 彻底移除内置 <code>geoip</code> 与 <code>geosite</code> 驱动后，<code>.srs</code>（sing-box rule-set）成为唯一的官方标准规则载体。与传统单纯只装域名或只装 IP 的规则列表不同，<code>.srs</code> 是一种支持<strong>多条件逻辑组合的二进制规则树</strong>。一个 <code>.srs</code> 文件内部允许同时打包 <code>domain</code>、<code>domain_suffix</code>、<code>domain_regex</code>、<code>ip_cidr</code>、<code>port</code> 甚至 <code>process_name</code> 等字段，并且支持与传统 <code>logical</code>（AND/OR）复合节点混合编译。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            在运行时层面，sing-box 读取 <code>format: "binary"</code> 的 <code>.srs</code> 时会跳过耗时的 JSON 词法分析，直接重建优化后的 Succinct Trie（紧凑字典树）与 Radix Tree（基数树），使得哪怕加载十万级规则，内存在低功耗 ARM 移动设备上也仅仅波动数兆字节。同时，<code>experimental.cache_file</code> 会自动持久化远程下载的 <code>.srs</code> 字节流与 ETag 校验值，确保每次重启客户端都能在几毫秒内恢复完整规则矩阵。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 实战工作流：编写 JSON 源规则与 CLI 编译 .srs
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于企业内网、研发团队或精细化个人分流场景，直接从第三方订阅拉取通用规则往往包含大量冗余甚至污染条目。使用官方 <code>sing-box</code> 命令行工具自主构建并托管私有 <code>.srs</code> 规则集是最严谨的工程做法：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Step 1: 编写规则源文件（custom-corp.json）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "corp.internal",
+        "gitlab.example.net"
+      ],
+      "domain_keyword": [
+        "dev-k8s-cluster"
+      ],
+      "ip_cidr": [
+        "10.240.0.0/16",
+        "172.22.10.0/24"
+      ]
+    },
+    {
+      "type": "logical",
+      "mode": "and",
+      "rules": [
+        { "process_name": ["docker", "containerd"] },
+        { "port": [443, 5000] }
+      ]
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Step 2: 编译为 .srs 并集成至主配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 编译生成二进制规则集
+sing-box rule-set compile --output custom-corp.srs custom-corp.json
+
+# 校验与反编译审计（可选）
+sing-box rule-set decompile custom-corp.srs
+
+# 在主配置中引入本地或远程 .srs 文件
+"rule_set": [
+  {
+    "tag": "corp-internal",
+    "type": "local",
+    "format": "binary",
+    "path": "./rules/custom-corp.srs"
+  },
+  {
+    "tag": "geosite-cn",
+    "type": "remote",
+    "format": "binary",
+    "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+    "download_detour": "proxy",
+    "update_interval": "24h"
+  }
+]</code></pre>
+                        </div>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 v1.12 升级排障：DNS 新结构与配置校验命令
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            从 v1.10/v1.11 向 v1.12 跨越时，除了路由规则之外，<code>dns.servers</code> 字段也经历了彻底的类型化重塑。如果报错提示 <code>legacy DNS server address is deprecated</code> 或 <code>inbound sniff is removed</code>，应当按以下清单排查：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>校验工具前置扫描：</strong>在上线前务必执行 <code>sing-box check -c config.json</code>。新版本对废弃字段在警告一段时间后会直接升级为硬阻断，<code>check</code> 命令能够精确输出警告和错误路径。</li>
+                            <li><strong>显式设置 <code>default_domain_resolver</code>：</strong>在出站节点本身域名需要解析（例如 VPS 域名指向 CDN 或动态 DDNS）以及 <code>action: "resolve"</code> 执行时，v1.12 强制要求在 <code>route</code> 块内通过 <code>default_domain_resolver</code> 指定一个不依赖代理循环的底层 DNS 服务器标签（通常为 <code>local</code> 或明文 IP 构建的 DoT/DoH）。</li>
+                            <li><strong>统一 <code>dns.servers</code> 对象类型：</strong>不再使用 <code>"address": "https://1.1.1.1/dns-query"</code> 这类混杂 URI，而是拆分写为 <code>"type": "https"</code>、<code>"server": "1.1.1.1"</code> 与 <code>"path": "/dns-query"</code>，从而让内核可以更干净地挂载 <code>detour</code> 与拨号参数。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 sing-box 路由与规则集常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 sing-box 从 1.11 版本开始废弃入站（inbound）中的 sniff 与 domain_strategy 字段？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在早期版本中，嗅探与域名解析策略绑定在单个入站端口上，导致多入站环境下配置重复且难以针对特定协议或 IP 段精细豁免嗅探。sing-box v1.11 将其提升为路由规则层面的动作（Rule Action），允许流量在 route.rules 管线中按顺序条件触发 action: sniff 或 action: resolve，彻底解耦了入站接入与路由决策。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在 sing-box v1.11+ 中，sniff 动作和 hijack-dns 动作的先后顺序为什么极其重要？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">route.rules 采用自上而下的顺序流水线匹配。只有将 action: sniff 置于顶部或靠前位置，内核才会提前解析首包并把识别出的 protocol（例如 dns、tls、http）写入当前连接元数据；紧随其后的 protocol: dns 与 action: hijack-dns 才能精准捕获来自 TUN 或 TProxy 的原生 UDP 53 端口报文并转交给内置 DNS 模块。如果两者顺序颠倒，非标准端口上的 DNS 流量可能无法被正确识别劫持。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：sing-box 的 hijack-dns 动作与传统创建一个 dns 类型 outbound 有何不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统写法需要在 outbounds 中显式声明一个 type 为 dns 的虚拟出站对象，再通过路由规则将流量指向该出站。v1.11 引入 action: hijack-dns 后，DNS 劫持变成了路由管线内置的一等公民动作，无需再维护多余的 dns outbound 节点，语义更直观且减少了内部转发跳数。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在 v1.12 中，dns.servers 的配置架构发生了哪些破坏性更新？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box v1.12 进一步统一了 DNS 服务器声明格式，将旧版通过 address URL 字符串（如 tls://8.8.8.8 或 rcode://success）混杂配置的方式，重构为带有明确 type 字段的对象结构（如 type: tls、type: https、type: local、type: fakeip），同时移除旧式 legacy 字段并要求使用 sing-box check 检查迁移兼容性。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：.srs 二进制规则集与老旧的 geosite.db / geoip.db 相比有哪些实质优势？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">早期 sing-box 依赖单体 .db 文件，哪怕你只用到其中两个分类，也必须随配置携带整个数兆甚至十余兆的数据库，且无法与第三方自定义规则合并编译。.srs 是单分类独立二进制规则集，不仅体积小巧、支持域名前缀和 IP 区间树零拷贝快速加载，还原生支持版本化混合条件（例如同时包含 domain_suffix、ip_cidr、port 与 process_name），并在 v1.12 中全面取代了 legacy geoip/geosite 模块。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何使用官方命令行将 JSON 源码编译为 .srs 二进制文件？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">编写好符合 version 1、version 2 或 version 3 规范的规则 JSON 源文件后，在终端执行 sing-box rule-set compile --output my_rules.srs my_rules.json 即可。编译完成后，还可以运行 sing-box rule-set decompile my_rules.srs 将二进制规则反编译回可读 JSON 以验证规则条目是否准确无误。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在 route.rules 中使用 action: resolve 会带来什么额外开销或收益？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当某个入站只收到了域名（如 SOCKS5/HTTP 代理）且你后续规则需要依据目标 IP 所属国家或 CIDR 段做精细分流时，必须把该域名提前解析成 IP 才能匹配 ip_cidr 或 rule_set 中的 IP 规则。在 IP 规则之前插入一条匹配的 action: resolve（可指定 strategy 如 ipv4_only）可以精确控制何时触发解析，避免像老版本那样盲目解析所有域名导致 DNS 泄漏或延迟上升。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如何利用 rule_set 与 action: reject 实现零开销的广告拦截或 QUIC 阻断？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">以前拦截广告或阻断 QUIC 需要声明一个 type 为 block 的出站，再把规则指向它。在 v1.11+ 中，可以直接在命中规则时指定 action: reject（支持 method: default 返回 RST/ICMP 不可达，或 method: drop 静默丢包）。例如阻断 QUIC 只需匹配 network: udp 与 port: 443 并执行 action: reject，既能迫使浏览器秒级回退到稳定的 HTTP/2，又省去了冗余出站定义。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：远程 rule_set 在无法联网的离线环境下启动 sing-box 会报错吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box 会自动把下载成功的远程 .srs 规则集持久化保存在 cache_file（默认为 cache.db）中。如果重启时远程 GitHub 或 CDN 暂时不可达，内核会优先从本地 cache.db 恢复上一次缓存的二进制规则保证服务正常启动，并按 update_interval 在后台异步重试更新。但对于全新部署的首次冷启动，如果无法访问规则 URL，则建议先通过代理预设 download_detour 字段。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么在 sing-box 编译规则集时要关注 version 字段（1、2、3）？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box 的规则集源文件格式随内核迭代不断扩充功能：version 1 支持基础域名与 IP 匹配；version 2 增加了多核优化与更多匹配键；version 3 则引入了对网络环境特征（如 wifi_ssid、network_type）以及客户端辅助匹配键的支持。如果目标客户端运行的是较旧的内核版本，编译过高 version 的 .srs 会导致加载失败，因此应依据实际运行环境的最低内核版本选择对应的 source version。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Mihomo 迁移与 .mrs 规则集对比 &rarr;</a>
+                            <a href="v2rayn-multi-core-routing-xray-singbox-guide.html" class="text-cyan-400 hover:underline">v2rayN 中 Xray 与 sing-box 双内核协同 &rarr;</a>
+                            <a href="hiddify-sing-box-cross-platform-warp-guide.html" class="text-cyan-400 hover:underline">Hiddify 基于 sing-box 的自动规则编排 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

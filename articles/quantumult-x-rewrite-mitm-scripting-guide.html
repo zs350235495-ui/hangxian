@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quantumult X 规则分流与网络调试引擎：filter_remote 远程策略、rewrite_local 复写脚本与 MitM TLS 解密隔离边界 - 航线引航</title>
+    <meta name="description" content="深入剖析 iOS/macOS 高级网络调试与代理工具 Quantumult X 的分流与改写架构：解析 filter_remote 调度语法、rewrite_local 正则匹配与 script-response-body 上下文限制，以及 MitM CA 证书信任链与域名解密安全隔离边界。">
+    <meta name="keywords" content="Quantumult X 分流,filter_remote,rewrite_local,Quantumult X MitM,script-response-body,TLS 解密隔离">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/quantumult-x-rewrite-mitm-scripting-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Quantumult X 规则分流与网络调试引擎：filter_remote 远程策略、rewrite_local 复写脚本与 MitM TLS 解密隔离边界 - 航线引航">
+    <meta property="og:description" content="掌握 Quantumult X 的远程分流列表管理、七层 HTTP 报文复写脚本工程规范以及 HTTPS MitM 解密的安全边界设计。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/quantumult-x-rewrite-mitm-scripting-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Quantumult X 规则分流与网络调试引擎：filter_remote 远程策略、rewrite_local 复写脚本与 MitM TLS 解密隔离边界",
+      "description": "深入剖析 iOS/macOS 高级网络调试与代理工具 Quantumult X 的分流与改写架构：解析 filter_remote 调度语法、rewrite_local 正则匹配与 script-response-body 上下文限制，以及 MitM CA 证书信任链与域名解密安全隔离边界。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/quantumult-x-rewrite-mitm-scripting-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Quantumult X 中 filter_local 与 filter_remote 的加载顺序和优先级是怎样的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Quantumult X 的分流引擎中，规则遵循精准局部优先和自上而下匹配逻辑。通常本地编写的 [filter_local] 规则位于最前方优先匹配，随后按顺序遍历 [filter_remote] 引入的多个远程分流列表；如果多条远程规则出现重叠，排在配置文本上方的远程分流源将抢先命中并决定策略组走向，末尾则由 final 规则兜底。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 [filter_remote] 中设置 force-policy 与 update-interval 参数有什么工程意义？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "第三方社区维护的分流列表末尾往往自带有策略名（如 Proxy 或 Direct），直接导入可能与你本地自定义的策略组名称不符。通过追加 tag=别名 与 force-policy=你的策略组名，可以强制把该列表内所有条目的出口统一映射到本地策略组，无需修改原文件内容；而配合 update-interval=86400 与 opt-parser=true，则能按天自动更新列表并在加载时启用优化解析器兼容多格式。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么配置好了 [rewrite_local] 正则和 JS 脚本，抓包时却发现脚本根本没有执行？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "九成以上的未触发源于两项前提缺失：一是目标 HTTPS 域名未加入 [mitm] 的 hostname 列表中，导致流量在隧道内保持密文透传，重写引擎根本看不到 URL 路径与响应体；二是 iOS 系统虽然安装了 Quantumult X 生成的 CA 根证书，但忘记前往系统设置的关于本机证书信任设置中手动打开“针对根证书启用完全信任”开关，导致 MitM 握手直接被客户端应用拒绝。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Quantumult X 对 script-response-body 等复写脚本的响应体大小有上限限制吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "有明确的内存安全限制。由于 iOS 严格限制 VPN 扩展进程不能超过 50MB 内存，Quantumult X 默认仅把一定体积阈值以内的响应体（现代 iOS 上通常为数兆字节，最大约 4MB 左右）送入 JavaScript 运行时。对于超大 JSON 文件、音视频流或完整二进制下载包，引擎会自动绕过脚本处理直接透传，防止扩展内存爆表崩溃。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启 MitM 后，银行 App、苹果官方服务或微信仍然无法被解密甚至直接断网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这些应用在客户端代码内部硬编码了 SSL Pinning（证书固定 / 公钥钉扎）机制，不仅校验系统根证书，还会比对服务端下发证书的真实指纹或特定签发机构。当 Quantumult X 使用自签本地 CA 证书充当中间人代签发时，应用发现公钥指纹不符会立刻主动断开连接。对于这类应用域名，绝对不能写入 [mitm] hostname，或者必须使用减号排除前缀（如 -*.apple.com）将其彻底隔离在解密范围之外。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 [mitm] 的 hostname 中使用通配符 * 解密全部域名会带来什么风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "将 * 填入 hostname 是一种极度危险且不可取的做法。首先，任何开启证书钉扎的金融、支付和系统核心组件都会立即大面积断网；其次，手机上所有的普通图片视频 CDN 流量全部被迫进入 TLS 解密与重加密循环，会成倍推高 CPU 占用、耗电量与 iOS 50MB 扩展内存压力，极易引发断流闪退；最后，这也会扩大本地自签私钥暴露的潜在安全面。正确做法是始终坚持白名单最小化原则，仅列举需要调试或改写的精确主机名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "rewrite_local 中的 reject-200、reject-img 与 reject-dict 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "普通的 reject 直接向客户端返回连接重置或错误页，部分顽固客户端发现请求报错后会反复高速重试，反而造成后台耗电与界面卡死。而结构化模拟响应动作（reject-200 返回空白 200 OK、reject-img 返回 1x1 像素透明 GIF、reject-dict 返回空 JSON 对象花括号）能够“欺骗”调用方以为请求已正常完成且无数据可渲染，从而在拦截广告或调试异常接口的同时实现界面的平滑无感降级。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在编写 Quantumult X 复写正则时，有时需要在 URL 末尾加上问号或注意转义？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Quantumult X 的 rewrite 引擎使用标准正则匹配完整请求 URL（包含协议、域名、路径和查询参数）。如果不将点号和斜杠转义，点号会匹配任意字符增加回溯开销；同时许多现代 API 在路径后附带动态时间戳或追踪参数，正则中合理限定前缀边界并避免过度贪婪的 .* 通配符，既能防止误伤同域名下的正常业务接口，也能大幅降低每条请求的正则匹配 CPU 耗时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Quantumult X 是否支持通过脚本向外部服务器发起异步 HTTP 请求？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "支持。在 Quantumult X 的 JavaScript 运行环境中，除了用于 HTTP 报文改写的回调对象外，还提供了全局异步网络接口（task.fetch）与持久化存储（prefs），不仅可以在请求/响应拦截时动态读取或拼接参数，还能在 [task_local] 定时任务模块中执行周期性状态检测、节点签出探活或本地调试通知推送，且调用均在可控超时与内存沙盒内执行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Quantumult X 与基于 Mihomo 内核的客户端在协议支持上有何主要代际差异？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Quantumult X 属于闭源轻量级 C/ObjC 原生架构，以极致的七层 HTTP 调试、可视化抓包分析、丰富细腻的 Rewrite/MitM 生态以及极低静态待机功耗见长，但它支持的代理协议相对传统稳健（Shadowsocks、VMess、Trojan、VLESS 等常规传输），并不像基于开源新内核的客户端那样第一时间跟进 Reality、XHTTP、Hysteria2 或 AnyTLS 等高频迭代协议。二者在工程定位上更偏向于“专业七层抓包调试工具”与“现代跨平台全协议代理工具”的区别。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">七层调试与安全边界</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">HTTP 调试与复写 · 017</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Quantumult X / filter_remote / rewrite_local / MitM</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Quantumult X 规则分流与网络调试引擎：filter_remote 远程策略、rewrite_local 复写脚本与 MitM TLS 解密隔离边界
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        相比纯粹以传输性能见长的开源新内核，Quantumult X 在苹果生态中占据着独特地位——它既是高度可控的分流代理网关，更是一套运行在移动设备上的七层 HTTP 报文调试与注入工作台。要安全高效地驾驭它，必须理清三层防线：filter 路由决策、rewrite 请求响应改写，以及 MitM TLS 解密的白名单隔离边界。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">管线全景：一次 HTTPS 请求如何穿过 Quantumult X 的四道关卡？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            当手机上的 App 发起一次接口请求时，流量并非直接交由脚本修改，而是遵循严格的分层处理时序：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-1.5 text-sm text-slate-300">
+                            <li><strong>四层流拦截与 SNI 识别：</strong>虚拟网卡捕获请求目标（域名或 IP），依据 <code>[filter_local]</code> 与 <code>[filter_remote]</code> 确定是走代理出站、本地直连还是直接拒绝。</li>
+                            <li><strong>MitM 边界判定：</strong>若非直接拒绝的连接，引擎核对目标域名是否命中 <code>[mitm] hostname</code>；未命中者保持端到端加密透传，命中者由本地根证书动态签发临时叶子证书完成 TLS 终结与明文解包。</li>
+                            <li><strong>HTTP Rewrite 匹配：</strong>明文 HTTP 请求头/URL 依次匹配 <code>[rewrite_local]</code> 与 <code>[rewrite_remote]</code> 正则，执行重定向、静态 Mock 响应或注入 JS 回调。</li>
+                            <li><strong>出站重封装：</strong>处理完毕的数据包根据第一道关卡确定的策略组，通过对应的代理协议或直连网卡送往真实服务器。</li>
+                        </ol>
+                    </div>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 filter_remote 远程策略编排与策略组强制映射
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在维护数十个分流列表时，手动把成千上万条域名拷贝进本地 <code>[filter_local]</code> 是极不可靠的。Quantumult X 提供了结构化的 <code>[filter_remote]</code> 声明机制，支持独立设定每个远程源的更新周期、本地策略映射与格式解析器，避免不同上游规则作者命名风格不统一造成的策略失效：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Quantumult X [filter_remote] 生产级参数声明示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[filter_remote]
+# 屏蔽追踪器：强制映射到自带 reject 策略，每天自动更新
+https://example.com/rules/ad-reject.list, tag=隐私追踪屏蔽, force-policy=reject, update-interval=86400, opt-parser=true, enabled=true
+
+# AI 研发专线：强制映射到名为 AI-Nodes 的自定义策略组
+https://example.com/rules/ai-services.list, tag=AI研发专线, force-policy=AI-Nodes, update-interval=86400, opt-parser=true, enabled=true
+
+# 中国大陆直连：启用 opt-parser 自动兼容其他格式域名列表
+https://example.com/rules/cn-direct.list, tag=国内直连加速, force-policy=direct, update-interval=172800, opt-parser=true, enabled=true
+
+[filter_local]
+# 本地精确微调规则始终优先于远程列表执行
+host-suffix, corp.internal, direct
+ip-cidr, 10.0.0.0/8, direct, no-resolve
+final, Global-Proxy</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            上述配置中最具实战价值的是 <code>force-policy</code> 与 <code>opt-parser=true</code> 的组合。很多社区维护的分流文件原本是为 Surge 或 Clash 格式编写的（例如内部写了 <code>DOMAIN-SUFFIX</code> 而非 QX 原生的 <code>host-suffix</code>），开启 <code>opt-parser=true</code> 后，Quantumult X 会在拉取同步阶段自动把异构语法转换为标准内部索引，同时通过 <code>force-policy</code> 覆盖掉文件内原本写死的策略标签，大幅降低了跨客户端维护分流表的成本。
+                        </p>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 rewrite_local 报文改写矩阵与 JS 脚本上下文规范
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            作为网络调试工程师或 iOS 开发者，<code>[rewrite_local]</code> 的真正威力在于无需重新打包 App 或配置电脑端抓包代理，即可在手机本地实现 API Mock、Header 调试注入、静默降级广告位以及响应体裁剪：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">Rewrite 动作指令</th>
+                                        <th class="p-3 font-semibold">处理阶段与开销</th>
+                                        <th class="p-3 font-semibold">典型工程用途</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>302 / 307 / header</code></td>
+                                        <td class="p-3">纯原生 C/ObjC 引擎处理（零 JS 上下文切换）</td>
+                                        <td class="p-3">本地重指向开发测试网关、域名重定向或无缝注入调试 Header</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>reject-200 / reject-dict / reject-img</code></td>
+                                        <td class="p-3">本地直接伪造应答（阻断远端建连）</td>
+                                        <td class="p-3">对追踪接口返回空 JSON <code>{}</code> 或透明 1px 图片，防止客户端因报错死循环重试</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>script-request-header / body</code></td>
+                                        <td class="p-3">拉起 JavaScriptCore 沙盒拦截请求发出前修改</td>
+                                        <td class="p-3">动态替换请求鉴权参数、修改 POST 表单内容</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>script-response-body</code></td>
+                                        <td class="p-3">缓存完整响应体至内存并交给 JS 解析（受 4MB 上限约束）</td>
+                                        <td class="p-3">拦截下发 JSON 数据、剥离无效冗余字段或本地注入 Mock 测试数据</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Quantumult X [rewrite_local] 与标准化响应体调试脚本模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[rewrite_local]
+# 1. 原生免脚本静默拦截遥测上报接口并返回空 JSON
+^https?:\/\/telemetry\.example\.com\/v1\/collect url reject-dict
+
+# 2. 对特定开发接口注入响应体改写 JS 脚本（存储在本地 Scripts 目录）
+^https?:\/\/api\.staging\.example\.net\/v2\/feature-flags\?.* url script-response-body debug_flags.js
+
+# ---- 以下为 debug_flags.js 工程脚本规范 ----
+# 注意使用 try/catch 防御非 JSON 异常报文，并原样透传防止业务崩溃
+let rawBody = $response.body;
+if (rawBody) {
+  try {
+    const payload = JSON.parse(rawBody);
+    if (payload && payload.flags) {
+      payload.flags.enableNewInspector = true;
+      payload.flags.debugMode = "verbose";
+      rawBody = JSON.stringify(payload);
+    }
+  } catch (err) {
+    console.log("debug_flags parse skipped: " + err.message);
+  }
+}
+$done({ body: rawBody });</code></pre>
+                        </div>
+                    </section>
+
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 MitM TLS 解密安全隔离边界：为什么绝对不能配置全通配符？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            启用 MitM（中间人解密）实质上是让 Quantumult X 扮演本地 TLS 终结点：它拿自己生成的根证书在设备本地为目标网站动态签发一张伪造叶子证书，骗过手机端应用与之建立加密连接；再由 Quantumult X 自己作为合法客户端去与远端真实服务器建立另一条真正的 TLS 隧道。这虽然使我们拥有了“看穿并改写 HTTPS 明文”的能力，但也划出了一条不容逾越的安全与稳定性隔离红线：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-rose-300 mb-2">安全可控的 [mitm] 白名单与减号排斥隔离写法</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[mitm]
+# 严禁填写通配符 * ！仅精确列出确实有 rewrite 脚本需求的域名
+# 使用减号前缀 (-) 显式将敏感业务、证书钉扎服务与系统核心隔离在解密引擎之外
+hostname = api.staging.example.net, *.dev-mock.local, -*.apple.com, -*.icloud.com, -*.alipay.com, -*.wechat.com, -*.unionpay.com</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>防崩溃边界（SSL Pinning 隔离）：</strong>银行、证券、云闪付以及苹果自身系统的核心交互组件普遍采用 SSL Pinning（证书固定）。一旦将其纳入解密，应用会在 TLS 校验阶段瞬间中断连接报错“网络异常”；在 <code>hostname</code> 中严格实行最小化白名单并用 <code>-</code> 显式排除，是保证日常生产手机稳定可用的铁律。</li>
+                            <li><strong>防溢出边界（50MB iOS 扩展红线）：</strong>对大流量 CDN、视频流媒体（YouTube/Netflix/Bilibili）域名开启 MitM 会迫使扩展进程在内存中持续进行加解密吞吐，瞬间触及苹果系统 50MB 内存上限导致隧道被系统强杀闪断。</li>
+                            <li><strong>密码学隔离边界（CA 证书管控）：</strong>开启 MitM 时首次生成的 CA 证书与私钥切勿随意导出传播给第三方，且一旦发现设备长期不再使用本地调试改写，建议在 iOS 系统的“关于本机 &rarr; 证书信任设置”中关闭该根证书的完全信任状态并关闭 MitM 总开关，将攻击面归零。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            四、 Quantumult X 调试与解密常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Quantumult X 中 filter_local 与 filter_remote 的加载顺序和优先级是怎样的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Quantumult X 的分流引擎中，规则遵循精准局部优先和自上而下匹配逻辑。通常本地编写的 [filter_local] 规则位于最前方优先匹配，随后按顺序遍历 [filter_remote] 引入的多个远程分流列表；如果多条远程规则出现重叠，排在配置文本上方的远程分流源将抢先命中并决定策略组走向，末尾则由 final 规则兜底。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在 [filter_remote] 中设置 force-policy 与 update-interval 参数有什么工程意义？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">第三方社区维护的分流列表末尾往往自带有策略名（如 Proxy 或 Direct），直接导入可能与你本地自定义的策略组名称不符。通过追加 tag=别名 与 force-policy=你的策略组名，可以强制把该列表内所有条目的出口统一映射到本地策略组，无需修改原文件内容；而配合 update-interval=86400 与 opt-parser=true，则能按天自动更新列表并在加载时启用优化解析器兼容多格式。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么配置好了 [rewrite_local] 正则和 JS 脚本，抓包时却发现脚本根本没有执行？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">九成以上的未触发源于两项前提缺失：一是目标 HTTPS 域名未加入 [mitm] 的 hostname 列表中，导致流量在隧道内保持密文透传，重写引擎根本看不到 URL 路径与响应体；二是 iOS 系统虽然安装了 Quantumult X 生成的 CA 根证书，但忘记前往系统设置的关于本机证书信任设置中手动打开“针对根证书启用完全信任”开关，导致 MitM 握手直接被客户端应用拒绝。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Quantumult X 对 script-response-body 等复写脚本的响应体大小有上限限制吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">有明确的内存安全限制。由于 iOS 严格限制 VPN 扩展进程不能超过 50MB 内存，Quantumult X 默认仅把一定体积阈值以内的响应体（现代 iOS 上通常为数兆字节，最大约 4MB 左右）送入 JavaScript 运行时。对于超大 JSON 文件、音视频流或完整二进制下载包，引擎会自动绕过脚本处理直接透传，防止扩展内存爆表崩溃。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么开启 MitM 后，银行 App、苹果官方服务或微信仍然无法被解密甚至直接断网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这些应用在客户端代码内部硬编码了 SSL Pinning（证书固定 / 公钥钉扎）机制，不仅校验系统根证书，还会比对服务端下发证书的真实指纹或特定签发机构。当 Quantumult X 使用自签本地 CA 证书充当中间人代签发时，应用发现公钥指纹不符会立刻主动断开连接。对于这类应用域名，绝对不能写入 [mitm] hostname，或者必须使用减号排除前缀（如 -*.apple.com）将其彻底隔离在解密范围之外。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在 [mitm] 的 hostname 中使用通配符 * 解密全部域名会带来什么风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">将 * 填入 hostname 是一种极度危险且不可取的做法。首先，任何开启证书钉扎的金融、支付和系统核心组件都会立即大面积断网；其次，手机上所有的普通图片视频 CDN 流量全部被迫进入 TLS 解密与重加密循环，会成倍推高 CPU 占用、耗电量与 iOS 50MB 扩展内存压力，极易引发断流闪退；最后，这也会扩大本地自签私钥暴露的潜在安全面。正确做法是始终坚持白名单最小化原则，仅列举需要调试或改写的精确主机名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：rewrite_local 中的 reject-200、reject-img 与 reject-dict 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">普通的 reject 直接向客户端返回连接重置或错误页，部分顽固客户端发现请求报错后会反复高速重试，反而造成后台耗电与界面卡死。而结构化模拟响应动作（reject-200 返回空白 200 OK、reject-img 返回 1x1 像素透明 GIF、reject-dict 返回空 JSON 对象花括号）能够“欺骗”调用方以为请求已正常完成且无数据可渲染，从而在拦截广告或调试异常接口的同时实现界面的平滑无感降级。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么在编写 Quantumult X 复写正则时，有时需要在 URL 末尾加上问号或注意转义？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Quantumult X 的 rewrite 引擎使用标准正则匹配完整请求 URL（包含协议、域名、路径和查询参数）。如果不将点号和斜杠转义，点号会匹配任意字符增加回溯开销；同时许多现代 API 在路径后附带动态时间戳或追踪参数，正则中合理限定前缀边界并避免过度贪婪的 .* 通配符，既能防止误伤同域名下的正常业务接口，也能大幅降低每条请求的正则匹配 CPU 耗时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Quantumult X 是否支持通过脚本向外部服务器发起异步 HTTP 请求？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">支持。在 Quantumult X 的 JavaScript 运行环境中，除了用于 HTTP 报文改写的回调对象外，还提供了全局异步网络接口（task.fetch）与持久化存储（prefs），不仅可以在请求/响应拦截时动态读取或拼接参数，还能在 [task_local] 定时任务模块中执行周期性状态检测、节点签出探活或本地调试通知推送，且调用均在可控超时与内存沙盒内执行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：Quantumult X 与基于 Mihomo 内核的客户端在协议支持上有何主要代际差异？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Quantumult X 属于闭源轻量级 C/ObjC 原生架构，以极致的七层 HTTP 调试、可视化抓包分析、丰富细腻的 Rewrite/MitM 生态以及极低静态待机功耗见长，但它支持的代理协议相对传统稳健（Shadowsocks、VMess、Trojan、VLESS 等常规传输），并不像基于开源新内核的客户端那样第一时间跟进 Reality、XHTTP、Hysteria2 或 AnyTLS 等高频迭代协议。二者在工程定位上更偏向于“专业七层抓包调试工具”与“现代跨平台全协议代理工具”的区别。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="stash-ios-macos-rule-provider-tun-guide.html" class="text-cyan-400 hover:underline">Stash HTTP Engine 与 50MB 内存边界解析 &rarr;</a>
+                            <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket 按需连接与续航调优 &rarr;</a>
+                            <a href="trojan-protocol-https-fallback-architecture.html" class="text-cyan-400 hover:underline">Trojan TLS 与 HTTPS 回落架构详解 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

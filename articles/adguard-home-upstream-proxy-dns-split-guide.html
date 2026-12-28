@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AdGuard Home 与透明代理协同规范：前置/后置部署客户端 IP 保留差异与 DoH Bootstrap 防死锁 - 航线引航</title>
+    <meta name="description" content="深入对比 AdGuard Home 在透明代理链路中作为前置入口与后置上游的两种架构，解析客户端真实 IP 保留、EDNS 客户端子网、DoH/DoQ Bootstrap 防鸡生蛋死锁及与 Fake-IP 共存时的乐观缓存避坑规范。">
+    <meta name="keywords" content="AdGuard Home 透明代理,AdGuard Home 前置后置,Bootstrap DNS 死锁,DoH DoQ 配置,Fake-IP 冲突,客户端 IP 保留">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/adguard-home-upstream-proxy-dns-split-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="AdGuard Home 与透明代理协同规范：前置/后置部署客户端 IP 保留差异与 DoH Bootstrap 防死锁 - 航线引航">
+    <meta property="og:description" content="厘清 AdGuard Home 与代理核心前后置串接时的客户端 IP 审计、Bootstrap 防死锁及 Fake-IP 冲突排查。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/adguard-home-upstream-proxy-dns-split-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "AdGuard Home 与透明代理协同规范：前置/后置部署客户端 IP 保留差异与 DoH Bootstrap 防死锁",
+      "description": "深入对比 AdGuard Home 在透明代理链路中作为前置入口与后置上游的两种架构，解析客户端真实 IP 保留、EDNS 客户端子网、DoH/DoQ Bootstrap 防鸡生蛋死锁及与 Fake-IP 共存时的乐观缓存避坑规范。",
+      "datePublished": "2026-12-28T17:30:00+08:00",
+      "dateModified": "2026-12-28T17:30:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/adguard-home-upstream-proxy-dns-split-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么把 AdGuard Home 放在透明代理核心之后时，后台仪表盘里所有请求都来自 127.0.0.1？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当 AdGuard Home 作为后置上游服务监听在本地回环（如 127.0.0.1:5335）接收来自 Mihomo 或 dnsmasq 的转交请求时，发起 TCP/UDP DNS 连接的客户端是代理进程自己而非局域网设备。若代理核心没有或不支持透传 EDNS Client Subnet（ECS），AdGuard Home 只能看到本地回环源地址，从而丧失按客户端分别统计查询量、单独设置家长控制或禁用规则的能力。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "把 AdGuard Home 放在最前端直接监听 53 端口，会破坏代理核心的 Fake-IP 机制吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果将 AdGuard Home 放在最前端并打开了较高的缓存或乐观缓存，就会出现严重冲突。因为代理核心下发的 Fake-IP 映射只存在其自身内存中（且重启后会变化），一旦 AdGuard Home 缓存了代理返回的 Fake-IP 并在代理重启后直接响应客户端，客户端拿着过期的 Fake-IP 访问就会导致连接错乱或黑洞。因此只有当代理核心使用 Redir-Host（真实 IP）或把 AdGuard Home 缓存彻底关闭/设极短时，才适合让 AdGuard Home 前置于 Fake-IP 之前。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是 AdGuard Home 的 Bootstrap DNS，为什么配错会导致路由器启动时全网断解析？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Bootstrap DNS（引导解析服务器）专门用于在启动阶段把你填入的域名形式加密上游（例如 https://dns.alidns.com/dns-query 或 quic://dns.adguard-dns.com）翻译成具体的 IP 地址。如果 Bootstrap DNS 填写了需要域名解析的地址、被污染的公网地址，或者在断网尚未建立代理前指向了境外不可达 IP，AdGuard Home 就永远无法和加密上游握手建连，最终导致整个局域网陷入鸡生蛋的解析死锁。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "AdGuard Home 支持的 DoH、DoT 与 DoQ 三种加密上游协议在延迟和穿透性上有何区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DoT（DNS over TLS）走 853 端口、DoH（DNS over HTTPS）走 443 端口、DoQ（DNS over QUIC）基于 UDP 853 端口。DoH 伪装在普通 HTTPS 流量中抗封锁和穿防火墙能力最强，但受 TCP 队头阻塞影响；DoQ 利用 QUIC 0-RTT 握手和多路复用，弱网丢包下的首次解析耗时表现最优；但需留意某些运营商或企业网可能会直接限速或阻断非标准 UDP 853 端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 OpenWrt 上让 AdGuard Home 接管 53 端口与让 dnsmasq 转发给 AdGuard Home 哪一种更好？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在家庭网关中更推荐“dnsmasq 保留 53 端口只负责 DHCP 租约与内网域名解析，然后把非内网请求转发给监听在其他端口（如 5335）的 AdGuard Home”，或者“AdGuard Home 直接监听 53 端口并将 dnsmasq 的 DNS 端口改到 5353 仅作私有后缀反向查找”。若采用后者，记得在 AdGuard Home 的私有反向 DNS 配置中填写 127.0.0.1:5353，这样仪表盘才能正确把局域网 IP 反查为主机名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "AdGuard Home 上游的“并行请求”、“负载均衡”与“最快 IP 地址”三种模式应该选哪个？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果上游列表全是同属国内的加密 DNS，推荐选择“并行请求”或“负载均衡”以降低首包抖动；但如果同时配置了国内 DNS 与海外 DNS（或者打算在 AdGuard Home 自己做国内外分流），绝不能开启“并行请求”或“最快 IP 地址”！因为被污染的境外网站往往能在几十毫秒内收到境内抢答的虚假结果，直接击败远在海外的真实 DoH 应答，从而酿成严重 DNS 污染。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何利用 AdGuard Home 的分流语法实现“国内域名走国内 DNS，其余走代理/MosDNS”？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AdGuard Home 的上游框支持类似 [/cn/taobao.com/]223.5.5.5 的指定域名路由语法。但手动维护数万个国内域名会拖慢其文本正则解析且极难维护。业界标准解法是不要在 AdGuard Home 内部堆砌巨型域名分流清单，而是让 AdGuard Home 专职处理广告拦截、客户端识别与审计，再将单一上游直接指向本地的 MosDNS v5 或 Mihomo DNS 端口去执行专业的 GeoSite/GeoIP 分流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开了 AdGuard Home 广告过滤后，部分手机 App 弹窗依然存在，甚至偶尔打不开正经链接？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代 App 常采用与业务接口同域名混用或内置硬编码 IP（HTTPDNS）绕过系统 53 端口，因此纯靠 DNS 黑名单无法过滤同域下发的广告元素。另一方面，某些激进拦截列表会把统计归因域名（如 app-measurement 或友盟）直接屏蔽，可能导致部分应用因无法回传初始化心跳而卡死闪退，此时需要观察查询日志并精准加入放行白名单。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "AdGuard Home 开启“乐观缓存（Optimistic Caching）”是否会与后端 MosDNS 冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果你已经采用了“AdGuard Home 前置 + MosDNS 后置”且 MosDNS 也开启了 lazy_cache_ttl，两者同时开乐观缓存虽然不会崩溃，但会造成双层滞后叠加与冗余后台刷新。建议只在前置层（或专门负责缓存的 MosDNS 层）保留一份统一缓存，另外一层设置 cache_size 为 0（彻底禁用缓存）或关闭乐观缓存，使状态管理保持单一数据源。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何阻止局域网安卓手机或智能电视强制使用自带的 8.8.8.8 绕过 AdGuard Home？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分国产电视和 IoT 设备会无视 DHCP 下发的 Option 6，硬编码向 8.8.8.8 或 114.114.114.114 的 UDP/TCP 53 端口发请求。在网关的 nftables 中添加一条 PREROUTING DNAT 规则，将所有发往非本机 IP 的 53 端口流量强制重定向至 AdGuard Home 监听端口即可拦截传统明文 DNS；对于内置加密 DoH 的应用，还可在防火墙或代理规则中阻断常见公共 DoH 服务器的 IP:443/853 直连。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">DNS 架构与分流</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">去广告与加密解析 · 06</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：AdGuard Home / DoH / DoQ / Bootstrap</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        AdGuard Home 与透明代理协同规范：前置/后置部署客户端 IP 保留差异与 DoH Bootstrap 防死锁
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        当网关中同时运行 AdGuard Home、dnsmasq 与透明代理核心（Mihomo/sing-box）或 MosDNS 时，谁该站在 53 端口第一线，谁该退居后方？错误的串联顺序不仅会让后台客户端 IP 审计全部失效，还可能引发 Fake-IP 缓存错乱与断网死锁。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">职责切分原则：AdGuard Home 擅长过滤与审计，不擅长复杂路由分流</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            AdGuard Home 拥有极佳的 Web UI 实时查询日志、客户端独立管控以及全格式广告/跟踪器规则过滤能力，但它并非专业的多阶段 DNS 路由引擎——它缺乏基于返回 IP 归属的动态重查询机制，也没有 Fake-IP 内存地址池管理能力。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            因此，优秀的网关拓扑应当让 AdGuard Home 专注于“前置去广告、拦截隐私追踪与记录设备审计”，再把放行的干净查询精确递交给后端的 MosDNS 或代理核心去处理分流解析。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 前置入口 vs 后置上游：两种串联架构全面对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            根据局域网内最终执行分流的是 Real-IP（如 MosDNS 或嗅探分流）还是 Fake-IP（由 Mihomo/sing-box 直接分配虚拟地址），AdGuard Home 的物理排位有明确差异：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">两种标准串联拓扑的数据流向对比</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[拓扑 A: AdGuard Home 前置 (推荐搭配 Real-IP / MosDNS)]
+LAN 设备 (:53) --&gt; AdGuard Home (保留真实设备 IP! 执行广告过滤)
+                      |-- 屏蔽域名: 直接返回 0.0.0.0 / NXDOMAIN
+                      |-- 正常域名 --&gt; 127.0.0.1:5335 (MosDNS v5 或 代理 Real-IP DNS)
+                                         |-- 国内直连 DoH / 海外代理 DoH
+
+[拓扑 B: 代理核心前置 Fake-IP + AdGuard Home 后置 (不推荐直接用其缓存)]
+LAN 设备 (:53) --&gt; Mihomo / sing-box (管理 Fake-IP 映射表)
+                      |-- 境外域名: 直接秒回 198.18.x.x Fake-IP (不经过 AdGuard Home)
+                      |-- 国内/直连域名 --&gt; 127.0.0.1:3053 (AdGuard Home)
+                      |-- 局限: AdGuard Home 日志全显示来自 127.0.0.1，且无法过滤被 Fake-IP 接管的境外广告域</code></pre>
+                        </div>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">评估项</th>
+                                        <th class="p-3 font-semibold">AdGuard Home 前置（53 端口）</th>
+                                        <th class="p-3 font-semibold">AdGuard Home 后置（作代理上游）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">客户端 IP 识别</td>
+                                        <td class="p-3">完整保留每台设备的局域网源 IP，可按设备定制规则与时间表</td>
+                                        <td class="p-3">所有查询源地址全部变为 <code>127.0.0.1</code>，丧失终端维度审计</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">全网广告过滤覆盖率</td>
+                                        <td class="p-3">100% 域名全部过过滤引擎（包含境内与境外域名）</td>
+                                        <td class="p-3">若前端代理使用 Fake-IP，境外广告域名可能在到达后端前即被跳过</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Fake-IP 兼容性</td>
+                                        <td class="p-3">必须关闭 AdGuard Home 缓存，否则会下发已过期的 Fake-IP</td>
+                                        <td class="p-3">天然安全，因为 Fake-IP 由前置代理自己独占生成和回收</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">内网主机名反查</td>
+                                        <td class="p-3">需在私有反向 DNS 填写 dnsmasq 端口（如 <code>127.0.0.1:5353</code>）</td>
+                                        <td class="p-3">无必要配置，因日志仅显示回环</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 鸡生蛋死锁解析：Bootstrap DNS 与加密上游（DoH/DoQ）工程配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你直接在 AdGuard Home 的上游 DNS 框中填入域名型加密服务（如 <code>https://dns.alidns.com/dns-query</code> 或 <code>quic://dns.adguard-dns.com</code>）时，一个经典悖论出现了：<strong>AdGuard Home 必须先知道 <code>dns.alidns.com</code> 的 IP 才能发起 HTTPS 握手，但此时能解析域名的服务恰恰就是还没连通的它自己！</strong>
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            这就是 <strong>Bootstrap DNS（引导 DNS）</strong> 存在的唯一目的。生产环境中规避死锁的三条铁律如下：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>铁律一：Bootstrap 框只能填写纯 IPv4/IPv6 地址。</strong>例如填入 <code>223.5.5.5</code>、<code>119.29.29.29</code>，绝不要填入任何域名，也绝不要把路由器本机的 <code>127.0.0.1</code>（或者已指向自己的网关 IP）填进 Bootstrap，否则即刻形成自循环。</li>
+                            <li><strong>铁律二：上游优先使用基于 IP 的加密端点，彻底摆脱引导依赖。</strong>诸如阿里云 <code>https://223.5.5.5/dns-query</code>、腾讯 <code>https://1.12.12.12/dns-query</code> 或 Cloudflare <code>https://1.1.1.1/dns-query</code> 的 TLS 证书中均已包含对应公网 IP 的 SAN（Subject Alternative Name），直接填 IP 形式即可跳过引导查找。</li>
+                            <li><strong>铁律三：如果由后端 MosDNS/代理核心接管分流，AdGuard 上游只填本地环回。</strong>此时 AdGuard Home 的上游填写 <code>127.0.0.1:5335</code>，完全不连接公网加密服务器，也就彻底不存在跨网 Bootstrap 失败问题。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 53 端口端口共存与内网域名解析分工（dnsmasq + AdGuard Home）
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 OpenWrt 上，系统自带的 <code>dnsmasq</code> 同时负责 DHCP 地址分配和 53 端口 DNS 服务。如果你希望客户端的 DHCP 租约主机名（比如 <code>nas.lan</code>、<code>printer.lan</code>）在 AdGuard Home 前置模式下依然可解析、且后台仪表盘能显示设备名字而非冰冷 IP，必须按照以下步骤调整端口分工：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">OpenWrt 下 dnsmasq 与 AdGuard Home 端口协同清单</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 方案一（侵入性最小）：dnsmasq 保持监听 53，转发外网查询至 AdGuard Home (5335)
+# 优点：DHCP 租约与本地 .lan 域名由 dnsmasq 原生处理，重启 AdGuard 不影响 DHCP
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci -q delete dhcp.@dnsmasq[0].server
+uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
+# 注意：必须在 dnsmasq 开启发送客户端子网或在本地直连场景权衡终端 IP 显示
+
+# 方案二（保留全终端 IP 审计最优解）：AdGuard Home 接管 53，dnsmasq 退居 5353
+uci set dhcp.@dnsmasq[0].port='5353'
+uci commit dhcp &amp;&amp; /etc/init.d/dnsmasq restart
+# 随后在 AdGuard Home Web 界面 -&gt; 设置 -&gt; DNS 设置：
+#   1. 私有反向 DNS 服务器填入: 127.0.0.1:5353
+#   2. 勾选“使用私有反向 DNS 解析器”与“启用反向解析客户端的 IP 地址”
+#   3. 上游 DNS 中针对内网后缀补充: [/lan/]127.0.0.1:5353</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-amber-950/20 border border-amber-700/40 text-xs sm:text-sm text-amber-200 space-y-2">
+                            <p class="font-semibold text-amber-300">关于“同时开启 Fake-IP 与 AdGuard Home 前置缓存”的危险警告：</p>
+                            <p>
+                                如果你执意把 AdGuard Home 放在 53 端口最前端，并把后端代理核心的 Fake-IP DNS 端口填作它的唯一上游，请务必前往 AdGuard Home 的 DNS 设置将<strong>“缓存大小”设为 0</strong> 且<strong>关闭“乐观缓存”</strong>！否则 AdGuard Home 会记住某域名对应的 <code>198.18.0.x</code>，一旦代理进程重启重建了 Fake-IP 分配表，客户端从 AdGuard 拿到的旧假 IP 就会映射到完全错误的网站，甚至直接连接失败。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 拦截规则瘦身与强制接管硬编码 DNS 流量
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在部署 AdGuard Home 时喜欢导入十几个合计超过百万条目的开源规则清单，这不仅会吃光软路由或硬路由的有限内存，还会导致域名匹配延迟上升。在工程实践中，精选 2 至 3 份维护活跃、误杀率低的综合规则（总规则数控制在 10 万至 25 万条左右）足以覆盖日常 95% 以上的跟踪与广告域，并且能保持内存占用平稳。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            同时，为了避免局域网内的部分智能电视、安卓应用绕过 DHCP 下发的网关 DNS 而硬编码直连 <code>8.8.8.8:53</code> 或 <code>114.114.114.114:53</code>，建议在路由器的 <code>nftables</code> <code>dstnat</code> 链中配置一条透明劫持规则：将来自 LAN 接口、目标端口为 53 的 UDP/TCP 流量统一重定向到 AdGuard Home 监听端口，并记得将网关自身进程发出的外联查询排除在外。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            五、 AdGuard Home 与透明代理协同常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么把 AdGuard Home 放在透明代理核心之后时，后台仪表盘里所有请求都来自 127.0.0.1？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当 AdGuard Home 作为后置上游服务监听在本地回环（如 127.0.0.1:5335）接收来自 Mihomo 或 dnsmasq 的转交请求时，发起 TCP/UDP DNS 连接的客户端是代理进程自己而非局域网设备。若代理核心没有或不支持透传 EDNS Client Subnet（ECS），AdGuard Home 只能看到本地回环源地址，从而丧失按客户端分别统计查询量、单独设置家长控制或禁用规则的能力。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：把 AdGuard Home 放在最前端直接监听 53 端口，会破坏代理核心的 Fake-IP 机制吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果将 AdGuard Home 放在最前端并打开了较高的缓存或乐观缓存，就会出现严重冲突。因为代理核心下发的 Fake-IP 映射只存在其自身内存中（且重启后会变化），一旦 AdGuard Home 缓存了代理返回的 Fake-IP 并在代理重启后直接响应客户端，客户端拿着过期的 Fake-IP 访问就会导致连接错乱或黑洞。因此只有当代理核心使用 Redir-Host（真实 IP）或把 AdGuard Home 缓存彻底关闭/设极短时，才适合让 AdGuard Home 前置于 Fake-IP 之前。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：什么是 AdGuard Home 的 Bootstrap DNS，为什么配错会导致路由器启动时全网断解析？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Bootstrap DNS（引导解析服务器）专门用于在启动阶段把你填入的域名形式加密上游（例如 https://dns.alidns.com/dns-query 或 quic://dns.adguard-dns.com）翻译成具体的 IP 地址。如果 Bootstrap DNS 填写了需要域名解析的地址、被污染的公网地址，或者在断网尚未建立代理前指向了境外不可达 IP，AdGuard Home 就永远无法和加密上游握手建连，最终导致整个局域网陷入鸡生蛋的解析死锁。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：AdGuard Home 支持的 DoH、DoT 与 DoQ 三种加密上游协议在延迟和穿透性上有何区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DoT（DNS over TLS）走 853 端口、DoH（DNS over HTTPS）走 443 端口、DoQ（DNS over QUIC）基于 UDP 853 端口。DoH 伪装在普通 HTTPS 流量中抗封锁和穿防火墙能力最强，但受 TCP 队头阻塞影响；DoQ 利用 QUIC 0-RTT 握手和多路复用，弱网丢包下的首次解析耗时表现最优；但需留意某些运营商或企业网可能会直接限速或阻断非标准 UDP 853 端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 OpenWrt 上让 AdGuard Home 接管 53 端口与让 dnsmasq 转发给 AdGuard Home 哪一种更好？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在家庭网关中更推荐“dnsmasq 保留 53 端口只负责 DHCP 租约与内网域名解析，然后把非内网请求转发给监听在其他端口（如 5335）的 AdGuard Home”，或者“AdGuard Home 直接监听 53 端口并将 dnsmasq 的 DNS 端口改到 5353 仅作私有后缀反向查找”。若采用后者，记得在 AdGuard Home 的私有反向 DNS 配置中填写 127.0.0.1:5353，这样仪表盘才能正确把局域网 IP 反查为主机名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：AdGuard Home 上游的“并行请求”、“负载均衡”与“最快 IP 地址”三种模式应该选哪个？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果上游列表全是同属国内的加密 DNS，推荐选择“并行请求”或“负载均衡”以降低首包抖动；但如果同时配置了国内 DNS 与海外 DNS（或者打算在 AdGuard Home 自己做国内外分流），绝不能开启“并行请求”或“最快 IP 地址”！因为被污染的境外网站往往能在几十毫秒内收到境内抢答的虚假结果，直接击败远在海外的真实 DoH 应答，从而酿成严重 DNS 污染。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何利用 AdGuard Home 的分流语法实现“国内域名走国内 DNS，其余走代理/MosDNS”？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">AdGuard Home 的上游框支持类似 [/cn/taobao.com/]223.5.5.5 的指定域名路由语法。但手动维护数万个国内域名会拖慢其文本正则解析且极难维护。业界标准解法是不要在 AdGuard Home 内部堆砌巨型域名分流清单，而是让 AdGuard Home 专职处理广告拦截、客户端识别与审计，再将单一上游直接指向本地的 MosDNS v5 或 Mihomo DNS 端口去执行专业的 GeoSite/GeoIP 分流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么开了 AdGuard Home 广告过滤后，部分手机 App 弹窗依然存在，甚至偶尔打不开正经链接？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代 App 常采用与业务接口同域名混用或内置硬编码 IP（HTTPDNS）绕过系统 53 端口，因此纯靠 DNS 黑名单无法过滤同域下发的广告元素。另一方面，某些激进拦截列表会把统计归因域名（如 app-measurement 或友盟）直接屏蔽，可能导致部分应用因无法回传初始化心跳而卡死闪退，此时需要观察查询日志并精准加入放行白名单。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：AdGuard Home 开启“乐观缓存（Optimistic Caching）”是否会与后端 MosDNS 冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果你已经采用了“AdGuard Home 前置 + MosDNS 后置”且 MosDNS 也开启了 lazy_cache_ttl，两者同时开乐观缓存虽然不会崩溃，但会造成双层滞后叠加与冗余后台刷新。建议只在前置层（或专门负责缓存的 MosDNS 层）保留一份统一缓存，另外一层设置 cache_size 为 0（彻底禁用缓存）或关闭乐观缓存，使状态管理保持单一数据源。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何阻止局域网安卓手机或智能电视强制使用自带的 8.8.8.8 绕过 AdGuard Home？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分国产电视和 IoT 设备会无视 DHCP 下发的 Option 6，硬编码向 8.8.8.8 或 114.114.114.114 的 UDP/TCP 53 端口发请求。在网关的 nftables 中添加一条 PREROUTING DNAT 规则，将所有发往非本机 IP 的 53 端口流量强制重定向至 AdGuard Home 监听端口即可拦截传统明文 DNS；对于内置加密 DoH 的应用，还可在防火墙或代理规则中阻断常见公共 DoH 服务器的 IP:443/853 直连。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mosdns-dns-cache-china-ip-ecs-pipeline.html" class="text-cyan-400 hover:underline">MosDNS v5 分流引擎与缓存持久调优 &rarr;</a>
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">单臂旁路由 DHCP Option 3/6 与拓扑规范 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全指南与 DNS 防泄露检查 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>
