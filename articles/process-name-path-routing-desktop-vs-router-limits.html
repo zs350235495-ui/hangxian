@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>按进程名（PROCESS-NAME）分流的原理与硬性边界：桌面系统进程追溯机制与网关旁路由无能为力的原因 - 航线引航</title>
+    <meta name="description" content="解释为何在本机可以通过查看 /proc 或系统 Socket 表精准匹配进程路径，而流量跨网卡进入旁路由或 OpenWrt 后仅存 IP 五元组。">
+    <meta name="keywords" content="PROCESS-NAME,PROCESS-PATH,进程分流,旁路由进程规则失效,/proc Socket 追溯,TCP 五元组,find-process-mode">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/process-name-path-routing-desktop-vs-router-limits">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="按进程名（PROCESS-NAME）分流的原理与硬性边界：桌面系统进程追溯机制与网关旁路由无能为力的原因 - 航线引航">
+    <meta property="og:description" content="解释为何在本机可以通过查看 /proc 或系统 Socket 表精准匹配进程路径，而流量跨网卡进入旁路由或 OpenWrt 后仅存 IP 五元组。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/process-name-path-routing-desktop-vs-router-limits">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "按进程名（PROCESS-NAME）分流的原理与硬性边界：桌面系统进程追溯机制与网关旁路由无能为力的原因",
+      "description": "解释为何在本机可以通过查看 /proc 或系统 Socket 表精准匹配进程路径，而流量跨网卡进入旁路由或 OpenWrt 后仅存 IP 五元组。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/process-name-path-routing-desktop-vs-router-limits"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么同一份包含 PROCESS-NAME 的配置，在 Windows 电脑上完美生效，放到 OpenWrt 旁路由上却全部失效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 TCP/IP 网络数据包本身在传输层和网络层只携带源 IP、源端口、目标 IP、目标端口和协议号这五元组信息，完全不包含发起程序的名称。在本机运行代理客户端时，内核可通过查询操作系统的本机套接字所有权表反查进程 PID；而流量离开本机网卡到达旁路由时，进程上下文早已丢失。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Windows、macOS 和 Linux 桌面系统各自是如何通过数据包反查进程名的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Linux 系统通过 Netlink socket diag 接口结合遍历 /proc 目录下的 fd 与 inode 映射表，或者基于 /proc/net/tcp 来检索本地端口归属的 PID 与可执行文件；Windows 通过调用 IP Helper API 的 GetExtendedTcpTable 获取 PID 再查询进程镜像路径；macOS 则通过 sysctl 读取内核连接表（pcblist）或利用 Network Extension 框架携带的审计令牌完成进程匹配。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Mihomo 中的 find-process-mode 设置为 strict、always 和 off 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "always 模式会对所有来源的入站连接尝试查找进程（在网关设备上属于无效空转）；strict 模式仅对源自本机的回环或本机网卡连接检索进程，跳过来自局域网其他机器的转发流量，是旁路由的最佳选择；off 模式则完全关闭进程查找，能省下频繁遍历系统 Socket 表的 CPU 开销。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Windows 上开启系统代理（HTTP/SOCKS5）而不是 TUN 模式时，偶尔也会抓不到进程名？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "无论是系统代理还是 TUN 模式，只要连接目标位于本机回环地址或虚拟网卡且应用在本机发起，代理端都能通过源 IP 与源端口反查系统端口表。但某些极短生命周期的 UDP 查询或受 Windows UWP 沙盒限制的服务，以及通过 WSL2 独立虚拟机网络桥接发出的请求，可能导致宿主查询端口表时已经销毁或处于跨网段隔离状态而无法识别进程。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Linux 或 OpenWrt 路由器上如果完全没法按进程分流，有没有替代方案实现特定应用直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在路由器层面只能基于网络层与传输层特征做等价替代：一是通过目标域名规则集（DOMAIN-SUFFIX）或目标 IP/ASN 来剥离特定应用流量（例如 BT 下载或游戏服务器）；二是通过 SRC-IP-CIDR 对特定终端设备整机直连；如果必须按单台主机里的单个程序精细分流，则必须在该终端主机本地运行代理客户端或配合局域网终端标签划分。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Android 手机端使用 VPNService 模式时，按应用分流反而比电脑更稳定？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 系统原生支持以包名（Package Name）和 Linux UID 为隔离边界的沙盒架构。系统级 VpnService API 允许代理 App 直接在路由建立前声明 addAllowedApplication 或 addDisallowedApplication 白黑名单，由 Android 内核网络栈根据应用 UID 直接决定是否把流量送入 TUN 隧道，无需事后通过端口表去反推。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PROCESS-NAME 与 PROCESS-PATH 两条规则在安全性和匹配范围上有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PROCESS-NAME 只匹配可执行文件自身的文件名（例如 curl 或 python.exe），如果系统里存在多个同名工具或脚本运行环境，可能一并命中；PROCESS-PATH 则要求匹配完整的绝对路径或目录前缀，在精准隔离特定版本开发环境或防范同名伪装程序时更加严谨，但跨操作系统移植性不如前者。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 macOS 上同时使用 Docker Desktop 或虚拟机时，进程分流能识别容器内的 curl 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "无法识别容器内部的具体子进程名。因为容器运行在轻量级 Linux 虚拟机之内，在 macOS 宿主机视角下，所有从虚拟机网络桥接出去的流量都是由虚拟化宿主进程（如 Virtualization 或 gvproxy）统一代发的，因此在 macOS 面板里只能看到虚拟化宿主进程名而看不到容器内的进程名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "频繁开启 PROCESS-NAME 规则会不会明显拖慢高并发下载或测速时的 CPU 占用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在高并发场景（如 BT 下载、大量短连接爬虫或满载测速）下，每一个新建立的 TCP 流或 UDP 会话都要触发一次系统调用来检索进程表。如果设备 CPU 性能较弱或者规则表靠前位置放置了 PROCESS-NAME，确实会带来可观的系统调用开销。在路由器等无需进程分流的设备上，将其设为 off 能明显提升吞吐。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何判断当前代理内核是否真的成功识别到了发起连接的本地进程？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最直接的验证方式是打开 Metacubexd 或 Zashboard 控制面板的 Connections 视图，查看列表中是否有 Process 字段显示真实程序名称。如果该列普遍为空或者仅显示连字符，说明当前处于跨设备网关转发模式、find-process-mode 被关闭，或者代理核心缺少读取系统进程表所需的管理员或 root 权限。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">内核路由与拓扑边界</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">进程分流 · 165</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">底层机制：Socket 五元组 / /proc 追溯 / 旁路由边界</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        按进程名（PROCESS-NAME）分流的原理与硬性边界：桌面系统进程追溯机制与网关旁路由无能为力的原因
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解释为何在本机可以通过查看 /proc 或系统 Socket 表精准匹配进程路径，而流量跨网卡进入旁路由或 OpenWrt 后仅存 IP 五元组。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么把电脑上好用的“微信直连、BT 下载直连”进程规则搬到旁路由就全面失灵？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            很多极客在家里搭好 OpenWrt 旁路由或软路由网关后，第一件事就是把桌面端千锤百炼的 Mihomo 配置直接导入路由器——结果发现，规则列表里排在最前面的 <code>PROCESS-NAME,qbittorrent.exe,DIRECT</code> 或 <code>PROCESS-NAME,WeChat.exe,DIRECT</code> 竟然完全不起作用，BT 下载流量依然疯狂偷跑昂贵的专线流量。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这并非某个路由器固件的 BUG，而是 TCP/IP 协议栈与操作系统边界决定的物理铁律：进程名只存在于发起流量的那台主机内存之中，一旦以太网帧离开网卡进入局域网交换机与旁路由，所有的进程身份信息就已经被彻底剥离。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 网络数据包的本质：为什么线路上传输的数据没有“进程名”？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当电脑上的 Chrome 浏览器或终端里的 <code>git</code> 发起一次 HTTPS 请求时，走过局域网到达路由器网关的 IP 数据包与 TCP 段头只包含标准网络通信所需的元信息：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>+------------------+--------------------+---------------+
+| L2 以太网帧头     | L3 IPv4/IPv6 包头  | L4 TCP/UDP 头 |
++------------------+--------------------+---------------+
+| 源/目的 MAC 地址 | 源 IP + 目的 IP    | 源端口 + 目的端口 |
++------------------+--------------------+---------------+
+                  (全程不包含 PID 或进程路径字段)</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论是 IPv4 报头、IPv6 报头还是 TCP/UDP 首部，都没有任何一个标准字段用来携带“我是 <code>chrome.exe</code> 发出的”。因此，当旁路由网关收到局域网内一台 IP 为 <code>192.168.1.50</code> 的主机发来的目标端口 <code>443</code> 报文时，旁路由看到的只有五元组 <code>(TCP, 192.168.1.50:54321 -&gt; 104.18.x.x:443)</code>，根本不可能跨过网线去翻阅那台电脑的内存进程表。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 桌面端为何能实现：/proc、Netlink 与系统 Socket 表的本地反查机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            既然数据包本身不带进程名，那运行在 Windows、macOS 或 Linux 本机上的 Clash Verge Rev、Mihomo 或 sing-box（相关 TUN 模式原理见 <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash TUN 模式与 Wintun 指南</a>）又是怎么做到精准识别的呢？答案在于<strong>代理核心与应用程序共享同一套操作系统内核</strong>，可以通过本地源端口实时反查 Socket 所有权：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">操作系统平台</th>
+                                        <th class="p-3 font-semibold">底层反查接口 / 数据源</th>
+                                        <th class="p-3 font-semibold">典型识别链路</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Linux 桌面 / 服务器</td>
+                                        <td class="p-3"><code>Netlink sock_diag</code> + <code>/proc/&lt;pid&gt;/fd</code></td>
+                                        <td class="p-3">按源 IP/端口查询套接字 <code>inode</code>，再映射对应 PID 与 <code>/proc/&lt;pid&gt;/exe</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Windows 10 / 11</td>
+                                        <td class="p-3"><code>iphlpapi.dll</code> (<code>GetExtendedTcpTable</code>)</td>
+                                        <td class="p-3">查询扩展 TCP/UDP 表获得 OwningPid，再调用 Win32 API 读取映像路径</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">macOS</td>
+                                        <td class="p-3"><code>sysctl</code> 内核连接表 / Network Extension</td>
+                                        <td class="p-3">读取内核 <code>pcblist</code> 套接字结构中的 PID 或利用系统扩展自带的 Audit Token</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">Android</td>
+                                        <td class="p-3"><code>VpnService</code> UID 沙盒映射</td>
+                                        <td class="p-3">按应用分配独立 Linux UID，内核或框架直接关联包名（Package Name）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            正因如此，只有当请求与代理程序在同一台主机的内核态内部完成交接时，代理内核才能拿源端口 <code>54321</code> 去问本机内核“刚才谁打开了 54321 号端口？”从而换取进程路径与文件名。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 旁路由与单臂网关的硬性盲区：跨设备转发与 find-process-mode 调优
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在典型的旁路由架构中（拓扑原理参见 <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">旁路由单臂网关与 ARP 原理指南</a>），手机、电视和 PC 的数据包通过网关转发进入 OpenWrt。此时：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>本机反查必然落空：</strong>OpenWrt 收到源 IP 为 <code>192.168.1.50</code>、源端口为 <code>54321</code> 的数据包时，如果内核去查 OpenWrt 自己的 Socket 表，只能看到“不存在这个本地端口”，于是 <code>Process</code> 字段永远为空（你也可以在 <a href="metacubexd-yacd-zashboard-clash-api-diagnostics.html" class="text-cyan-400 hover:underline">Metacubexd/Zashboard 面板</a> 的 Connections 视图里直接验证这一现象）。</li>
+                            <li><strong>无谓的系统调用损耗：</strong>如果旁路由的配置里错误地设置了 <code>find-process-mode: always</code>，Mihomo 会在每一个来自局域网客户端的新建连接上都白跑一遍 <code>netlink</code> 与 <code>/proc</code> 查找，徒增嵌入式 CPU 负载。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">不同部署形态下 find-process-mode 的正确配置策略</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. OpenWrt 主路由 / 旁路由 / 专用 Linux 网关（强烈推荐关闭）
+find-process-mode: off
+
+# 2. 兼顾本机与局域网共享代理的桌面主机（仅查本机发起的流量）
+find-process-mode: strict
+
+# 3. 纯个人笔记本且重度依赖 PROCESS-NAME 规则
+find-process-mode: always</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 桌面端常见的四个例外盲区：WSL2、Docker 与 UWP 沙盒
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便代理客户端就跑在你自己的电脑上，也并非 100% 所有流量都能识别出准确进程名。以下四类常见边界场景需要特别留意：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">桌面例外场景</th>
+                                        <th class="p-3 font-semibold">面板显示现象</th>
+                                        <th class="p-3 font-semibold">技术成因与绕过方式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Windows WSL2 (NAT 模式)</td>
+                                        <td class="p-3">Process 为空或显示虚拟交换机来源</td>
+                                        <td class="p-3">WSL2 运行在独立 Hyper-V 虚机内，NAT 模式下属跨机请求；切换 <code>mirrored</code> 镜像网络并在 Linux 内设代理或用 <code>SRC-IP-CIDR</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">macOS OrbStack / Docker Desktop</td>
+                                        <td class="p-3">所有容器请求统一显示为宿主机虚拟化进程</td>
+                                        <td class="p-3">宿主机只能看到虚拟化引擎进程的套接字，无法透视容器内进程</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">极短寿命的 UDP 发包（如 DNS/STUN）</td>
+                                        <td class="p-3">偶发 Process 丢失导致跳过进程规则</td>
+                                        <td class="p-3">Socket 发包后在内核反查前已关闭，重要规则不要单独依赖 UDP 进程名</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">代理客户端未以管理员权限运行</td>
+                                        <td class="p-3">系统服务或高权限进程路径显示为空</td>
+                                        <td class="p-3">受限于权限无法读取高完整性系统服务的可执行文件路径</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 网关架构下的工程替代方案：组合源 IP、端口与设备按需接管
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            既然网关层面注定无法靠进程名分流，在构建家庭或团队网络时，正确的设计思路是“把旁路由的职责收口到网络层与域名层”，而把应用粒度留给端侧：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>使用 DOMAIN / IP-CIDR / ASN 替代常见直连应用规则：</strong>微信、企业微信、国内网盘与常见游戏下载器均有相对稳定的域名或 ASN 归属，在旁路由优先使用精准规则集与 GeoIP 直连即可覆盖 95% 场景。</li>
+                            <li><strong>利用 SRC-IP-CIDR 隔离专机设备：</strong>对于专门挂机做 PT/BT 下载的 NAS 设备，直接在路由器规则顶部通过 <code>SRC-IP-CIDR,192.168.1.20/32,DIRECT</code> 整机放行，或者干脆在 DHCP 分配阶段就不把它指向旁路由网关（详尽方案见 <a href="dhcp-option3-option6-selective-side-router.html" class="text-cyan-400 hover:underline">DHCP Option 3/6 按设备选择性接管指南</a>）。</li>
+                            <li><strong>关键工作机本地运行轻量代理：</strong>需要针对单个 CLI 工具、特定编译脚本或开发框架单独走代理时，在开发机本地配合终端代理环境变量或本地轻量客户端处理，切勿奢望上游路由器替你分辨进程。更多全网规划建议可参阅 <a href="../guide.html" class="text-emerald-400 hover:underline">出海避坑与架构指南</a>。</li>
+                        </ol>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 进程分流与旁路由边界常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么同一份包含 PROCESS-NAME 的配置，在 Windows 电脑上完美生效，放到 OpenWrt 旁路由上却全部失效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 TCP/IP 网络数据包本身在传输层和网络层只携带源 IP、源端口、目标 IP、目标端口和协议号这五元组信息，完全不包含发起程序的名称。在本机运行代理客户端时，内核可通过查询操作系统的本机套接字所有权表反查进程 PID；而流量离开本机网卡到达旁路由时，进程上下文早已丢失。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Windows、macOS 和 Linux 桌面系统各自是如何通过数据包反查进程名的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Linux 系统通过 Netlink socket diag 接口结合遍历 /proc 目录下的 fd 与 inode 映射表，或者基于 /proc/net/tcp 来检索本地端口归属的 PID 与可执行文件；Windows 通过调用 IP Helper API 的 GetExtendedTcpTable 获取 PID 再查询进程镜像路径；macOS 则通过 sysctl 读取内核连接表（pcblist）或利用 Network Extension 框架携带的审计令牌完成进程匹配。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：Mihomo 中的 find-process-mode 设置为 strict、always 和 off 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">always 模式会对所有来源的入站连接尝试查找进程（在网关设备上属于无效空转）；strict 模式仅对源自本机的回环或本机网卡连接检索进程，跳过来自局域网其他机器的转发流量，是旁路由的最佳选择；off 模式则完全关闭进程查找，能省下频繁遍历系统 Socket 表的 CPU 开销。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么在 Windows 上开启系统代理（HTTP/SOCKS5）而不是 TUN 模式时，偶尔也会抓不到进程名？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">无论是系统代理还是 TUN 模式，只要连接目标位于本机回环地址或虚拟网卡且应用在本机发起，代理端都能通过源 IP 与源端口反查系统端口表。但某些极短生命周期的 UDP 查询或受 Windows UWP 沙盒限制的服务，以及通过 WSL2 独立虚拟机网络桥接发出的请求，可能导致宿主查询端口表时已经销毁或处于跨网段隔离状态而无法识别进程。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 Linux 或 OpenWrt 路由器上如果完全没法按进程分流，有没有替代方案实现特定应用直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在路由器层面只能基于网络层与传输层特征做等价替代：一是通过目标域名规则集（DOMAIN-SUFFIX）或目标 IP/ASN 来剥离特定应用流量（例如 BT 下载或游戏服务器）；二是通过 SRC-IP-CIDR 对特定终端设备整机直连；如果必须按单台主机里的单个程序精细分流，则必须在该终端主机本地运行代理客户端或配合局域网终端标签划分。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在 Android 手机端使用 VPNService 模式时，按应用分流反而比电脑更稳定？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 系统原生支持以包名（Package Name）和 Linux UID 为隔离边界的沙盒架构。系统级 VpnService API 允许代理 App 直接在路由建立前声明 addAllowedApplication 或 addDisallowedApplication 白黑名单，由 Android 内核网络栈根据应用 UID 直接决定是否把流量送入 TUN 隧道，无需事后通过端口表去反推。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：PROCESS-NAME 与 PROCESS-PATH 两条规则在安全性和匹配范围上有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PROCESS-NAME 只匹配可执行文件自身的文件名（例如 curl 或 python.exe），如果系统里存在多个同名工具或脚本运行环境，可能一并命中；PROCESS-PATH 则要求匹配完整的绝对路径或目录前缀，在精准隔离特定版本开发环境或防范同名伪装程序时更加严谨，但跨操作系统移植性不如前者。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：在 macOS 上同时使用 Docker Desktop 或虚拟机时，进程分流能识别容器内的 curl 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">无法识别容器内部的具体子进程名。因为容器运行在轻量级 Linux 虚拟机之内，在 macOS 宿主机视角下，所有从虚拟机网络桥接出去的流量都是由虚拟化宿主进程（如 Virtualization 或 gvproxy）统一代发的，因此在 macOS 面板里只能看到虚拟化宿主进程名而看不到容器内的进程名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：频繁开启 PROCESS-NAME 规则会不会明显拖慢高并发下载或测速时的 CPU 占用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在高并发场景（如 BT 下载、大量短连接爬虫或满载测速）下，每一个新建立的 TCP 流或 UDP 会话都要触发一次系统调用来检索进程表。如果设备 CPU 性能较弱或者规则表靠前位置放置了 PROCESS-NAME，确实会带来可观的系统调用开销。在路由器等无需进程分流的设备上，将其设为 off 能明显提升吞吐。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何判断当前代理内核是否真的成功识别到了发起连接的本地进程？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最直接的验证方式是打开 Metacubexd 或 Zashboard 控制面板的 Connections 视图，查看列表中是否有 Process 字段显示真实程序名称。如果该列普遍为空或者仅显示连字符，说明当前处于跨设备网关转发模式、find-process-mode 被关闭，或者代理核心缺少读取系统进程表所需的管理员或 root 权限。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="metacubexd-yacd-zashboard-clash-api-diagnostics.html" class="text-cyan-400 hover:underline">使用控制面板排查 Process 与 Chains &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">桌面 TUN 模式与系统栈架构解析 &rarr;</a>
+                            <a href="dhcp-option3-option6-selective-side-router.html" class="text-cyan-400 hover:underline">DHCP Option 3/6 按设备精细接管 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hysteria 2 Masquerade（伪装响应）深度配置：file、proxy 与 string 模式在抗主动探测中的特征差异 - 航线引航</title>
+    <meta name="description" content="对比 Hysteria 2 收到非法 HTTP/3 或常规 QUIC 请求时返回静态本地网页、反向代理目标站与纯 404 字符串对主动扫描的指纹表现。">
+    <meta name="keywords" content="Hysteria 2 Masquerade,伪装响应,file 模式,proxy 模式,string 模式,HTTP/3 抗主动探测,QUIC 指纹">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/hysteria2-masquerade-file-proxy-string-anti-probe">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Hysteria 2 Masquerade（伪装响应）深度配置：file、proxy 与 string 模式在抗主动探测中的特征差异 - 航线引航">
+    <meta property="og:description" content="对比 Hysteria 2 收到非法 HTTP/3 或常规 QUIC 请求时返回静态本地网页、反向代理目标站与纯 404 字符串对主动扫描的指纹表现。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/hysteria2-masquerade-file-proxy-string-anti-probe">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Hysteria 2 Masquerade（伪装响应）深度配置：file、proxy 与 string 模式在抗主动探测中的特征差异",
+      "description": "对比 Hysteria 2 收到非法 HTTP/3 或常规 QUIC 请求时返回静态本地网页、反向代理目标站与纯 404 字符串对主动扫描的指纹表现。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/hysteria2-masquerade-file-proxy-string-anti-probe"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "如果不配置 Hysteria 2 的 masquerade 字段，默认返回行为安全吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当服务端未配置 masquerade 时，Hysteria 2 对于未通过认证的普通 HTTP/3 访客默认直接返回简单的 HTTP 404 Not Found 空响应。虽然仍符合 HTTP/3 语法，但全网大量默认配置的服务器都会返回完全相同的空白 404 状态与固定响应头，容易被主动扫描器统计出统一指纹。因此生产环境强烈建议显式配置伪装内容。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Hysteria 2 的认证原理如何做到在不暴露特征的前提下区分合法客户与探测请求？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Hysteria 2 直接在标准 HTTP/3（QUIC）连接内发起一条指向特定路径（/auth）的 POST 请求，并在请求头中携带自定义的 Hysteria-Auth 密钥和流控参数。验证通过时服务端返回状态码 233 Auth OK 并开启双向代理流；任何未携带有效密钥或访问其他路径的普通请求（如 GET /），都会被路由给 masquerade 模块处理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "masquerade 的 file、proxy 与 string 三种模式在响应延迟和真实性上有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "file 模式直接从 VPS 本地磁盘读取静态网页与资源文件，响应速度极快且零外部回源流量暴露，适合存放个人静态页；proxy 模式把探测请求反向代理到指定的上游 HTTPS 或 HTTP 网站，页面丰富度极高但会增加额外的回源延迟，且上游站点异常会传导给探测器；string 模式则只返回自定义固定文本或报错页面，配置最轻便但缺乏静态多文件站点质感。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "配置 proxy 模式反向代理上游网站时，rewriteHost 参数起什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启 rewriteHost: true 后，Hysteria 2 在把客户端探测请求转发给上游网站时，会自动把 HTTP 请求头中的 Host 字段改写为上游目标的域名。绝大多数托管在 Cloudflare 或共享主机上的网站依靠 Host 头区分虚拟主机站点，如果不开启 rewriteHost 而直接把客户输入的 IP 或自用域名传过去，上游服务器往往会返回 403 或 404 错误页面。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启 listenHTTP 与 listenHTTPS 端口协同伪装能显著增强隐蔽性？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "真实世界里的 HTTP/3 网站绝不会只开一个孤立的 UDP 443 端口。当常规浏览器或测绘引擎首次访问站点时，往往先走 TCP 443（HTTPS）获取 Alt-Svc 响应头后才升级至 QUIC。通过在 masquerade 配置中启用 listenHTTPS（TCP 443）甚至 listenHTTP（TCP 80），可以让同一个伪装网页同时响应 TCP 与 UDP 探测，避免出现只有 UDP 没有 TCP 服务的异常端口画像。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "proxy 模式下上游目标站如果开启了跳转或反爬校验会导致什么问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果上游网站本身强制返回 301 重定向到官方主域名、带有严格的 HSTS 与 CSP 策略、或者启用了人机验证码（如 Cloudflare Turnstile），那么探测扫描器在收到重定向 Location 后会跳离你的服务器 IP，或者直接收下带特定上游指纹的 403 页面，反而暴露出你的机器只是一个无头反代节点。建议优先反代结构干净的静态博客或本地自建站点。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 string 模式下自定义返回伪装内容时需要注意哪些 HTTP 响应头？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了设置 content 正文字符串和 statusCode（如 200、403 或 503）外，还建议补充合理的 headers 映射，例如指定 Content-Type 为 text/html; charset=utf-8 或模拟常见的 Server 字段，避免响应体是 HTML 结构而响应头却缺失 Content-Type 或仍保留底层默认纯文本特征。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果 VPS 上已经有 Nginx 占用 TCP 443 运行真实网站，还能同时运行 Hysteria 2 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "完全可以，而且这是推荐做法。TCP 443 与 UDP 443 在操作系统内核套接字层是两个完全独立的协议端口。可以让 Nginx 监听 TCP 80/443 提供真实网站并在响应头中添加 Alt-Svc 宣告支持 h3；同时让 Hysteria 2 监听 UDP 443 并将 masquerade 设为 proxy 指向本机 http://127.0.0.1:80 或本地相同网页根目录的 file 模式。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 sing-box 中配置 hysteria2 入站时，masquerade 的写法与原版有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Hysteria 2 官方服务端使用 YAML 语法，在 masquerade.type 下填写 file、proxy 或 string 子对象；而 sing-box 1.10 及以上版本同样支持 hysteria2 入站的 masquerade 字段，在 JSON 中既可以传入标准 URL 字符串（如 http://127.0.0.1:80 或 file:///var/www/html），也可以配置具体的 type 对象格式，两者均遵循官方 HTTP/3 伪装语义。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么不建议把 Hysteria 2 的伪装 proxy 指向国内大型商业门户或网银网站？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "首先，大型门户页面体积大且包含大量跨域接口、图片与 Cookie 校验，反向代理过去不仅白白消耗 VPS 带宽，还极易出现资源加载残缺或 SSL 证书链域名不一致；其次，部分商业网站对机房 IP 的频繁代抓请求会直接返回拦截页。最稳妥的工程方案仍是本地 file 静态站或与同机 Nginx 共享纯静态内容。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">主动防御与伪装</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">主动防御 · 153</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">适用协议：Hysteria 2 / HTTP/3 / QUIC v1</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Hysteria 2 Masquerade（伪装响应）深度配置：file、proxy 与 string 模式在抗主动探测中的特征差异
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        对比 Hysteria 2 收到非法 HTTP/3 或常规 QUIC 请求时返回静态本地网页、反向代理目标站与纯 404 字符串对主动扫描的指纹表现。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：把 UDP 代理入口彻底伪装成一台合规的 HTTP/3 Web 服务器</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            与 Hysteria v1 使用自定义二进制载荷不同，Hysteria 2 在协议层做出了根本性重构：它的底层直接运行在标准 <strong>QUIC v1 + HTTP/3</strong> 之上。这意味着任何一个持有普通浏览器或 <code>curl --http3</code> 的外部扫描器连接到服务端 UDP 端口时，首先完成的是完全合乎 RFC 9114 标准的 TLS 1.3 与 HTTP/3 握手。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            一旦探测方发来未带有效 <code>Hysteria-Auth</code> 凭证的普通 HTTP/3 请求，服务端如何应答就由 <code>masquerade</code> 模块接管。如果放任默认空白 404，大量默认节点会汇聚成同一张主动探测指纹图；而合理挑选 <code>file</code>、<code>proxy</code> 与 <code>string</code> 模式并配合双协议监听，才是构建隐蔽节点的工程关键。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Hysteria 2 HTTP/3 认证与 Masquerade 分流机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当客户端连接 Hysteria 2 服务端时，QUIC 传输层握手（TLS 1.3）与普通 HTTP/3 站点毫无二致，服务端必须持有匹配域名的 TLS 证书（可由内置 ACME 自动申请或指定本地证书路径）。在 HTTP/3 会话建立后，客户端发出的第一条流决定连接命运：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>QUIC + TLS 1.3 握手成功 (ALPN = h3)
+   └── 接收 HTTP/3 请求帧
+        ├── POST /auth 且携带合法 Hysteria-Auth 密钥
+        │      ──&gt; 返回 HTTP 233 Auth OK，升级为 TCP/UDP 代理隧道
+        └── 其他任意路径或无效密钥 (如 GET /、HEAD /robots.txt)
+               ──&gt; 交由 masquerade 处理器生成标准 HTTP/3 Web 响应</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            正因为认证逻辑完全位于加密的 HTTP/3 应用帧内部，网络中间设备在握手中只能看到标准 QUIC Initial 与 Handshake 报文；而即便主动扫描器发起完整 HTTP/3 请求，只要 <code>masquerade</code> 配置得当，探测端收到的就是一份真实无异常的 Web 页面或接口响应。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 file、proxy 与 string 三种伪装模式深度对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Hysteria 2 原生提供三种 <code>masquerade.type</code> 伪装引擎，它们在静态资源还原度、延迟指纹、回源流量特征和运维复杂度上存在显著差异：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">伪装模式</th>
+                                        <th class="p-3 font-semibold">响应数据来源</th>
+                                        <th class="p-3 font-semibold">主动探测指纹表现</th>
+                                        <th class="p-3 font-semibold">典型风险与适用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>file</code>（本地静态目录）</td>
+                                        <td class="p-3">直接读取 VPS 本地磁盘目录（如 <code>/var/www/site</code>）中的 HTML/CSS/JS</td>
+                                        <td class="p-3">首字节响应极快、零外部出站回源抖动、目录内不同 URL 返回对应状态码（200/404）</td>
+                                        <td class="p-3">无外部站点联动风险；需自行部署一套轻量纯静态模板或文档站</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>proxy</code>（反向代理）</td>
+                                        <td class="p-3">将探测请求实时转发给上游 URL（外部网站或本机 <code>127.0.0.1</code> Web 服务）</td>
+                                        <td class="p-3">页面极度丰富逼真；但若反代外部站点，存在额外 RTT 延迟并继承上游特有响应头</td>
+                                        <td class="p-3">推荐指向本机 Nginx/Caddy；若指向第三方网站务必配置 <code>rewriteHost: true</code> 并防跳转</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>string</code>（固定字符串）</td>
+                                        <td class="p-3">内存直接输出预设文本、JSON 或精简 HTML 与指定状态码</td>
+                                        <td class="p-3">任意路径几乎都返回同一段短文本；若未补充定制响应头则类似简易 API 或维护页</td>
+                                        <td class="p-3">适合无磁盘静态文件依赖的极简容器部署，建议模拟 Nginx 403/503 或 API 网关提示</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 三种模式在 server.yaml 中的工程配置范式
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际配置时，切忌直接照搬网络模板里千篇一律的反代目标或空字符串。下面分别给出 <code>file</code>、<code>proxy</code>（含 <code>rewriteHost</code> 与本机共站）以及 <code>string</code> 的生产级 YAML 片段：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Hysteria 2 三种 Masquerade 模式配置示例（含 TCP 协同监听）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 方案 A：file 模式 + 同步开启 HTTP/HTTPS 端口增强真实站画像
+masquerade:
+  type: file
+  file:
+    dir: /var/www/static-landing
+  listenHTTP: :80
+  listenHTTPS: :443
+  forceHTTPS: true
+
+# 方案 B：proxy 模式反代外部或本机站点（注意 rewriteHost 与 insecure 开关）
+masquerade:
+  type: proxy
+  proxy:
+    url: https://news.example.org
+    rewriteHost: true
+    insecure: false
+
+# 方案 C：string 模式模拟轻量 REST API 网关或维护页（自定义状态码与响应头）
+masquerade:
+  type: string
+  string:
+    content: '{"status":"maintenance","code":503}'
+    headers:
+      Content-Type: application/json; charset=utf-8
+      Server: cloudflare
+    statusCode: 503</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 端口对称性陷阱：TCP 443 与 UDP 443 的 Alt-Svc 协同
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            仅仅把 UDP 443 的 <code>masquerade</code> 配得天衣无缝还不够。现代空间网络测绘引擎（如 Censys、Shodan 或边界主动探测系统）往往具备<strong>跨协议关联画像</strong>能力：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">端口暴露组合</th>
+                                        <th class="p-3 font-semibold">外部扫描视角特征</th>
+                                        <th class="p-3 font-semibold">改进配置方案</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">仅开 UDP 443，TCP 443 关闭</td>
+                                        <td class="p-3">绝大多数正规站点不会单独只开 HTTP/3 而拒绝 TCP HTTPS，画像异常明显</td>
+                                        <td class="p-3">在 Hysteria 2 开启 <code>listenHTTPS: :443</code>，或由本机 Nginx 接管 TCP 443</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">TCP 443 与 UDP 443 网页内容不一致</td>
+                                        <td class="p-3">TCP 访问显示企业官网，UDP 访问却返回默认 404 或另一家网站</td>
+                                        <td class="p-3">让 Nginx 服务 TCP 443 并返回 <code>Alt-Svc: h3=":443"; ma=86400</code>，UDP 侧 <code>proxy</code> 回本机 <code>127.0.0.1:80</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">TCP/UDP 同源一致 + Alt-Svc 宣告</td>
+                                        <td class="p-3">浏览器的 TLS、静态页内容、证书链与 HTTP/3 升级提示完全自洽</td>
+                                        <td class="p-3">生产推荐基线架构，极大降低被动指纹与主动复查识别率</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 伪装生效验证与主动探测模拟自检流程
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            部署完成后，切勿只看代理能不能翻通，还必须站在“未认证普通浏览器”和“外部扫描器”的视角验证伪装输出是否符合预期：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">使用支持 HTTP/3 的 curl 与 openssl 验证伪装输出</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 验证 UDP 443 在无认证头时的 HTTP/3 伪装返回状态与响应头
+curl --http3-only -I https://your-domain.example.com/
+
+# 2. 验证 TCP 443（listenHTTPS 或共存 Nginx）返回内容与 Alt-Svc 头部
+curl -I https://your-domain.example.com/
+
+# 3. 检查 Hysteria 2 服务端日志中未携带 Hysteria-Auth 的探测请求是否被正常分流
+journalctl -u hysteria-server -n 50 --no-pager</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若 <code>curl --http3-only</code> 能稳定收到来自本地目录或上游的 <code>HTTP/3 200</code>（或预期状态码与自定义网页体），且与 TCP 443 返回的域名证书、站点内容保持一致，说明整套 <code>masquerade</code> 抗主动探测防线已经就绪。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Hysteria 2 Masquerade 常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：如果不配置 Hysteria 2 的 masquerade 字段，默认返回行为安全吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当服务端未配置 masquerade 时，Hysteria 2 对于未通过认证的普通 HTTP/3 访客默认直接返回简单的 HTTP 404 Not Found 空响应。虽然仍符合 HTTP/3 语法，但全网大量默认配置的服务器都会返回完全相同的空白 404 状态与固定响应头，容易被主动扫描器统计出统一指纹。因此生产环境强烈建议显式配置伪装内容。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Hysteria 2 的认证原理如何做到在不暴露特征的前提下区分合法客户与探测请求？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Hysteria 2 直接在标准 HTTP/3（QUIC）连接内发起一条指向特定路径（/auth）的 POST 请求，并在请求头中携带自定义的 Hysteria-Auth 密钥和流控参数。验证通过时服务端返回状态码 233 Auth OK 并开启双向代理流；任何未携带有效密钥或访问其他路径的普通请求（如 GET /），都会被路由给 masquerade 模块处理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：masquerade 的 file、proxy 与 string 三种模式在响应延迟和真实性上有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">file 模式直接从 VPS 本地磁盘读取静态网页与资源文件，响应速度极快且零外部回源流量暴露，适合存放个人静态页；proxy 模式把探测请求反向代理到指定的上游 HTTPS 或 HTTP 网站，页面丰富度极高但会增加额外的回源延迟，且上游站点异常会传导给探测器；string 模式则只返回自定义固定文本或报错页面，配置最轻便但缺乏静态多文件站点质感。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：配置 proxy 模式反向代理上游网站时，rewriteHost 参数起什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启 rewriteHost: true 后，Hysteria 2 在把客户端探测请求转发给上游网站时，会自动把 HTTP 请求头中的 Host 字段改写为上游目标的域名。绝大多数托管在 Cloudflare 或共享主机上的网站依靠 Host 头区分虚拟主机站点，如果不开启 rewriteHost 而直接把客户输入的 IP 或自用域名传过去，上游服务器往往会返回 403 或 404 错误页面。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么开启 listenHTTP 与 listenHTTPS 端口协同伪装能显著增强隐蔽性？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">真实世界里的 HTTP/3 网站绝不会只开一个孤立的 UDP 443 端口。当常规浏览器或测绘引擎首次访问站点时，往往先走 TCP 443（HTTPS）获取 Alt-Svc 响应头后才升级至 QUIC。通过在 masquerade 配置中启用 listenHTTPS（TCP 443）甚至 listenHTTP（TCP 80），可以让同一个伪装网页同时响应 TCP 与 UDP 探测，避免出现只有 UDP 没有 TCP 服务的异常端口画像。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：proxy 模式下上游目标站如果开启了跳转或反爬校验会导致什么问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果上游网站本身强制返回 301 重定向到官方主域名、带有严格的 HSTS 与 CSP 策略、或者启用了人机验证码（如 Cloudflare Turnstile），那么探测扫描器在收到重定向 Location 后会跳离你的服务器 IP，或者直接收下带特定上游指纹的 403 页面，反而暴露出你的机器只是一个无头反代节点。建议优先反代结构干净的静态博客或本地自建站点。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在 string 模式下自定义返回伪装内容时需要注意哪些 HTTP 响应头？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了设置 content 正文字符串和 statusCode（如 200、403 或 503）外，还建议补充合理的 headers 映射，例如指定 Content-Type 为 text/html; charset=utf-8 或模拟常见的 Server 字段，避免响应体是 HTML 结构而响应头却缺失 Content-Type 或仍保留底层默认纯文本特征。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果 VPS 上已经有 Nginx 占用 TCP 443 运行真实网站，还能同时运行 Hysteria 2 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">完全可以，而且这是推荐做法。TCP 443 与 UDP 443 在操作系统内核套接字层是两个完全独立的协议端口。可以让 Nginx 监听 TCP 80/443 提供真实网站并在响应头中添加 Alt-Svc 宣告支持 h3；同时让 Hysteria 2 监听 UDP 443 并将 masquerade 设为 proxy 指向本机 http://127.0.0.1:80 或本地相同网页根目录的 file 模式。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 sing-box 中配置 hysteria2 入站时，masquerade 的写法与原版有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Hysteria 2 官方服务端使用 YAML 语法，在 masquerade.type 下填写 file、proxy 或 string 子对象；而 sing-box 1.10 及以上版本同样支持 hysteria2 入站的 masquerade 字段，在 JSON 中既可以传入标准 URL 字符串（如 http://127.0.0.1:80 或 file:///var/www/html），也可以配置具体的 type 对象格式，两者均遵循官方 HTTP/3 伪装语义。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么不建议把 Hysteria 2 的伪装 proxy 指向国内大型商业门户或网银网站？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">首先，大型门户页面体积大且包含大量跨域接口、图片与 Cookie 校验，反向代理过去不仅白白消耗 VPS 带宽，还极易出现资源加载残缺或 SSL 证书链域名不一致；其次，部分商业网站对机房 IP 的频繁代抓请求会直接返回拦截页。最稳妥的工程方案仍是本地 file 静态站或与同机 Nginx 共享纯静态内容。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="hysteria2-brutal-udp-congestion-control-guide.html" class="text-cyan-400 hover:underline">Hysteria 2 Brutal 拥塞控制解析 &rarr;</a>
+                            <a href="quic-v1-rfc9000-udp-throttling-carrier-qos.html" class="text-cyan-400 hover:underline">QUIC v1 与运营商 UDP QoS 限速机制 &rarr;</a>
+                            <a href="juicity-protocol-quic-congestion-comparison.html" class="text-cyan-400 hover:underline">Juicity 与 Hysteria 2 协议栈对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

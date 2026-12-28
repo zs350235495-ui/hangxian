@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mihomo proxy-providers 高级筛选实战：filter、exclude-filter、exclude-type 与并发测速参数配合 - 航线引航</title>
+    <meta name="description" content="展示如何在原始配置中动态过滤信息提示节点、排除高倍率节点或按协议类型剔除不兼容线路，避免手动维护数百个静态节点条目。">
+    <meta name="keywords" content="Mihomo proxy-providers,exclude-filter,exclude-type,include-all-providers,health-check,订阅清洗,Clash 策略组筛选">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/mihomo-proxy-providers-regex-filter-healthcheck">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Mihomo proxy-providers 高级筛选实战：filter、exclude-filter、exclude-type 与并发测速参数配合 - 航线引航">
+    <meta property="og:description" content="展示如何在原始配置中动态过滤信息提示节点、排除高倍率节点或按协议类型剔除不兼容线路，避免手动维护数百个静态节点条目。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/mihomo-proxy-providers-regex-filter-healthcheck">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Mihomo proxy-providers 高级筛选实战：filter、exclude-filter、exclude-type 与并发测速参数配合",
+      "description": "展示如何在原始配置中动态过滤信息提示节点、排除高倍率节点或按协议类型剔除不兼容线路，避免手动维护数百个静态节点条目。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/mihomo-proxy-providers-regex-filter-healthcheck"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "filter 与 exclude-filter 同时存在 proxy-provider 和 proxy-group 时，哪一层先执行？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "proxy-providers 层的筛选在拉取并解析远端订阅时最先执行，任何在 provider 层被 exclude-filter 剔除或未命中 filter 的节点都不会进入内核全局节点表，也不会参与 provider 级 health-check；而 proxy-groups 层的筛选是在已加载的全局节点池中再次按策略组需求进行二次切片。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么要优先用 exclude-type 按协议剔除节点，而不是只靠节点名称里的关键词？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "节点命名完全由服务商决定，很多机场不会在节点名中标注具体协议。当某些旧客户端不支持特定协议或特殊环境需避开纯 UDP 协议如 hysteria2 时，使用 exclude-type 直接读取内核解析后的 type 字段（如 ss、vmess、vless、trojan、hysteria2），比猜测节点名称可靠得多。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 provider 层开启 health-check 与在 proxy-group 里写 url-test 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 proxy-providers 下配置的 health-check 负责统一按固定间隔对该订阅池中的可用节点做延迟探测并记录健康状态；而策略组里的 url-test 或 fallback 可以直接复用这些现成的测速结果进行选路，避免多个自动测速策略组对同一批节点重复发起并发探针造成带宽浪费与端口耗尽。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在一个大型订阅里把“剩余流量”“到期时间”等提示伪节点彻底洗掉？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这些伪节点通常指向不可达的回环地址或无效端口，如果不剔除会导致测速报错或自动组选路抖动。在 provider 层使用 exclude-filter 配置匹配剩余流量、套餐到期、官网、重置、过期、Traffic、Expire 等常见中文与英文关键词即可将其在入口阶段直接丢弃。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 override 字段批量覆盖节点参数时，哪些选项最容易被忽略？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常用也最实用的是 additional-prefix 和 skip-cert-verify、udp、tfo 等覆盖项。多机场聚合时，给每个 provider 配置不同的 additional-prefix（例如 A 机场前缀）可避免重名节点冲突；而如果本地网络需开启或强制统一 UDP 开关，也可以通过 override 统一注入。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "health-check.lazy 设为 true 和 false 分别适用于什么设备？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "lazy 为 true 时，只有当该 provider 下的节点确实被策略组选中或正在产生流量时才会按间隔触发探测，能极大降低软路由后台空跑带宽与电量消耗；但在需要随时通过面板查看全量节点实时延迟的场景下，或者桌面端供电充足时，可将 lazy 设为 false 以保持实时测速刷新。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果一个 proxy-group 同时设置了 include-all-providers 与 filter，会不会导致组内空节点报错？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会存在这种风险。如果正则条件写得过于苛刻导致筛选结果为空，Mihomo 在加载配置校验阶段会直接抛出策略组不能为空的错误并拒绝启动。工程上的稳妥做法是在关键筛选组中保留一个兜底的直连或通用节点，或者先通过正则测试确保每个订阅必定能匹配到至少一个节点。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 Mihomo 在配置里直接引用远程机场订阅 URL 时，有时候会拉取不到全部节点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可能是机场后端根据请求头的 User-Agent 返回了非 Clash 格式的 Base64 文本，或者本地拉取订阅本身需要经过已有代理。可以在对应的 proxy-provider 块中显式配置 header 指定 User-Agent，并合理设置 proxy 字段指定通过直连还是现有链路拉取远端节点列表。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "多订阅聚合时，节点名称完全相同会发生什么后果？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果两家机场同时提供了名为香港 01 的节点且未做前缀隔离，在早期或部分客户端中可能发生索引覆盖或面板显示混淆。在 Mihomo 的 proxy-providers 下为每个提供者配置 override.additional-prefix 或 additional-suffix，就能让每个节点拥有唯一且可追溯的来源标识。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "health-check.expected-status 参数有什么实际用途？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "默认情况下，延迟探测通常请求返回 HTTP 204 状态码的轻量级接口来确认连通性。如果使用自定义的测速目标返回的是 200 或 302 等状态码，未配置 expected-status 会被内核误判为节点不可用；在 health-check 中明确指定预期状态码（如 204 或 200/301），能避免大量正常节点被误踢出可用池。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">订阅聚合与筛选</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">订阅清洗 · 163</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心机制：proxy-providers / filter / health-check</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Mihomo proxy-providers 高级筛选实战：filter、exclude-filter、exclude-type 与并发测速参数配合
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        展示如何在原始配置中动态过滤信息提示节点、排除高倍率节点或按协议类型剔除不兼容线路，避免手动维护数百个静态节点条目。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：从“复制粘贴数百行静态节点”转向“声明式动态订阅池”</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            传统代理配置最大的维护噩梦在于：每次机场新增节点或更换端口，手工修改的 YAML 就会在重新更新订阅时被彻底覆写。而如果只依赖外部第三方订阅转换器，不仅要把敏感订阅 Token 暴露给第三方接口，还很难灵活组合多家自建落地与专线机场。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            Mihomo（Clash.Meta）原生的 <code>proxy-providers</code> 架构，正是为了在客户端本地完成“拉取、清洗、加前缀、按协议剔除、健康检查与策略组切片”全流程而设计。用好两层筛选语法，一份精简规则模板即可长期无缝托管多个机场与自建节点池。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 两层过滤管线：Provider 入口清洗与 Proxy-Group 策略组切片
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Mihomo 的配置体系里，节点筛选并非只有一处。理解 <code>proxy-providers</code>（入口池清洗）与 <code>proxy-groups</code>（消费端切片）的执行顺序，是写出零冗余配置的前提：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>第一层（Provider 入口清洗）：</strong>当内核从远端 URL 或本地文件读取节点提供者时，会先应用该提供者块内的 <code>filter</code>、<code>exclude-filter</code> 与 <code>exclude-type</code>。被这一层丢弃的节点（如“剩余流量：120GB”、“官网域名通知”、或者已知不兼容协议）不会进入内存中的节点池，也不会消耗健康检查探针资源。</li>
+                            <li><strong>第二层（Proxy-Group 策略组切片）：</strong>策略组通过 <code>use</code>（指定某几个 provider）或 <code>include-all-providers: true</code> 引入清洗后的干净节点池，再结合组内自身的 <code>filter</code> / <code>exclude-filter</code>，按国家地区、专线等级或倍率拆分成独立业务组（如 AI 专属组、低倍率下载组）。</li>
+                        </ul>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">筛选参数</th>
+                                        <th class="p-3 font-semibold">支持作用域</th>
+                                        <th class="p-3 font-semibold">匹配逻辑</th>
+                                        <th class="p-3 font-semibold">典型实战用途</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">filter</td>
+                                        <td class="p-3">provider &amp; proxy-group</td>
+                                        <td class="p-3">正则白名单保留</td>
+                                        <td class="p-3">仅提取香港/日本/美国节点，或只匹配包含 IPLC 关键字节点</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">exclude-filter</td>
+                                        <td class="p-3">provider &amp; proxy-group</td>
+                                        <td class="p-3">正则黑名单剔除</td>
+                                        <td class="p-3">洗掉到期/剩余流量提示伪节点、排除 3x 以上高倍率线路</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">exclude-type</td>
+                                        <td class="p-3">provider &amp; proxy-group</td>
+                                        <td class="p-3">按内核协议类型精确排除</td>
+                                        <td class="p-3">在 UDP QoS 严重网络里剔除 <code>hysteria2|tuic</code>，或排除旧 <code>ss</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-purple-300">include-all-providers</td>
+                                        <td class="p-3">仅 proxy-group</td>
+                                        <td class="p-3">自动引入全部已定义 provider</td>
+                                        <td class="p-3">配合全局正则组实现多机场聚合免改配置</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 入口级订阅清洗与 override 防冲突模板
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当订阅中混杂了信息公告节点、高耗损倍率节点，或者同时接入了两家不同服务商时，可以在 <code>proxy-providers</code> 中一次性完成正则清洗、协议过滤与前缀命名隔离。具体多地区倍率正则细节可延伸参考 <a href="node-multiplier-region-regex-grouping-cookbook.html" class="text-cyan-400 hover:underline">节点智能正则分组表达式手册</a>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo proxy-providers 清洗、协议排除与前缀防冲突完整示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>proxy-providers:
+  airport_main:
+    type: http
+    url: "https://sub.example.com/api/v1/client/subscribe?token=demo"
+    path: ./providers/airport_main.yaml
+    interval: 43200
+    proxy: DIRECT
+    header:
+      User-Agent:
+        - "clash-verge/v2.0.0"
+    # 入口清洗：剔除伪节点、官网提示及已知高倍率节点
+    exclude-filter: "(?i)(剩余流量|套餐到期|过期|重置|官网|网址|失联|测试|[3-9]x|10x)"
+    # 按内核协议精准剔除不适配当前网络环境的协议
+    exclude-type: "ssr|snell"
+    override:
+      additional-prefix: "[主力] "
+      udp: true
+      skip-cert-verify: false
+    health-check:
+      enable: true
+      url: "https://www.gstatic.com/generate_204"
+      interval: 600
+      timeout: 3000
+      lazy: true
+      expected-status: 204</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意上例中的 <code>proxy: DIRECT</code> 与自定义 <code>User-Agent</code>：如果机场订阅域名在国内可直接访问，显式指定 <code>DIRECT</code> 能防止更新订阅时陷入“无可用代理导致拉取失败”的鸡生蛋死锁；若机场订阅被屏蔽需要代理拉取，则应配合静态兜底节点或本地缓存文件（相关响应头机制见 <a href="sip008-clash-singbox-subscription-header-spec.html" class="text-cyan-400 hover:underline">现代订阅格式与 HTTP 响应头规范</a>）。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 exclude-type 协议级剔除与多协议混编策略
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在早期配置中，很多用户试图用节点名称里的文字来排除某类协议，但服务商往往只写地区和编号（例如 <code>香港 IPLC 01</code>），完全不在名字里标注底层协议。Mihomo 提供的 <code>exclude-type</code> 参数直接读取解析器识别的协议类型字段，支持使用竖线 <code>|</code> 组合多个协议名：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>企业网或运营商封锁 UDP 场景：</strong>可在特定策略组或 provider 中设置 <code>exclude-type: "hysteria2|tuic|wireguard"</code>，迫使该策略组只保留基于 TCP/TLS 的 Trojan、VLESS 或 Shadowsocks 线路，避免高丢包或 UDP 阻断导致频繁断流。</li>
+                            <li><strong>低算力旧路由器保性能场景：</strong>如果在不具备硬件 AES-NI 指令集的弱 CPU 设备上追求低占用，也可借助 <code>exclude-type</code> 过滤掉加解密或状态机开销偏高的特定传输，只保留轻量级线路。</li>
+                            <li><strong>严格防篡改审计场景：</strong>当不信任旧式未经认证的早期协议时，可以用 <code>exclude-type: "vmess|ssr"</code> 在策略组层屏蔽老协议，仅保留现代 AEAD 与 TLS 强校验线路。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 health-check 并发测速参数调优与防雪崩原则
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当一个订阅包含 80 到 150 个节点，同时用户又创建了十几个基于 <code>url-test</code> 的地区自动组时，最容易出现的问题是“测速风暴”：每到整点，路由器同时发出上百条 TLS 握手请求，直接把家用光猫连接表打满甚至触发机场端防扫描限流。合理配置 <code>health-check</code> 参数是稳定运行的关键（更多测速超时调优细节可参考 <a href="proxy-provider-healthcheck-timeout-interval.html" class="text-cyan-400 hover:underline">proxy-provider 健康检查与超时间隔调优</a>）。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">参数项</th>
+                                        <th class="p-3 font-semibold">推荐生产值</th>
+                                        <th class="p-3 font-semibold">错误配置后果</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">interval</td>
+                                        <td class="p-3"><code>300</code> ~ <code>600</code> 秒</td>
+                                        <td class="p-3">低于 60 秒会高频发起无意义 TLS 握手，浪费流量并触发上游并发限制</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">timeout</td>
+                                        <td class="p-3"><code>3000</code> ~ <code>5000</code> 毫秒</td>
+                                        <td class="p-3">低于 1000 毫秒会把晚高峰略微抖动但仍可用的跨洋节点误判为全部失联</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">lazy</td>
+                                        <td class="p-3"><code>true</code>（默认推荐）</td>
+                                        <td class="p-3">设为 false 在空闲状态及休眠笔记本上仍后台持续扫节点</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-purple-300">expected-status</td>
+                                        <td class="p-3"><code>204</code>（匹配 generate_204）</td>
+                                        <td class="p-3">若测速地址返回 200 或 302 且未声明预期码，健康节点全军覆没</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 策略组复用与客户端覆写脚本（Merge Script）协同落地
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            将 <code>proxy-providers</code> 与策略组结合时，建议在策略组中直接通过 <code>use</code> 引用已通过 <code>health-check</code> 管理的提供者，这样策略组在触发 <code>url-test</code> 或 <code>fallback</code> 时可以直接复用 provider 的状态缓存，而不必对同一节点池重复探测。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">结合 use 与双层正则筛选的 Mihomo 策略组配置示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>proxy-groups:
+  - name: "AI-Native"
+    type: url-test
+    use:
+      - airport_main
+    filter: "(?i)(美国|日本|新加坡|US|JP|SG)"
+    exclude-filter: "(?i)(0\\.2x|0\\.5x|流媒体|Emby)"
+    exclude-type: "hysteria2"
+    url: "https://www.gstatic.com/generate_204"
+    interval: 600
+    tolerance: 50
+
+  - name: "Low-Multiplier-DL"
+    type: select
+    include-all-providers: true
+    filter: "(?i)(0\\.1x|0\\.2x|0\\.5x|下载|公益)"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果你的桌面客户端仍习惯直接导入机场提供的默认 YAML 链接，也可以利用 Clash Verge Rev 或 Nyanpasu 的全局合并脚本（Merge Script）在本地自动注入统一的 <code>proxy-providers</code> 清洗字段，实现方法可参考 <a href="clash-nyanpasu-mihomo-profile-merge-script.html" class="text-cyan-400 hover:underline">Clash 客户端配置合并与脚本覆写实践</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Mihomo proxy-providers 筛选常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：filter 与 exclude-filter 同时存在 proxy-provider 和 proxy-group 时，哪一层先执行？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">proxy-providers 层的筛选在拉取并解析远端订阅时最先执行，任何在 provider 层被 exclude-filter 剔除或未命中 filter 的节点都不会进入内核全局节点表，也不会参与 provider 级 health-check；而 proxy-groups 层的筛选是在已加载的全局节点池中再次按策略组需求进行二次切片。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么要优先用 exclude-type 按协议剔除节点，而不是只靠节点名称里的关键词？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">节点命名完全由服务商决定，很多机场不会在节点名中标注具体协议。当某些旧客户端不支持特定协议或特殊环境需避开纯 UDP 协议如 hysteria2 时，使用 exclude-type 直接读取内核解析后的 type 字段（如 ss、vmess、vless、trojan、hysteria2），比猜测节点名称可靠得多。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在 provider 层开启 health-check 与在 proxy-group 里写 url-test 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 proxy-providers 下配置的 health-check 负责统一按固定间隔对该订阅池中的可用节点做延迟探测并记录健康状态；而策略组里的 url-test 或 fallback 可以直接复用这些现成的测速结果进行选路，避免多个自动测速策略组对同一批节点重复发起并发探针造成带宽浪费与端口耗尽。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如何在一个大型订阅里把“剩余流量”“到期时间”等提示伪节点彻底洗掉？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这些伪节点通常指向不可达的回环地址或无效端口，如果不剔除会导致测速报错或自动组选路抖动。在 provider 层使用 exclude-filter 配置匹配剩余流量、套餐到期、官网、重置、过期、Traffic、Expire 等常见中文与英文关键词即可将其在入口阶段直接丢弃。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：使用 override 字段批量覆盖节点参数时，哪些选项最容易被忽略？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常用也最实用的是 additional-prefix 和 skip-cert-verify、udp、tfo 等覆盖项。多机场聚合时，给每个 provider 配置不同的 additional-prefix（例如 A 机场前缀）可避免重名节点冲突；而如果本地网络需开启或强制统一 UDP 开关，也可以通过 override 统一注入。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：health-check.lazy 设为 true 和 false 分别适用于什么设备？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">lazy 为 true 时，只有当该 provider 下的节点确实被策略组选中或正在产生流量时才会按间隔触发探测，能极大降低软路由后台空跑带宽与电量消耗；但在需要随时通过面板查看全量节点实时延迟的场景下，或者桌面端供电充足时，可将 lazy 设为 false 以保持实时测速刷新。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如果一个 proxy-group 同时设置了 include-all-providers 与 filter，会不会导致组内空节点报错？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会存在这种风险。如果正则条件写得过于苛刻导致筛选结果为空，Mihomo 在加载配置校验阶段会直接抛出策略组不能为空的错误并拒绝启动。工程上的稳妥做法是在关键筛选组中保留一个兜底的直连或通用节点，或者先通过正则测试确保每个订阅必定能匹配到至少一个节点。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么 Mihomo 在配置里直接引用远程机场订阅 URL 时，有时候会拉取不到全部节点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可能是机场后端根据请求头的 User-Agent 返回了非 Clash 格式的 Base64 文本，或者本地拉取订阅本身需要经过已有代理。可以在对应的 proxy-provider 块中显式配置 header 指定 User-Agent，并合理设置 proxy 字段指定通过直连还是现有链路拉取远端节点列表。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：多订阅聚合时，节点名称完全相同会发生什么后果？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果两家机场同时提供了名为香港 01 的节点且未做前缀隔离，在早期或部分客户端中可能发生索引覆盖或面板显示混淆。在 Mihomo 的 proxy-providers 下为每个提供者配置 override.additional-prefix 或 additional-suffix，就能让每个节点拥有唯一且可追溯的来源标识。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：health-check.expected-status 参数有什么实际用途？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">默认情况下，延迟探测通常请求返回 HTTP 204 状态码的轻量级接口来确认连通性。如果使用自定义的测速目标返回的是 200 或 302 等状态码，未配置 expected-status 会被内核误判为节点不可用；在 health-check 中明确指定预期状态码（如 204 或 200/301），能避免大量正常节点被误踢出可用池。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="node-multiplier-region-regex-grouping-cookbook.html" class="text-cyan-400 hover:underline">节点智能正则分组表达式手册 &rarr;</a>
+                            <a href="proxy-provider-healthcheck-timeout-interval.html" class="text-cyan-400 hover:underline">Healthcheck 超时与探测间隔调优 &rarr;</a>
+                            <a href="clash-nyanpasu-mihomo-profile-merge-script.html" class="text-cyan-400 hover:underline">桌面端 Profile Merge Script 实战 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

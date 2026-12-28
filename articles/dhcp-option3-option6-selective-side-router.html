@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>精细化旁路由部署方案：利用 DHCP Option 3（网关）与 Option 6（DNS）实现按 MAC 设备选择性接管 - 航线引航</title>
+    <meta name="description" content="避免全家智能电视、长辈手机因全网切换旁路由而断网或触发风控，使用 dnsmasq dhcp-option 与 tag 机制为指定办公主机分配独立出口。">
+    <meta name="keywords" content="旁路由 DHCP Option 3,DHCP Option 6,dnsmasq dhcp-host,dnsmasq tag 分流,按 MAC 选择性旁路由,OpenWrt 旁路由网关,IPv6 旁路由泄露">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/dhcp-option3-option6-selective-side-router">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="精细化旁路由部署方案：利用 DHCP Option 3（网关）与 Option 6（DNS）实现按 MAC 设备选择性接管 - 航线引航">
+    <meta property="og:description" content="避免全家智能电视、长辈手机因全网切换旁路由而断网或触发风控，使用 dnsmasq dhcp-option 与 tag 机制为指定办公主机分配独立出口。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/dhcp-option3-option6-selective-side-router">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "精细化旁路由部署方案：利用 DHCP Option 3（网关）与 Option 6（DNS）实现按 MAC 设备选择性接管",
+      "description": "避免全家智能电视、长辈手机因全网切换旁路由而断网或触发风控，使用 dnsmasq dhcp-option 与 tag 机制为指定办公主机分配独立出口。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/dhcp-option3-option6-selective-side-router"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么把主路由 DHCP 默认网关全部指向旁路由，家里经常被吐槽断网或电视无法投屏？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当全网默认网关都指向单臂旁路由时，一旦你折腾重启旁路由内核或更新固件，全家所有设备的上网和 DNS 解析都会瞬间中断。此外，部分国内视频客户端、银行网银和智能家电如果经由代理网关解析了带 Fake-IP 的虚假地址，不仅可能触发风控拦截，还可能造成局域网跨组播投屏异常。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "DHCP Option 3 和 DHCP Option 6 在 RFC 规范里分别控制客户端的什么参数？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 RFC 2132 规范，DHCP Option 3（Router Option）用于向终端下发默认网关 IP 地址，决定了终端出站 IP 数据包发给哪台三层设备；而 Option 6（Domain Name Server）用于下发首选及备用 DNS 服务器地址，决定了域名解析请求由谁接管。只有将两个选项同时指向旁路由，透明代理和分流 DNS 才能闭环生效。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 dnsmasq 的 tag 机制按 MAC 选择性接管后，未入列的设备流量还会经过旁路由吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "完全不会。主路由依然负责全网的 DHCP 服务端分配，只有 MAC 地址匹配预设 tag 的办公电脑、开发机或游戏机才会收到指向旁路由的 Option 3 和 Option 6；其余电视、长辈手机和智能家居拿到的依然是主路由自身的网关和 DNS，流量直接从主路由硬加速出口直连上网，旁路由就算彻底关机也不影响全家。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果终端只下发了 Option 3 指向旁路由，却忘记改 Option 6，会发生什么现象？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是一个经典故障。如果终端的默认网关走旁路由，但 DNS 仍指向主路由，当终端访问被污染域名时，主路由 DNS 会返回错误的国内或保留 IP，旁路由收到这些已经被污染的 IP 包后要么无法正确匹配境外域名规则，要么直接连向死 IP 导致打不开网页，或者在 Fake-IP 模式下彻底失去作用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么部分手机开启“随机 MAC 地址”后，按 MAC 匹配旁路由的规则就失效了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代 iOS 和 Android 默认在连接 Wi-Fi 时启用私有随机 MAC，而不少笔记本每次漫游或重置网卡配置也可能变更地址。如果手机更换了 MAC，就无法命中 dnsmasq 里的 dhcp-host 绑定规则，自动回落为主路由普通设备。解决办法是在家庭 Wi-Fi 的终端网络设置里为这台特定设备关闭“使用随机 MAC”，改用“设备 MAC”。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果不方便在主路由配置 tag，能不能由旁路由充当 DHCP 服务器，只给白名单设备回包？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不建议同时在同一个广播域里运行两台相互竞争的 DHCP 服务器。虽然 dnsmasq 支持 ignore 未知 MAC，但主路由的常规 DHCP 服务依然会给同一台电脑发送 Offer 报文，客户端选谁全凭几毫秒的竞态抢答，极易出现重启一次拿主路由、重启一次拿旁路由的漂移现象。单一主控 DHCP 配合 tag 分发才是确定性架构。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "主路由原厂固件不支持写 dnsmasq tag 语法，还有什么方法可以实现按设备走旁路由？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果主路由是闭源原厂系统无法编辑 dnsmasq 配置，可以反向操作：在主路由彻底关闭 DHCP 功能（改由旁路由上的 OpenWrt 统一接管全网唯一 DHCP 服务），然后在旁路由自己的 dnsmasq 中设置默认下发主路由网关和主路由 DNS，仅对添加了特定 tag 的几台办公主机下发旁路由自身地址。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启了 DHCP 选择性接管后，电脑访问支持双栈的网站还是会绕过旁路由？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 DHCP Option 3 和 Option 6 仅仅是 IPv4 协议栈的配置机制！如果主路由开启了原生 IPv6 且不断在局域网发送路由器通告 RA 报文，目标主机拿到公网 IPv6 地址后，IPv6 数据包依然会直接发给主路由的链路本地网关而完全绕开 IPv4 旁路由。必须配合屏蔽受管终端的 IPv6 通告或在主路由做策略调度，防止双栈旁路泄露。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "客户端收到新分配的 Option 3 和 Option 6 后，为什么没有立刻切换出口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DHCP 参数只在终端重新获取租约或租期过半续约时更新。修改完主路由配置后，如果原租期设为 12 小时，终端在短期内不会主动重新询问 DHCP。排查或切换时，需要在受控设备上断开重连 Wi-Fi、拔插网线，或在终端手动执行续租释放操作，同时清理浏览器自带的 DoH 安全 DNS 缓存。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "旁路由网口在单臂模式下是否还需要开启 IP 动态伪装（Masquerade）？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通常需要视数据包对称路径而定。由于局域网终端和旁路由、主路由处于同一个二层子网，如果终端把包发给旁路由，旁路由直连转发给主路由后再由主路由直接回包给终端，由于旁路由未见到回程包（三角路由），连接跟踪状态和内核安全策略可能直接丢包。在旁路由 LAN 口开启 Masquerade 或关闭非对称校验可消除单臂回包中断问题。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">旁路由局部接管</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">局部接管 · 170</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 2132 / DHCP Option 3 &amp; 6 / dnsmasq tag</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        精细化旁路由部署方案：利用 DHCP Option 3（网关）与 Option 6（DNS）实现按 MAC 设备选择性接管
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        避免全家智能电视、长辈手机因全网切换旁路由而断网或触发风控，使用 dnsmasq dhcp-option 与 tag 机制为指定办公主机分配独立出口。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：告别“一人折腾旁路由，全家一起断网”的家庭拓扑困局</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            “主路由管拨号稳定 + 旁路由跑复杂分流”本是家庭网络极客最推崇的稳健架构，但许多玩家落地时却把主路由默认 DHCP 网关一刀切地全部指向了旁路由。后果是显而易见的：一旦更新旁路由内核或重启测试规则，客厅电视、长辈微信、智能门锁瞬间断网；同时，国内银行 App 或视频软件经由旁路由 Fake-IP 解析还容易触发异地风控或投屏异常。利用 <strong>DHCP Option 3 / Option 6 结合 dnsmasq tag 机制</strong>，才是真正“零打扰、高精度”的选择性接管正道。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 RFC 2132 核心机制：Option 3 与 Option 6 的协同闭环
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 IPv4 局域网中，终端连入 Wi-Fi 或插上网线后，会通过广播 <code>DHCPDISCOVER</code> 向局域网唯一的 DHCP 服务器请求四要素配置：IP 地址、子网掩码（Option 1）、<strong>默认网关（Option 3）</strong> 与 <strong>DNS 服务器（Option 6）</strong>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">主路由单一 DHCP 下的双轨流量调度示意（假设主路由 .1，旁路由 .2）</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[普通设备: 电视 / 手机 / IoT] (未命中 tag)
+  └─> DHCP 拿到: Option 3 = 192.168.10.1, Option 6 = 192.168.10.1
+  └─> 流量路径: 设备 -> 主路由 (开硬件加速直连) -> 公网 (旁路由关机也完全不受影响!)
+
+[指定设备: MacBook / 开发机 / 游戏主机] (命中 tag:proxy_gw)
+  └─> DHCP 拿到: Option 3 = 192.168.10.2, Option 6 = 192.168.10.2
+  └─> 流量路径: 设备 -> 旁路由 (.2 透明分流/DNS劫持) -> 主路由 (.1) -> 公网</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>为什么 Option 3 和 Option 6 必须成对切换？</strong>若只把网关（Option 3）改到旁路由而 DNS（Option 6）留在主路由，终端解析境外域名仍会拿到主路由返回的污染 IP，导致旁路由透明代理命中失效。</li>
+                            <li><strong>切忌“双 DHCP 竞争”反模式：</strong>绝对不要在同一个局域网里同时开启主路由 DHCP 和旁路由 DHCP 去抢着回复客户端，两台服务器回包只差几毫秒就会导致终端随机漂移、网络行为不可预测。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 OpenWrt dnsmasq 实战：基于 MAC + Tag 的静态分配语法
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            OpenWrt 默认使用 <code>dnsmasq</code> 作为 DHCP 服务端。其内置的 <code>set:&lt;tag&gt;</code> 与 <code>tag:&lt;tag&gt;</code> 语法，允许管理员在不触碰终端系统的前提下，在服务器端按设备硬件 MAC 地址精准打标并下发完全不同的网关和 DNS 组合。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">方式 A：标准 /etc/dnsmasq.conf 原生配置片段（主路由 .1，旁路由 .2）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 为需要走旁路由的办公设备绑定静态 IP 并打上 tag:side_proxy
+dhcp-host=aa:bb:cc:11:22:33,set:side_proxy,192.168.10.101,workstation-mac
+dhcp-host=dd:ee:ff:44:55:66,set:side_proxy,192.168.10.102,apple-tv
+
+# 2. 仅向带有 side_proxy 标签的设备下发 Option 3 (网关) 与 Option 6 (DNS)
+dhcp-option=tag:side_proxy,3,192.168.10.2
+dhcp-option=tag:side_proxy,6,192.168.10.2
+
+# 3. 其余未打标设备默认沿用主路由自身的 192.168.10.1 网关与 DNS</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果你更习惯通过 OpenWrt 的原生 UCI 配置体系（<code>/etc/config/dhcp</code>）持久化管理，使其在 LuCI 界面和系统升级时保持同步，可以使用等效的 UCI 区块声明：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">方式 B：OpenWrt /etc/config/dhcp 原生 UCI 声明示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>config tag 'side_proxy'
+    list dhcp_option '3,192.168.10.2'
+    list dhcp_option '6,192.168.10.2'
+
+config host
+    option name 'workstation-mac'
+    option mac 'aa:bb:cc:11:22:33'
+    option ip '192.168.10.101'
+    option tag 'side_proxy'</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 反向部署场景：当主路由是闭源原厂路由器时如何接管？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际家庭环境中，很多硬路由主路由（如部分运营商光猫或不支持自定义 <code>dnsmasq tag</code> 的原厂路由）无法下发差异化的 DHCP Option。此时只需做一个巧妙的职能对调，同样能达成 100% 相同的效果：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">部署模式</th>
+                                        <th class="p-3 font-semibold">DHCP 服务承担者</th>
+                                        <th class="p-3 font-semibold">默认全局选项下发</th>
+                                        <th class="p-3 font-semibold">特定 MAC 标签设备下发</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">主路由为 OpenWrt（最推荐）</td>
+                                        <td class="p-3">主路由（<code>.1</code>）</td>
+                                        <td class="p-3">网关 <code>.1</code> / DNS <code>.1</code></td>
+                                        <td class="p-3">网关 <code>.2</code> / DNS <code>.2</code>（仅限白名单 MAC）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">原厂闭源主路由 + OpenWrt 旁路由</td>
+                                        <td class="p-3">关闭主路由 DHCP，由旁路由（<code>.2</code>）统一负责全网 DHCP</td>
+                                        <td class="p-3">默认全局下发主路由 <code>3,192.168.10.1</code> 与 <code>6,192.168.10.1</code></td>
+                                        <td class="p-3">对命中 <code>tag:side_proxy</code> 设备显式覆盖为 <code>3,192.168.10.2</code> 与 <code>6,192.168.10.2</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意：在反向部署模式下，虽然由旁路由负责首次租约下发，但普通设备的实际数据报文（Option 3）依然直接发给主路由（<code>.1</code>）。唯一前提是确保旁路由保持稳定开机，否则普通设备租约到期续租时才会受影响；而全路由过程本身并不经过旁路由转发。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 落地四大隐患排查：随机 MAC、单臂回包路径与 IPv6 旁路泄露
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">隐患类型</th>
+                                        <th class="p-3 font-semibold">具体故障表现</th>
+                                        <th class="p-3 font-semibold">工程解决措施</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">手机/电脑开启私有随机 MAC</td>
+                                        <td class="p-3">设备重新连接 Wi-Fi 后 MAC 变化，失去 <code>tag</code> 资格退回普通出口</td>
+                                        <td class="p-3">在受控设备的家庭 Wi-Fi 详情中关闭“私有无线局域网地址 / 随机 MAC”</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">IPv6 路由器通告（RA）绕过旁路由</td>
+                                        <td class="p-3">IPv4 走了旁路由，但终端同时收到主路由 SLAAC 公网 IPv6，双栈网站直接走 IPv6 漏出</td>
+                                        <td class="p-3">若旁路由仅接管 IPv4，需在受控终端禁用 IPv6，或在主路由防火墙禁止特定 MAC 转发 IPv6</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">单臂旁路由非对称回包断流</td>
+                                        <td class="p-3">出站走终端 &rarr; 旁路由 &rarr; 主路由，回包却主路由 &rarr; 终端直返，导致状态防火墙丢包</td>
+                                        <td class="p-3">在旁路由 LAN 口开启 IP 动态伪装（SNAT/Masquerade），强制回程包先回旁路由</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">浏览器内置 DoH 绕过 Option 6</td>
+                                        <td class="p-3">Chrome/Edge 开启安全 DNS 后忽略 DHCP 下发的 <code>.2</code>，依然直连公共 DoH</td>
+                                        <td class="p-3">关闭浏览器“使用安全 DNS”，并在旁路由防火墙拦截常见公共 DoH/DoT 端口与域名</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 快速验证：在客户端与主路由核对真实下发的 Option 报文
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            部署完成并重载 <code>service dnsmasq restart</code> 后，千万不要只看网页能不能打开，而应该直接检查主路由租约表与终端网卡实际拿到的默认网关和 DNS 地址，同时验证普通设备（如手机）确实拿到了 <code>.1</code>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">OpenWrt 服务端租约追踪与终端生效校验命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 在 OpenWrt 上实时跟踪 DHCP 分配与标签命中日志
+root@OpenWrt:~# logread -f -e dnsmasq-dhcp
+
+# 2. 在 macOS 办公本上刷新租约并核对 Option 3 (router) 与 Option 6 (domain_name_server)
+$ sudo ipconfig set en0 DHCP
+$ ipconfig getpacket en0 | grep -E "router|domain_name_server"
+
+# 3. 在 Windows 办公机上刷新租约并核对默认网关与 DNS 服务器
+C:\&gt; ipconfig /renew &amp;&amp; ipconfig /all</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            一旦确认受控终端的默认网关和 DNS 均已精准锁定为旁路由，而客厅电视、长辈手机仍然干净地停留在主路由硬件加速直连通道上，整套家庭网络就真正实现了“既稳定又优雅”的工程级隔离。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 选择性旁路由 DHCP 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么把主路由 DHCP 默认网关全部指向旁路由，家里经常被吐槽断网或电视无法投屏？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当全网默认网关都指向单臂旁路由时，一旦你折腾重启旁路由内核或更新固件，全家所有设备的上网和 DNS 解析都会瞬间中断。此外，部分国内视频客户端、银行网银和智能家电如果经由代理网关解析了带 Fake-IP 的虚假地址，不仅可能触发风控拦截，还可能造成局域网跨组播投屏异常。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：DHCP Option 3 和 DHCP Option 6 在 RFC 规范里分别控制客户端的什么参数？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 RFC 2132 规范，DHCP Option 3（Router Option）用于向终端下发默认网关 IP 地址，决定了终端出站 IP 数据包发给哪台三层设备；而 Option 6（Domain Name Server）用于下发首选及备用 DNS 服务器地址，决定了域名解析请求由谁接管。只有将两个选项同时指向旁路由，透明代理和分流 DNS 才能闭环生效。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：使用 dnsmasq 的 tag 机制按 MAC 选择性接管后，未入列的设备流量还会经过旁路由吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">完全不会。主路由依然负责全网的 DHCP 服务端分配，只有 MAC 地址匹配预设 tag 的办公电脑、开发机或游戏机才会收到指向旁路由的 Option 3 和 Option 6；其余电视、长辈手机和智能家居拿到的依然是主路由自身的网关和 DNS，流量直接从主路由硬加速出口直连上网，旁路由就算彻底关机也不影响全家。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如果终端只下发了 Option 3 指向旁路由，却忘记改 Option 6，会发生什么现象？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是一个经典故障。如果终端的默认网关走旁路由，但 DNS 仍指向主路由，当终端访问被污染域名时，主路由 DNS 会返回错误的国内或保留 IP，旁路由收到这些已经被污染的 IP 包后要么无法正确匹配境外域名规则，要么直接连向死 IP 导致打不开网页，或者在 Fake-IP 模式下彻底失去作用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么部分手机开启“随机 MAC 地址”后，按 MAC 匹配旁路由的规则就失效了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代 iOS 和 Android 默认在连接 Wi-Fi 时启用私有随机 MAC，而不少笔记本每次漫游或重置网卡配置也可能变更地址。如果手机更换了 MAC，就无法命中 dnsmasq 里的 dhcp-host 绑定规则，自动回落为主路由普通设备。解决办法是在家庭 Wi-Fi 的终端网络设置里为这台特定设备关闭“使用随机 MAC”，改用“设备 MAC”。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如果不方便在主路由配置 tag，能不能由旁路由充当 DHCP 服务器，只给白名单设备回包？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不建议同时在同一个广播域里运行两台相互竞争的 DHCP 服务器。虽然 dnsmasq 支持 ignore 未知 MAC，但主路由的常规 DHCP 服务依然会给同一台电脑发送 Offer 报文，客户端选谁全凭几毫秒的竞态抢答，极易出现重启一次拿主路由、重启一次拿旁路由的漂移现象。单一主控 DHCP 配合 tag 分发才是确定性架构。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：主路由原厂固件不支持写 dnsmasq tag 语法，还有什么方法可以实现按设备走旁路由？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果主路由是闭源原厂系统无法编辑 dnsmasq 配置，可以反向操作：在主路由彻底关闭 DHCP 功能（改由旁路由上的 OpenWrt 统一接管全网唯一 DHCP 服务），然后在旁路由自己的 dnsmasq 中设置默认下发主路由网关和主路由 DNS，仅对添加了特定 tag 的几台办公主机下发旁路由自身地址。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么开启了 DHCP 选择性接管后，电脑访问支持双栈的网站还是会绕过旁路由？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 DHCP Option 3 和 Option 6 仅仅是 IPv4 协议栈的配置机制！如果主路由开启了原生 IPv6 且不断在局域网发送路由器通告 RA 报文，目标主机拿到公网 IPv6 地址后，IPv6 数据包依然会直接发给主路由的链路本地网关而完全绕开 IPv4 旁路由。必须配合屏蔽受管终端的 IPv6 通告或在主路由做策略调度，防止双栈旁路泄露。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：客户端收到新分配的 Option 3 和 Option 6 后，为什么没有立刻切换出口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DHCP 参数只在终端重新获取租约或租期过半续约时更新。修改完主路由配置后，如果原租期设为 12 小时，终端在短期内不会主动重新询问 DHCP。排查或切换时，需要在受控设备上断开重连 Wi-Fi、拔插网线，或在终端手动执行续租释放操作，同时清理浏览器自带的 DoH 安全 DNS 缓存。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：旁路由网口在单臂模式下是否还需要开启 IP 动态伪装（Masquerade）？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通常需要视数据包对称路径而定。由于局域网终端和旁路由、主路由处于同一个二层子网，如果终端把包发给旁路由，旁路由直连转发给主路由后再由主路由直接回包给终端，由于旁路由未见到回程包（三角路由），连接跟踪状态和内核安全策略可能直接丢包。在旁路由 LAN 口开启 Masquerade 或关闭非对称校验可消除单臂回包中断问题。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">单臂旁路由 ARP 与网关底层原理 &rarr;</a>
+                            <a href="router-hardware-offload-hwnat-ppe-nss-conflicts.html" class="text-cyan-400 hover:underline">主路由 HWNAT + 旁路由分工方案 &rarr;</a>
+                            <a href="isp-ont-bridge-mode-vs-pppoe-double-nat-fix.html" class="text-cyan-400 hover:underline">光猫改桥接消除双层 NAT &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">家庭宽带出海避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

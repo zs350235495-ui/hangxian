@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>用 BGP Looking Glass 与 RIPEstat 鉴别真假直连线路：从第三方视角核验机房上游 ASN 与绕路真相 - 航线引航</title>
+    <meta name="description" content="结合公开 BGP 观测站与实时路由表查询，拆穿仅凭局部单向 Ping 值粉饰线路的误导，准确核对机房 AS 邻接关系与三网回程优先级。">
+    <meta name="keywords" content="BGP Looking Glass,RIPEstat,AS_PATH 核验,上游 ASN 查询,真假 CN2 鉴别,9929 CMI 路由鉴真,bgp.he.net">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/bgp-looking-glass-ripestat-route-verification">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="用 BGP Looking Glass 与 RIPEstat 鉴别真假直连线路：从第三方视角核验机房上游 ASN 与绕路真相 - 航线引航">
+    <meta property="og:description" content="结合公开 BGP 观测站与实时路由表查询，拆穿仅凭局部单向 Ping 值粉饰线路的误导，准确核对机房 AS 邻接关系与三网回程优先级。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/bgp-looking-glass-ripestat-route-verification">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "用 BGP Looking Glass 与 RIPEstat 鉴别真假直连线路：从第三方视角核验机房上游 ASN 与绕路真相",
+      "description": "结合公开 BGP 观测站与实时路由表查询，拆穿仅凭局部单向 Ping 值粉饰线路的误导，准确核对机房 AS 邻接关系与三网回程优先级。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/bgp-looking-glass-ripestat-route-verification"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么不能只凭服务商给的测试 IP 单向 Ping 值判断线路是不是真直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为互联网路由默认是非对称的，去程与回程可以走完全不同的运营商链路。很多低价机房在宣传页只贴出局部节点的低延迟 Ping 图，实际可能去程直连但回程绕道欧洲或美西；也可能只对特定测速探针临时调优，而普通用户出口依然拥塞丢包。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 RIPEstat 的 Looking Glass 中查询目标网段时，AS_PATH 应该怎么读？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AS_PATH 是从左到右按序排列的自治系统号列表。最左侧是当前提供路由视野的 BGP 采集器对等体所在网络，最右侧则是实际宣告该 IP 网段的源头机房 ASN，紧挨着源头 ASN 左侧的通常就是它的直接上游运营商（Upstream）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "用 BGP Looking Glass 查看到的路径代表的是去程还是回程？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "站在外部采集器视角查看目标 IP 的路由表，反映的是“外界流量如何进入该机房”的入向可达路径，大致对应本地访问机房的去程特征。而要准确核验机房返回国内的三网回程，必须在机房上游 Looking Glass 中反查国内三大运营商网段，或从机房内部发起路由追踪。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何通过上游 ASN 列表迅速拆穿虚假 CN2 GIA 或虚假 9929 宣传？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "先查出测试 IP 所属的源头 ASN，再到 bgp.he.net 或 RIPEstat 的 asn-neighbours 面板核对它的上游对等关系。如果号称三网精品直连的机房上游列表里完全看不到 AS4809、AS9929 或 AS58453，只有 Cogent 或 Hurricane Electric，基本可确定没有直接精品带宽接入。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 BGP 路由表里看到某条路径同时包含 AS4134 和 AS4809，代表它是 CN2 GT 还是 GIA？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通常意味着这是半程优化（CN2 GT）或混合接入拓扑。纯正的 CN2 GIA 在骨干网层面由 AS4809 直接承载省际出口并在境外直接交接给合作上游；如果路径中依然需要经过 AS4134 传统 163 骨干网中转，晚高峰就无法避开 163 网段的出口拥塞。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么有时在 Looking Glass 看到机房有某个直连上游，但实际回程却没有走它？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "BGP 选路遵循先看 Local Preference 本地优先级、再看 AS_PATH 长度、MED 与热土豆原则的策略。机房虽然接了直连上游，但若出于带宽成本限制对其设置了较低的本地优先级，或者只对特定 VIP 网段通过 BGP Community 放行，普通用户流量仍会被送到廉价绕路带宽上。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "RIPEstat 的 BGPlay 功能在选购长久稳定 VPS 时有什么用途？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "BGPlay 能以时间轴动画形式回放过去几天甚至几周内某个 IP 前缀在全球 BGP 表中的宣告与撤回变化。如果某机房前缀频繁出现上游切换、路由震荡或每隔几小时就撤回直连路由，说明该线路极不稳定，存在随时拔线或切回普通线路的风险。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果服务商根本没给出机房 IP，只提供了域名，还能做 BGP 鉴真吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以先通过 DNS 解析得到落地域名背后的真实 IP，再核对这个 IP 所属的 ASN 和反向 DNS。但需要注意如果服务商前端套用了 Cloudflare 或自建中转入口，DNS 查到的只是入口 IP 而非真实后端落地机房，此时必须结合中转与落地分离拓扑来理解。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在没有购买 VPS 之前，如何利用公开的运营商 Looking Glass 验证回程？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "很多机房服务商自己会公开专属的 Looking Glass 网页，里面内置了从该机房路由器向目标 IP 执行 traceroute 和 show ip bgp 的功能。你可以输入国内三网各自的骨干测试 IP，直接让机房自己的边界路由器告诉你它会把数据包交给哪个上游送回国内。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "RPKI ROA 状态显示 Invalid 或 Unknown 会对直连稳定性产生什么影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "越来越多的大型 Tier-1 运营商和 IXP 交换中心已经强制部署 RPKI 路由源验证，会自动丢弃 ROA 状态为 Invalid 的 BGP 路由宣告。在 RIPEstat 上核验机房前缀如果发现 ROA 异常，意味着该 IP 段在国际骨干网中可能被部分主流上游直接屏蔽，导致部分地区无法连通。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">拓扑与路由鉴真</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">路由鉴真 · 177</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心工具：RIPEstat / BGP Looking Glass / ASN</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        用 BGP Looking Glass 与 RIPEstat 鉴别真假直连线路：从第三方视角核验机房上游 ASN 与绕路真相
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        结合公开 BGP 观测站与实时路由表查询，拆穿仅凭局部单向 Ping 值粉饰线路的误导，准确核对机房 AS 邻接关系与三网回程优先级。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么“非高峰单向 Ping 截图”是最不可信的线路证明？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            选购海外 VPS 或甄别中转落地机房时，销售页面经常挂出一张“三网全绿 40ms”的测速截图，号称“三网 CN2 GIA / 9929 / CMI 精品直连”。然而一旦实际购买并在晚高峰投入使用，却发现油管卡顿、SSH 断连。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            根本原因在于：全球互联网采用<strong>非对称 BGP 路由</strong>，去程直连不代表回程直连；此外 ICMP Ping 只显示往返总延迟，无法揭露是否经过了高丢包的廉价绕路节点。通过第三方权威的 <strong>RIPEstat</strong> 与公开 <strong>BGP Looking Glass（LG）</strong>，我们无需登录目标机器，就能在几秒钟内把机房的上游邻接关系与路由真相查个底朝天。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 必背核心 ASN 图谱：分清精品直连与普通绕路骨干网
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在看懂任何一份 BGP 路由表之前，必须先记住中国三大运营商的核心自治系统号（ASN）以及国际常见低价/高质 Tier-1 上游编号：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">ASN 编号</th>
+                                        <th class="p-3 font-semibold">所属网络 / 运营商</th>
+                                        <th class="p-3 font-semibold">跨境线路定位与鉴真权重</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">AS4809</td>
+                                        <td class="p-3">中国电信 CN2 (ChinaNet Next Carrying Network)</td>
+                                        <td class="p-3">电信最高优先级精品网；需结合路径是否跳过 AS4134 判断 GIA 与 GT</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-slate-300">AS4134</td>
+                                        <td class="p-3">中国电信 163 骨干网 (ChinaNet)</td>
+                                        <td class="p-3">民用普通骨干网，晚高峰跨海出口易拥塞</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">AS9929 / AS10099</td>
+                                        <td class="p-3">中国联通 CUII (A网) / 联通国际 CUG</td>
+                                        <td class="p-3">联通政企精品网，对应电信 CN2 GIA 级别，低抖动低丢包</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">AS4837</td>
+                                        <td class="p-3">中国联通 169 骨干网</td>
+                                        <td class="p-3">联通普通民用网，但在部分直连美西/日韩线路上表现优于 163</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">AS58453 / AS9808</td>
+                                        <td class="p-3">中国移动国际 CMI / 移动国内骨干 CMNet</td>
+                                        <td class="p-3">移动出海主力网关，在港、新、日直连路由中极为常见</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">AS174 / AS6939 / AS3257</td>
+                                        <td class="p-3">Cogent / Hurricane Electric (HE) / GTT</td>
+                                        <td class="p-3">典型低价国际 Tier-1 传输；廉价落地机最常用来绕行美欧的普通上游</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 实战一：用 RIPEstat REST API 一键拉取机房真实上游与邻接关系
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            RIPEstat 由欧洲网络协调中心（RIPE NCC）运营，汇总了全球数百个 RIS（Routing Information Service）采集器的实时 BGP 路由表。就算商家屏蔽了 ICMP 禁 Ping，也无法在公共 BGP 路由表里隐身。通过 <code>curl</code> 直接查询 RIPEstat Data API，可以立刻看清一个测试 IP 的宣告源 ASN 及其全局对等（Peers / Upstreams）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">通过 RIPEstat 公开接口核查 IP 前缀归属、Looking Glass 路径与邻居 ASN</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 1. 查询指定 IP 所属的网段前缀与源头 ASN
+curl -s "https://stat.ripe.net/data/network-info/data.json?resource=203.0.113.10" | jq '.data'
+
+# 2. 从全球 RIS 采集器视角拉取到达该前缀的真实 AS_PATH 列表
+curl -s "https://stat.ripe.net/data/looking-glass/data.json?resource=203.0.113.0/24" \
+  | jq '.data.rrcs[0].peers[:5] | .[] | {asn: .asn_origin, path: .as_path, location: .location}'
+
+# 3. 核查源头 ASN（例如 AS12345）的直接上下游邻接关系
+curl -s "https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS12345" \
+  | jq '.data.neighbours[] | select(.type=="left") | {upstream_asn: .asn, power: .power}'</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 <code>asn-neighbours</code> 返回中，<code>type == "left"</code> 代表该 ASN 在全网 BGP 路径中处于它左侧的<strong>上游运营商（Upstream）</strong>。如果一个宣传“香港 CN2 GIA 直连”的机房，其源头 ASN 及其直接上游一跳之内完全找不到 <code>4809</code>、<code>9929</code> 或 <code>58453</code>，而是清一色的 <code>174</code>（Cogent）或 <code>6939</code>（HE），基本可以直接判定它在虚假宣传或仅套了一层单边代理转发。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 实战二：读懂 BGP Looking Glass 的 AS_PATH 方向与路由策略陷阱
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            使用 Hurricane Electric（<code>bgp.he.net</code>）或各大运营商（如 NTT、Arelion、HKIX）提供的 Looking Glass 网页执行 <code>show ip bgp &lt;prefix&gt;</code> 时，读图最容易混淆的就是<strong>去程视野 vs 回程视野</strong>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">典型 BGP Looking Glass 路径解读示例（假定某美西机房 ASN 为 AS65001）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 场景 A（真 GIA 常见路径特征：由 AS4809 直接把流量送达机房上游）
+Path 1: 4134 -> 4809 -> 65001        # 仅在本地接入转交 4809，或纯 4809 承载
+Path 2: 4809 -> 2914 -> 65001        # 4809 经 NTT 直连交接
+
+# 场景 B（常见绕路/低价廉价路径特征：经由普通 163 出海绕行 Cogent）
+Path 3: 4134 -> 174 -> 65001         # 无 4809，晚高峰极易在 163/Cogent 互联口丢包
+Path 4: 4837 -> 3356 -> 6939 -> 65001 # 联通经 Lumen 再绕 HE，跳数冗长</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>警惕 AS-Path Prepending（路径重复填充）：</strong>如果在路由中看到类似 <code>65001 65001 65001</code> 连续出现，说明机房为了控制成本，故意拉长了某条备选上游的 AS_PATH 长度，迫使外部流量只走特定便宜线路，或者把某个精品上游设为了仅容灾备份。</li>
+                            <li><strong>“入向有直连”不等于“回程走直连”：</strong>外部 Looking Glass 证明了外界能经过精品网走进机房（去程），但机房返回中国时究竟把数据包丢给哪家上游，取决于机房内部路由器的 <code>Local Preference</code> 与 <strong>BGP Communities</strong> 策略。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 购买前的第三方回程交叉核验清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在决定购入高价专线机房或独立服务器前，建议按下面四步构建完整的第三方路由交叉验证闭环：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">核验步骤</th>
+                                        <th class="p-3 font-semibold">观测工具 / 平台</th>
+                                        <th class="p-3 font-semibold">及格线与避坑判据</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">1. 上游图谱摸底</td>
+                                        <td class="p-3"><code>bgp.he.net</code> / RIPEstat</td>
+                                        <td class="p-3">确认源 ASN 是否真与 4809/9929/58453 或其一级代理存在 BGP 邻接</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">2. 机房 LG 反查回程</td>
+                                        <td class="p-3">商家自建 Looking Glass</td>
+                                        <td class="p-3">向国内三网测试 IP 发起 <code>traceroute</code> 与 <code>show ip bgp</code>，确认回程出网口无绕行</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">3. 历史波动体检</td>
+                                        <td class="p-3">RIPEstat BGPlay</td>
+                                        <td class="p-3">观察最近 7 天路由是否频繁撤回（Withdraw）或切换上游，排除“快闪拔线”线路</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">4. RPKI ROA 合规校验</td>
+                                        <td class="p-3">RIPEstat RPKI Validator</td>
+                                        <td class="p-3">确保前缀状态为 <code>Valid</code>，避免 <code>Invalid</code> 被主流 Tier-1 丢弃路由</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 识别“局部白名单调优”与广播 IP 漂移现象
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            还有两类更隐蔽的线路幻觉值得在用 Looking Glass 时重点提防：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>只对测速站 /32 或 /24 做精细路由：</strong>部分服务商把 Looking Glass 或测速 IP 单独拆到一个购买了优质回程的 <code>/24</code> 段，而实际分配给普通客户的则是另一个廉价上游广播的 <code>/22</code> 段。因此务必拿真实分配到的业务 IP 去查 RIPEstat，而不要只查官网首页挂出的测速节点。</li>
+                            <li><strong>Anycast / 跨洲广播（Broadcast）IP 归属错位：</strong>通过 RIPEstat 查看 IP 注册国别（RIR 登记地）与实际 BGP 宣告点所在城市可能完全不同（例如巴西注册的 IP 段被广播到了日本东京）。判断物理位置不要看 GeoIP 库显示，而要看距离源头 ASN 最近的一跳国际交换中心（如 HKIX、BBIX、Equinix SG）和骨干网落地延迟。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 BGP Looking Glass 与路由鉴真常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么不能只凭服务商给的测试 IP 单向 Ping 值判断线路是不是真直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为互联网路由默认是非对称的，去程与回程可以走完全不同的运营商链路。很多低价机房在宣传页只贴出局部节点的低延迟 Ping 图，实际可能去程直连但回程绕道欧洲或美西；也可能只对特定测速探针临时调优，而普通用户出口依然拥塞丢包。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在 RIPEstat 的 Looking Glass 中查询目标网段时，AS_PATH 应该怎么读？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">AS_PATH 是从左到右按序排列的自治系统号列表。最左侧是当前提供路由视野的 BGP 采集器对等体所在网络，最右侧则是实际宣告该 IP 网段的源头机房 ASN，紧挨着源头 ASN 左侧的通常就是它的直接上游运营商（Upstream）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：用 BGP Looking Glass 查看到的路径代表的是去程还是回程？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">站在外部采集器视角查看目标 IP 的路由表，反映的是“外界流量如何进入该机房”的入向可达路径，大致对应本地访问机房的去程特征。而要准确核验机房返回国内的三网回程，必须在机房上游 Looking Glass 中反查国内三大运营商网段，或从机房内部发起路由追踪。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如何通过上游 ASN 列表迅速拆穿虚假 CN2 GIA 或虚假 9929 宣传？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">先查出测试 IP 所属的源头 ASN，再到 bgp.he.net 或 RIPEstat 的 asn-neighbours 面板核对它的上游对等关系。如果号称三网精品直连的机房上游列表里完全看不到 AS4809、AS9929 或 AS58453，只有 Cogent 或 Hurricane Electric，基本可确定没有直接精品带宽接入。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 BGP 路由表里看到某条路径同时包含 AS4134 和 AS4809，代表它是 CN2 GT 还是 GIA？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通常意味着这是半程优化（CN2 GT）或混合接入拓扑。纯正的 CN2 GIA 在骨干网层面由 AS4809 直接承载省际出口并在境外直接交接给合作上游；如果路径中依然需要经过 AS4134 传统 163 骨干网中转，晚高峰就无法避开 163 网段的出口拥塞。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么有时在 Looking Glass 看到机房有某个直连上游，但实际回程却没有走它？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">BGP 选路遵循先看 Local Preference 本地优先级、再看 AS_PATH 长度、MED 与热土豆原则的策略。机房虽然接了直连上游，但若出于带宽成本限制对其设置了较低的本地优先级，或者只对特定 VIP 网段通过 BGP Community 放行，普通用户流量仍会被送到廉价绕路带宽上。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：RIPEstat 的 BGPlay 功能在选购长久稳定 VPS 时有什么用途？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">BGPlay 能以时间轴动画形式回放过去几天甚至几周内某个 IP 前缀在全球 BGP 表中的宣告与撤回变化。如果某机房前缀频繁出现上游切换、路由震荡或每隔几小时就撤回直连路由，说明该线路极不稳定，存在随时拔线或切回普通线路的风险。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果服务商根本没给出机房 IP，只提供了域名，还能做 BGP 鉴真吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以先通过 DNS 解析得到落地域名背后的真实 IP，再核对这个 IP 所属的 ASN 和反向 DNS。但需要注意如果服务商前端套用了 Cloudflare 或自建中转入口，DNS 查到的只是入口 IP 而非真实后端落地机房，此时必须结合中转与落地分离拓扑来理解。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在没有购买 VPS 之前，如何利用公开的运营商 Looking Glass 验证回程？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">很多机房服务商自己会公开专属的 Looking Glass 网页，里面内置了从该机房路由器向目标 IP 执行 traceroute 和 show ip bgp 的功能。你可以输入国内三网各自的骨干测试 IP，直接让机房自己的边界路由器告诉你它会把数据包交给哪个上游送回国内。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：RPKI ROA 状态显示 Invalid 或 Unknown 会对直连稳定性产生什么影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">越来越多的大型 Tier-1 运营商和 IXP 交换中心已经强制部署 RPKI 路由源验证，会自动丢弃 ROA 状态为 Invalid 的 BGP 路由宣告。在 RIPEstat 上核验机房前缀如果发现 ROA 异常，意味着该 IP 段在国际骨干网中可能被部分主流上游直接屏蔽，导致部分地区无法连通。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="bgp-communities-as-path-prepending-local-pref-guide.html" class="text-cyan-400 hover:underline">BGP Communities 与 Local-Pref 选路机理 &rarr;</a>
+                            <a href="china-telecom-cn2-gt-gia-163-as-peering-guide.html" class="text-cyan-400 hover:underline">电信 163 / CN2 GT / CN2 GIA 对等解剖 &rarr;</a>
+                            <a href="china-unicom-as4837-as9929-cu-vip-routing.html" class="text-cyan-400 hover:underline">联通 AS4837 与 AS9929 回程对比 &rarr;</a>
+                            <a href="mtr-traceroute-mpls-icmp-rate-limit-misreading.html" class="text-cyan-400 hover:underline">MTR 与 Traceroute 跳点误读排查 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海网络避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

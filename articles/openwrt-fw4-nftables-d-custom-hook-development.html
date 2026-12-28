@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OpenWrt firewall4 自定义规则开发指南：在 /etc/nftables.d/ 下编写原生 nft 片段注入 table inet fw4 - 航线引航</title>
+    <meta name="description" content="依据 OpenWrt 官方 fw4 规范解析表内钩子注入顺序与 fw4 check 验证，在不修改系统模板的条件下安全实现自定义 mark 与透明转发。">
+    <meta name="keywords" content="OpenWrt fw4,firewall4,table inet fw4,/etc/nftables.d/,fw4 check,fw4 print,nftables 透明代理,chain-pre,chain-post">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/openwrt-fw4-nftables-d-custom-hook-development">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="OpenWrt firewall4 自定义规则开发指南：在 /etc/nftables.d/ 下编写原生 nft 片段注入 table inet fw4 - 航线引航">
+    <meta property="og:description" content="依据 OpenWrt 官方 fw4 规范解析表内钩子注入顺序与 fw4 check 验证，在不修改系统模板的条件下安全实现自定义 mark 与透明转发。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/openwrt-fw4-nftables-d-custom-hook-development">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "OpenWrt firewall4 自定义规则开发指南：在 /etc/nftables.d/ 下编写原生 nft 片段注入 table inet fw4",
+      "description": "依据 OpenWrt 官方 fw4 规范解析表内钩子注入顺序与 fw4 check 验证，在不修改系统模板的条件下安全实现自定义 mark 与透明转发。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/openwrt-fw4-nftables-d-custom-hook-development"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 OpenWrt 22.03 及后续版本不建议直接在 /etc/firewall.user 里写规则？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 从 22.03 起全面用基于 nftables 的 firewall4 取代了旧版基于 iptables 的 firewall3。虽然兼容包可翻译部分旧语法，但直接混用 iptables 规则会生成独立表，不仅容易在路由与连接跟踪优先级上和 fw4 发生冲突，还无法在系统升级或重启时享受 fw4 的原子重载与语法校验保护。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "放入 /etc/nftables.d/ 下的 .nft 文件处于哪个作用域中，需要自己写 table inet fw4 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不需要重复声明 table inet fw4。OpenWrt firewall4 在渲染主模板时，默认通过 include 指令将 /etc/nftables.d/ 目录中按字母序排列的 .nft 文件直接嵌入到 table inet fw4 大括号内部。如果自定义片段里再次包裹了 table inet fw4，执行 fw4 check 时会立即报语法嵌套错误。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果我想创建一个独立于 fw4 之外的全新 nftables 表，还能用 fw4 管理吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以通过 UCI 在 /etc/config/firewall 中添加 config include 区块并指定 position 为 ruleset-post 或 table-post，或者直接由代理插件（如 Mihomo 或 sing-box 的 init 脚本）自行维护独立表。但若规则需要复用 fw4 定义的区域接口变量或受 LuCI 防火墙开关联动控制，注入 table inet fw4 内部更为稳妥。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "chain-pre 与 chain-post 两种默认文件前缀有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 官方 fw4 模板在各基础链（如 input、forward、srcnat、dstnat）的开头预置了以 chain-pre 命名的 include 锚点，在链尾预置了以 chain-post 命名的锚点。例如以 10-custom.nft 命名并放在特定前缀目录下或配合 UCI include，可以在连接建立放行前先做标记拦截，或在默认规则匹配后再兜底丢弃。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "编写完 /etc/nftables.d/ 片段后，上线前最标准的验证命令是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "切忌直接暴力重启 firewall 服务导致 SSH 断连。应当先执行 fw4 check 命令对生成的完整 nftables 规则树进行离线干跑语法验证；需要人工审计最终展开后的钩子顺序与接口名称时，再运行 fw4 print 查看完整的标准输出脚本，确认无误后再执行 service firewall reload 热加载。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 fw4 中实现透明代理 TPROXY 为什么一定要使用自定义 inet 链并留意路由表优先级？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "TPROXY 指令在 nftables 中只能在 filter 或 mangle 类型的 prerouting 钩子中使用，且官方 fw4 的默认 mangle_prerouting 链主要服务于 TTL 与 DSCP 调整。开发者可在 /etc/nftables.d/ 中新增一条 priority mangle 的自定义链，配合 meta mark set 给命中流量打标并结合策略路由表交由本机回环处理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么我的 .nft 文件在 fw4 中加了流量卸载或绕过规则却依然被软件流表加速吃掉了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 在启用软件流量卸载或硬件卸载后，会在 fw4 的 forward 链插入 flow offload 规则。一旦连接的首包进入 offloaded 状态，后续数据包将在内核更底层直接快转，完全跳过常规过滤链和代理打标钩子。因此必须在 flow offload 之前对代理目标或特定端口提前 return 或排除卸载。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "直接在 firewall4 系统模板目录下修改官方文件会有什么后果？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "直接修改 /usr/share/firewall4 下的 templates 系统文件是极度危险的反模式。一方面，任何语法笔误都会导致系统防火墙无法启动甚至彻底断网；另一方面，只要执行 opkg 升级 firewall4 软件包或通过 sysupgrade 刷入新版固件，修改过的系统模板会被无条件覆盖，所有定制规则瞬间失效。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在自定义 nft 片段中精准避开内网私有地址和已经打过代理标记的回环流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在自定义链的头部应当定义明确的集合与前置放行规则：先跳过本机回环接口 lo 的数据包，再通过 ct mark 或 meta mark 识别代理内核发出的出站加密包并立即 return，最后用 ip daddr 与 ip6 daddr 集合排除 RFC1918 私有网段及组播保留地址，从根本上杜绝本地透明代理流量死循环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "当系统重启或 WAN 口 PPPoE 重新拨号时，/etc/nftables.d/ 里的规则会自动重刷吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会。只要规则文件位于 /etc/nftables.d/ 并处于合法的 fw4 挂载点下，每次 firewall4 服务响应网络热插拔事件（如 WAN 口获取新 IP、接口重建）执行 reload 时，都会连同官方配置一起重新渲染并原子替换整个 table inet fw4，不需要额外手工编写定时重启脚本。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">fw4 架构开发</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">fw4 扩展 · 167</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：OpenWrt firewall4 / table inet fw4 / nftables.d</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        OpenWrt firewall4 自定义规则开发指南：在 /etc/nftables.d/ 下编写原生 nft 片段注入 table inet fw4
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        依据 OpenWrt 官方 fw4 规范解析表内钩子注入顺序与 fw4 check 验证，在不修改系统模板的条件下安全实现自定义 mark 与透明转发。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：从“暴力拼接 iptables”走向“原生 table inet fw4 声明式注入”</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            自从 OpenWrt 22.03 全面淘汰基于 <code>iptables</code> 的 <code>firewall3</code> 并引入用 <code>ucode</code> 驱动的 <code>firewall4</code>（简称 <code>fw4</code>），系统防火墙的数据平面彻底统一为单表双栈的 <code>table inet fw4</code>。许多旧教程仍习惯在重启脚本里裸敲 <code>iptables -t mangle -A PREROUTING</code> 或直接修改 <code>/usr/share/firewall4/templates/</code> 系统模板，这在升级或接口热重载时极易引发规则丢失甚至断网。掌握 <code>/etc/nftables.d/</code> 与 UCI 挂载规范，才是现代 OpenWrt 网络开发者的正道。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 table inet fw4 渲染模型与 /etc/nftables.d/ 作用域边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            OpenWrt <code>fw4</code> 启动时，会读取 <code>/etc/config/firewall</code> 中的配置，通过 <code>ucode</code> 模板引擎动态生成一份完整的原子 nftables 脚本，并在最后一次性提交给内核执行。该主规则表的核心骨架就是 <code>table inet fw4 { ... }</code>，同时涵盖 IPv4 与 IPv6 流量。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">fw4 主模板中对 /etc/nftables.d/ 的原生包含逻辑</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>table inet fw4 {
+    # 1. 官方生成的 sets（如 zone 接口集合、MAC/IP 黑名单）
+    # 2. 官方生成的 base chains: input / forward / output / srcnat / dstnat / mangle_*
+    # ...
+
+    # 默认自动将 /etc/nftables.d/*.nft 包含在 table inet fw4 作用域末尾！
+    include "/etc/nftables.d/*.nft"
+}</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>禁止重复声明外层表头：</strong>因为 <code>/etc/nftables.d/*.nft</code> 默认处于 <code>table inet fw4 { ... }</code> 的大括号<strong>内部</strong>，你的 <code>.nft</code> 文件里只需要直接编写 <code>chain</code>、<code>set</code> 或 <code>flowtable</code> 定义，千万不要再写 <code>table inet fw4 { ... }</code>。</li>
+                            <li><strong>文件命名决定加载顺序：</strong><code>fw4</code> 按字典序加载 <code>.nft</code> 文件（如 <code>10-custom-sets.nft</code> 先于 <code>20-tproxy-mark.nft</code>）。若后续规则引用了自定义集合，务必用数字前缀控制顺序。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 钩子注入方式对比：独立链、chain-pre 锚点与 UCI Include
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            OpenWrt 官方为 <code>fw4</code> 提供了多种挂接路径。开发者应根据规则的用途（是给已有系统链首尾插队，还是自建完整钩子链），在以下规范位置中选择最恰当的一种：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">注入机制 / 路径位置</th>
+                                        <th class="p-3 font-semibold">生效时机与作用域</th>
+                                        <th class="p-3 font-semibold">典型应用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>/etc/nftables.d/*.nft</code>（默认 table-post）</td>
+                                        <td class="p-3">处于 <code>table inet fw4</code> 内部末尾，可自定义独立 <code>chain</code> 与 Netfilter <code>hook</code></td>
+                                        <td class="p-3">透明代理打标（mangle prerouting）、TPROXY 转发、本地 DNS 劫持链</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>chain-pre / chain-post</code>（via UCI include）</td>
+                                        <td class="p-3">精确插入系统既有链（如 <code>input</code>、<code>forward</code>、<code>srcnat</code>）的头部或尾部</td>
+                                        <td class="p-3">在官方默认拒绝规则前提前放行特定端口，或在 <code>forward</code> 卸载前做排除</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>ruleset-post</code>（via UCI include）</td>
+                                        <td class="p-3">处于 <code>table inet fw4</code> 外部的顶级域，允许声明独立的新 <code>table</code></td>
+                                        <td class="p-3">需要与 <code>fw4</code> 生命周期联动但又完全隔离命名空间的自定义策略表</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">通过 /etc/config/firewall 注册 chain-pre 锚点片段示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 在 /etc/config/firewall 中声明按需插入 forward 链头部
+config include
+    option enabled '1'
+    option type 'nftables'
+    option path '/etc/nftables.d/bypass-offload.nft'
+    option position 'chain-pre'
+    option chain 'forward'</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 实战开发：安全实现自定义 fwmark 标记与透明代理转发链
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 <code>table inet fw4</code> 内部开发透明代理（TPROXY）或分流策略路由规则时，最核心的原则是<strong>先排除本地回环与保留地址，再精准匹配未打标的出站代理流量</strong>。下面展示一份可直接放入 <code>/etc/nftables.d/20-proxy-tproxy.nft</code> 的原生片段：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">/etc/nftables.d/20-proxy-tproxy.nft（table inet fw4 内部注入）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>set bypass_v4 {
+    type ipv4_addr
+    flags interval
+    elements = {
+        0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+        169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4
+    }
+}
+
+chain custom_tproxy_pre {
+    type filter hook prerouting priority mangle - 5; policy accept;
+
+    # 放行本机回环与保留内网段
+    iifname "lo" return
+    ip daddr @bypass_v4 return
+
+    # 放行已建立的出站代理自身标记（假设代理内核设置 fwmark 0xff）
+    meta mark 0xff return
+
+    # 将指定局域网接口的 TCP/UDP 流量打标并透明送往本机 7893 端口
+    iifname "br-lan" meta l4proto { tcp, udp } meta mark set 0x1 tproxy ip to 127.0.0.1:7893 accept
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意观察钩子优先级设定：<code>priority mangle - 5</code>（数值为 -155）使其先于系统默认 <code>mangle_prerouting</code>（-150）运行，又晚于连接跟踪初始化（conntrack -200），保证 <code>meta mark</code> 与 <code>tproxy</code> 均能正确关联内核状态机。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 零停机上线前校验：使用 fw4 check 与 fw4 print 排错
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            直接修改防火墙配置后立即执行重启是非常危险的运维习惯——一旦自定义片段出现拼写错误或引用了不存在的接口名，可能导致整张 <code>table inet fw4</code> 载入失败，甚至锁死 LAN/SSH 管理入口。OpenWrt 官方内置了完善的静态检验和预览工具链：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">OpenWrt firewall4 官方校验与审计工作流</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 第一步：干跑验证完整规则集（调用 nft -c -f 检查语法而不改变内核当前生效状态）
+root@OpenWrt:~# fw4 check
+
+# 第二步：打印渲染展开后的完整 nftables 脚本，人工核对注入位置与优先顺序
+root@OpenWrt:~# fw4 print | grep -A 20 "custom_tproxy_pre"
+
+# 第三步：仅当 fw4 check 返回退出码 0 后，执行热重载
+root@OpenWrt:~# service firewall reload
+
+# 第四步：查看内核中真实生效的表与包计数器（确认流量命中率）
+root@OpenWrt:~# nft list chain inet fw4 custom_tproxy_pre</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 常见深坑排查：Flow Offload 抢跑、DNS 劫持顺序与双栈陷阱
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">故障现象</th>
+                                        <th class="p-3 font-semibold">底层原因剖析</th>
+                                        <th class="p-3 font-semibold">标准修复对策</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">首包命中代理，后续流量突然绕过直连</td>
+                                        <td class="p-3">LuCI 开启了 Software/Hardware Flow Offloading，建立连接后直接由 <code>flowtable</code> 快转跳过代理链</td>
+                                        <td class="p-3">在 <code>forward</code> 链的 <code>chain-pre</code> 阶段对代理特征或需要接管的接口提前 <code>return</code>，或关闭卸载</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>tproxy ip to</code> 在 IPv6 流量上报错退出</td>
+                                        <td class="p-3"><code>table inet fw4</code> 同时处理 IPv4 与 IPv6，未加协议族限定时 <code>tproxy ip to</code> 无法匹配 v6 报文</td>
+                                        <td class="p-3">明确拆分为 <code>meta nfproto ipv4 tproxy ip to ...</code> 与 <code>meta nfproto ipv6 tproxy ip6 to ...</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>fw4 check</code> 提示无法解析 <code>@set</code></td>
+                                        <td class="p-3">引用了其他文件定义的具名集合，但文件字母序靠后尚未渲染</td>
+                                        <td class="p-3">使用两位数字前缀统一规划依赖顺序（如 <code>05-sets.nft</code>、<code>20-hooks.nft</code>）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            牢记一条铁律：永远不要去编辑 <code>/usr/share/firewall4/templates/</code> 下的出厂系统文件。所有业务定制均应收敛在 <code>/etc/nftables.d/</code> 与 <code>/etc/config/firewall</code> 中，才能让系统在版本迭代和 <code>sysupgrade</code> 保留配置升级后依旧稳如磐石。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 OpenWrt firewall4 开发常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 OpenWrt 22.03 及后续版本不建议直接在 /etc/firewall.user 里写规则？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 从 22.03 起全面用基于 nftables 的 firewall4 取代了旧版基于 iptables 的 firewall3。虽然兼容包可翻译部分旧语法，但直接混用 iptables 规则会生成独立表，不仅容易在路由与连接跟踪优先级上和 fw4 发生冲突，还无法在系统升级或重启时享受 fw4 的原子重载与语法校验保护。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：放入 /etc/nftables.d/ 下的 .nft 文件处于哪个作用域中，需要自己写 table inet fw4 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不需要重复声明 table inet fw4。OpenWrt firewall4 在渲染主模板时，默认通过 include 指令将 /etc/nftables.d/ 目录中按字母序排列的 .nft 文件直接嵌入到 table inet fw4 大括号内部。如果自定义片段里再次包裹了 table inet fw4，执行 fw4 check 时会立即报语法嵌套错误。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如果我想创建一个独立于 fw4 之外的全新 nftables 表，还能用 fw4 管理吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以通过 UCI 在 /etc/config/firewall 中添加 config include 区块并指定 position 为 ruleset-post 或 table-post，或者直接由代理插件（如 Mihomo 或 sing-box 的 init 脚本）自行维护独立表。但若规则需要复用 fw4 定义的区域接口变量或受 LuCI 防火墙开关联动控制，注入 table inet fw4 内部更为稳妥。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：chain-pre 与 chain-post 两种默认文件前缀有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 官方 fw4 模板在各基础链（如 input、forward、srcnat、dstnat）的开头预置了以 chain-pre 命名的 include 锚点，在链尾预置了以 chain-post 命名的锚点。例如以 10-custom.nft 命名并放在特定前缀目录下或配合 UCI include，可以在连接建立放行前先做标记拦截，或在默认规则匹配后再兜底丢弃。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：编写完 /etc/nftables.d/ 片段后，上线前最标准的验证命令是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">切忌直接暴力重启 firewall 服务导致 SSH 断连。应当先执行 fw4 check 命令对生成的完整 nftables 规则树进行离线干跑语法验证；需要人工审计最终展开后的钩子顺序与接口名称时，再运行 fw4 print 查看完整的标准输出脚本，确认无误后再执行 service firewall reload 热加载。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在 fw4 中实现透明代理 TPROXY 为什么一定要使用自定义 inet 链并留意路由表优先级？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">TPROXY 指令在 nftables 中只能在 filter 或 mangle 类型的 prerouting 钩子中使用，且官方 fw4 的默认 mangle_prerouting 链主要服务于 TTL 与 DSCP 调整。开发者可在 /etc/nftables.d/ 中新增一条 priority mangle 的自定义链，配合 meta mark set 给命中流量打标并结合策略路由表交由本机回环处理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么我的 .nft 文件在 fw4 中加了流量卸载或绕过规则却依然被软件流表加速吃掉了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 在启用软件流量卸载或硬件卸载后，会在 fw4 的 forward 链插入 flow offload 规则。一旦连接的首包进入 offloaded 状态，后续数据包将在内核更底层直接快转，完全跳过常规过滤链和代理打标钩子。因此必须在 flow offload 之前对代理目标或特定端口提前 return 或排除卸载。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：直接在 firewall4 系统模板目录下修改官方文件会有什么后果？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">直接修改 /usr/share/firewall4 下的 templates 系统文件是极度危险的反模式。一方面，任何语法笔误都会导致系统防火墙无法启动甚至彻底断网；另一方面，只要执行 opkg 升级 firewall4 软件包或通过 sysupgrade 刷入新版固件，修改过的系统模板会被无条件覆盖，所有定制规则瞬间失效。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如何在自定义 nft 片段中精准避开内网私有地址和已经打过代理标记的回环流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在自定义链的头部应当定义明确的集合与前置放行规则：先跳过本机回环接口 lo 的数据包，再通过 ct mark 或 meta mark 识别代理内核发出的出站加密包并立即 return，最后用 ip daddr 与 ip6 daddr 集合排除 RFC1918 私有网段及组播保留地址，从根本上杜绝本地透明代理流量死循环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：当系统重启或 WAN 口 PPPoE 重新拨号时，/etc/nftables.d/ 里的规则会自动重刷吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会。只要规则文件位于 /etc/nftables.d/ 并处于合法的 fw4 挂载点下，每次 firewall4 服务响应网络热插拔事件（如 WAN 口获取新 IP、接口重建）执行 reload 时，都会连同官方配置一起重新渲染并原子替换整个 table inet fw4，不需要额外手工编写定时重启脚本。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">nftables 透明代理流量劫持全景 &rarr;</a>
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY 与 TUN 模式对比 &rarr;</a>
+                            <a href="router-hardware-offload-hwnat-ppe-nss-conflicts.html" class="text-cyan-400 hover:underline">硬件加速 HWNAT 与 TPROXY 冲突解析 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">软硬路由出海部署避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>使用 curl -w 格式模板逐毫秒定位代理慢因：拆解 DNS、TCP 建连、TLS 握手与 TTFB 首字节延时占比 - 航线引航</title>
+    <meta name="description" content="给出开箱即用的 curl time_metrics 格式脚本，通过真实对比直连与经过本地 SOCKS5 节点后的各阶段耗时，揪出究竟卡在 DNS 还是远端落地。">
+    <meta name="keywords" content="curl -w,time_namelookup,time_connect,time_appconnect,time_starttransfer,TTFB 排查,SOCKS5 延迟诊断">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/curl-timing-metrics-dns-tls-ttfb-diagnosis">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="使用 curl -w 格式模板逐毫秒定位代理慢因：拆解 DNS、TCP 建连、TLS 握手与 TTFB 首字节延时占比 - 航线引航">
+    <meta property="og:description" content="给出开箱即用的 curl time_metrics 格式脚本，通过真实对比直连与经过本地 SOCKS5 节点后的各阶段耗时，揪出究竟卡在 DNS 还是远端落地。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/curl-timing-metrics-dns-tls-ttfb-diagnosis">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "使用 curl -w 格式模板逐毫秒定位代理慢因：拆解 DNS、TCP 建连、TLS 握手与 TTFB 首字节延时占比",
+      "description": "给出开箱即用的 curl time_metrics 格式脚本，通过真实对比直连与经过本地 SOCKS5 节点后的各阶段耗时，揪出究竟卡在 DNS 还是远端落地。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/curl-timing-metrics-dns-tls-ttfb-diagnosis"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "curl -w 输出的各个时间指标是分段耗时还是从零开始的累计耗时？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了 time_redirect 之外，time_namelookup、time_connect、time_appconnect、time_pretransfer、time_starttransfer 与 time_total 全部是从请求发起瞬间开始计算的累计秒数。要获得某一个独立阶段的真实耗时，必须用后一项减去前一项，例如纯 TLS 握手耗时等于 time_appconnect 减去 time_connect。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么经过本地代理测试时，time_connect 只有 1 毫秒，网页打开却依然很慢？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为客户端本地调用 SOCKS5 或 HTTP 代理时，TCP 三次握手只是连上了本机 127.0.0.1 的代理端口，所以 time_connect 极短。真正跨海建立代理隧道以及由落地机向目标网站发起连接、执行远端 DNS 解析的时间，全部被延迟计入了后面的 time_appconnect 与 time_starttransfer 之中。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 curl 测试代理时，socks5:// 与 socks5h:// 两种前缀对耗时统计有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "socks5:// 会先在本地系统发起 DNS 查询，再把解析出的 IP 发给代理服务器，因此本地网络污染或慢解析会直接推高 time_namelookup；而 socks5h:// 会把域名原样交给代理节点在远端解析，本地 time_namelookup 几乎为零，更贴近现代浏览器与代理客户端的真实行为。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "curl -w 中的 time_starttransfer 是否就是常说的 TTFB（首字节时间）？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "是的，工程排障中通常把 time_starttransfer 视作包含建连在内的端到端 TTFB。若想单纯衡量远端服务器处理请求加上链路的往返响应速度，排除本地 DNS 和 TLS 握手开销，应该用 time_starttransfer 减去 time_pretransfer，这才是纯应用层等待首字节的时间。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何确认是目标网站服务端渲染慢，还是代理节点到落地机之间存在丢包重传？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对比 time_appconnect 与 time_starttransfer 的差值，同时连续执行五次测试观察波动幅度。如果 TLS 握手耗时每次都剧烈抖动（例如 200 毫秒跳到 1800 毫秒），说明链路存在丢包或队列拥塞；如果握手耗时稳定且极快，只有最后首字节等待固定偏高，则多为目标站服务端计算耗时或触发了人机风控。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Windows PowerShell 中直接复制 Linux 的 curl -w 命令经常报错？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Windows PowerShell 内置了一个指向 Invoke-WebRequest 的别名叫 curl，不支持 -w 参数；此外花括号与双引号在批处理和 PowerShell 中的转义规则也与 Bash 不同。在 Windows 下排障必须显式调用 curl.exe，并优先把格式模板保存为独立文本文件后通过 @format.txt 方式引入。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么测试 HTTPS 站点时 time_appconnect 显示为 0.000000？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常意味着请求在完成 TLS 握手之前就因为连接被重置或超时而失败了，或者请求被重定向到了纯 HTTP 地址，又或者本地使用的极老旧版本 curl 尚未实现该字段。排查时应同时输出 http_code 与 exitcode，配合 -v 参数查看握手究竟在哪一步中断。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "测试节点速度时，为什么不推荐仅用一次 curl 测出的数值下结论？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "首次请求属于冷启动：本地可能没有 DNS 缓存，代理核心可能尚未建立到中转入口的长连接复用池，TLS 会话复用（Session Resumption）也未生效。建议连续运行三到五次，分别记录首次冷握手耗时与后续热连接稳定耗时，才能准确区分建连瓶颈与持续吞吐问题。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "curl 7.70 及以上版本提供的 %{json} 输出有什么实战价值？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在命令行追加 -w %{json} 后，curl 会直接吐出一行结构化 JSON，把全部计时指标、响应码、远端 IP、SSL 验证结果与下载速率打包输出，无需手动编写复杂的换行模板。把结果管道送给 jq 工具即可快速做批量多节点延迟对比与自动化巡检。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "用 curl 测出代理握手耗时正常，但浏览器打开同一网页依然转圈卡顿是怎么回事？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "单次 curl 只拉取了主文档 HTML，而现代网页往往同时向十几个第三方静态资源域名、API 接口或广告脚本发起并发请求。主域名快不代表第三方 CDN 域名分流正确，也不排除浏览器开启了 HTTP/3 QUIC 导致部分节点 UDP 转发异常，需配合浏览器开发者工具的网络瀑布图进一步排查。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">实操排障指南</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">耗时剖析 · 175</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心工具：curl --write-out / SOCKS5h / TTFB</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        使用 curl -w 格式模板逐毫秒定位代理慢因：拆解 DNS、TCP 建连、TLS 握手与 TTFB 首字节延时占比
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        给出开箱即用的 curl time_metrics 格式脚本，通过真实对比直连与经过本地 SOCKS5 节点后的各阶段耗时，揪出究竟卡在 DNS 还是远端落地。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么 Ping 值 35ms 的节点，打开网页却要转圈 2 秒？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            日常排查跨境网络卡顿时，很多人习惯先看客户端面板上的 URL-Test 延迟或直接执行 ICMP Ping。然而，单次网页加载由 DNS 解析、TCP 建连、代理隧道协商、TLS 加密握手以及目标服务器生成首字节（TTFB）五个串联阶段构成。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            只要其中任何一环存在阻塞——例如本地 DNS 被劫持超时、代理服务器远端解析慢、或者 TLS 握手阶段遭遇丢包重传——整体体感就会瞬间跌入慢车道。借助系统自带的 <code>curl -w</code>（<code>--write-out</code>）计时模板，我们可以在一秒内把整条请求链路解剖到毫秒级。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 厘清 curl 累计计时模型：切忌把累计值当分段耗时
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            初学者看 <code>curl -w</code> 输出最常犯的错误，是直接把 <code>time_appconnect</code> 当作 TLS 握手耗时。根据 libcurl 官方文档定义，除了 <code>time_redirect</code> 外，所有 <code>time_*</code> 变量都是<strong>从请求起始点（T=0）累计至今的总秒数</strong>。因此，各个独立网络阶段的净耗时必须做减法：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">curl 指标变量</th>
+                                        <th class="p-3 font-semibold">官方含义（累计值）</th>
+                                        <th class="p-3 font-semibold">对应独立阶段净耗时公式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_namelookup</td>
+                                        <td class="p-3">域名解析完成时刻</td>
+                                        <td class="p-3">纯 DNS 解析耗时 = <code>time_namelookup</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_connect</td>
+                                        <td class="p-3">TCP 三次握手完成时刻（直连目标或连接代理端口）</td>
+                                        <td class="p-3">纯 TCP 建连耗时 = <code>time_connect - time_namelookup</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_appconnect</td>
+                                        <td class="p-3">TLS / SSL 握手完成时刻</td>
+                                        <td class="p-3">纯 TLS 握手（含代理协商）= <code>time_appconnect - time_connect</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_pretransfer</td>
+                                        <td class="p-3">准备发送应用层 HTTP 请求前</td>
+                                        <td class="p-3">发送准备排队开销 = <code>time_pretransfer - time_appconnect</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_starttransfer</td>
+                                        <td class="p-3">收到目标服务器第一个响应字节（总 TTFB）</td>
+                                        <td class="p-3">远端处理 + RTT = <code>time_starttransfer - time_pretransfer</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">time_total</td>
+                                        <td class="p-3">整个响应体接收完毕时刻</td>
+                                        <td class="p-3">正文传输耗时 = <code>time_total - time_starttransfer</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 开箱即用的 curl-timing.txt 格式模板与跨平台调用
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了避免在 Bash、Zsh 与 Windows PowerShell 之间反复处理引号和换行转义，工程上最佳实践是把格式串写入固定文件 <code>curl-timing.txt</code>，再配合 <code>-w @curl-timing.txt</code> 调用。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. 创建计时模板文件 curl-timing.txt</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>\n--- 链路耗时拆解 ---
+HTTP 状态码:    %{http_code} (HTTP/%{http_version})
+远端连接地址:   %{remote_ip}:%{remote_port}
+TLS 校验结果:   %{ssl_verify_result} (0 为通过)
+---------------------------------
+1. DNS 解析:    %{time_namelookup} s
+2. TCP 建连:    %{time_connect} s (累计)
+3. TLS 握手:    %{time_appconnect} s (累计)
+4. 准备传输:    %{time_pretransfer} s (累计)
+5. TTFB 首字节: %{time_starttransfer} s (累计)
+6. 总耗时:      %{time_total} s
+下行平均速率:   %{speed_download} B/s
+---------------------------------\n</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">2. 直连 vs 走本地 SOCKS5 代理对比测试（Linux / macOS / Windows curl.exe）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 直连基准（跳过系统环境变量代理，避免误测）
+curl.exe -s -o NUL --noproxy "*" -w "@curl-timing.txt" https://api.github.com/zen
+
+# 经由本地 Clash/Mihomo/sing-box SOCKS5 端口（使用 socks5h 让代理端解析 DNS）
+curl.exe -s -o NUL -x socks5h://127.0.0.1:7890 -w "@curl-timing.txt" https://api.github.com/zen
+
+# curl 7.70+ 快捷 JSON 单行导出（适合配合 jq 批量统计）
+curl -s -o /dev/null -x socks5h://127.0.0.1:7890 -w "%{json}\n" https://www.google.com/generate_204</code></pre>
+                        </div>
+                        <p class="text-xs text-slate-400">
+                            注：Linux 与 macOS 下把 <code>curl.exe</code> 替换为 <code>curl</code>，把空设备 <code>NUL</code> 替换为 <code>/dev/null</code> 即可。使用 Windows PowerShell 时切记不要省略 <code>.exe</code> 后缀，否则会调用到内置别名 <code>Invoke-WebRequest</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 代理场景下的指标“时空偏移”：为什么 time_connect 只有 1ms？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你加上 <code>-x socks5h://127.0.0.1:7890</code> 后，各阶段的计时边界会发生本质变化，如果套用直连思维去读数字，就会得出完全错误的结论：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>time_namelookup</code> 趋近于 0.0001s：</strong>因为 <code>socks5h://</code> 指示 curl 把域名字符串直接封装在 SOCKS5 握手中发给本地代理核心，本地根本不查 DNS，远端落地机执行 DNS 解析的时间会隐含在后面的 <code>time_appconnect</code> 之前。</li>
+                            <li><strong><code>time_connect</code> 只有 0.0005s–0.002s：</strong>这仅仅是 curl 连上本机 <code>127.0.0.1:7890</code> 的回环接口耗时，完全不代表跨境隧道已建立。若测试时不小心写了 <code>socks5://</code>（少了一个 <code>h</code>），curl 会先走本地系统 DNS 再把 IP 交给代理，此时 <code>time_namelookup</code> 暴涨就能直接暴露本地 DNS 污染或上游阻塞。</li>
+                            <li><strong>真正的跨海建连与远端握手都在 <code>time_appconnect - time_connect</code>：</strong>代理客户端收到目标地址后，才向中转入口发起握手、经落地机向目标站建连并透传 ClientHello。因此这段差值囊括了<strong>“本地到代理服务器 + 落地机远端 DNS + 落地机到目标站 TCP + 端到端 TLS 1.3 握手”</strong>的叠加耗时。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 实战归因矩阵：四组典型异常波形定位病灶
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            通过连续执行 3 次热身与正式测试，将直连与代理输出的数据代入下表，即可精准定位究竟是 DNS 拖累、中转拥塞还是目标站反爬限流：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">实测耗时异常特征</th>
+                                        <th class="p-3 font-semibold">根因定位</th>
+                                        <th class="p-3 font-semibold">对应排查与优化动作</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">直连或 <code>socks5://</code> 下<br><code>time_namelookup &gt; 0.500s</code></td>
+                                        <td class="p-3">本地系统 DNS 超时、ISP 53 端口丢包或回落到了不可达的 IPv6 DNS</td>
+                                        <td class="p-3">切换客户端为 Fake-IP 或强制代理分流解析，检查 DoH Bootstrap 地址连通性</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>time_appconnect</code> 波动极大<br>（如 0.18s 跳到 1.45s）</td>
+                                        <td class="p-3">中转入口或落地跨海段晚高峰丢包，TLS 握手报文触发 TCP RTO 重传</td>
+                                        <td class="p-3">使用同区域其他入口节点对比，或用 <code>openssl s_client</code> 核验握手阶段卡顿</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">握手仅 0.15s，但<br><code>starttransfer - pretransfer &gt; 1.2s</code></td>
+                                        <td class="p-3">链路本身通畅，慢在目标网站后端接口计算或落地 IP 触发 WAF 质询延时</td>
+                                        <td class="p-3">更换更干净的家宽/ISP 落地节点，观察 HTTP 状态码是否为 403/429/503</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">首字节正常，但<br><code>total - starttransfer</code> 极长</td>
+                                        <td class="p-3">代理协议拥塞控制或出口限速导致大文件吞吐带宽塌陷</td>
+                                        <td class="p-3">改拉取 10MB 测试文件观察 <code>speed_download</code>，排查 BBR 与 MTU 分片问题</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 冷热连接分离与自动化基准采集脚本
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在评估一条新线路或机场节点时，单次执行往往因为包含冷启动（未建立核心连接复用池、远端未命中 DNS 缓存）而偏差较大。以下单行循环脚本可以连续打印 5 次纯分段耗时（毫秒级），帮你把“首包冷握手”和“热连接稳态”清楚剥离：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Bash 5 次连续采样脚本（输出分段耗时，识别抖动与缓存效应）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>for i in 1 2 3 4 5; do
+  curl -s -o /dev/null -x socks5h://127.0.0.1:7890 \
+    -w "Run $i | code=%{http_code} dns=%{time_namelookup} conn=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total}\n" \
+    "https://claude.ai/login"
+done</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果第 1 次 <code>tls=0.82s</code>，而第 2 到第 5 次稳定回落到 <code>tls=0.22s</code>，说明落地机此前对目标站尚无 DNS 缓存，且代理客户端已成功触发了节点预热与 TLS 会话恢复；反之若 5 次结果随机飙升至 <code>1.5s</code> 以上，就应立即排查中转链路质量或更换承载协议。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 curl 耗时诊断常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：curl -w 输出的各个时间指标是分段耗时还是从零开始的累计耗时？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了 time_redirect 之外，time_namelookup、time_connect、time_appconnect、time_pretransfer、time_starttransfer 与 time_total 全部是从请求发起瞬间开始计算的累计秒数。要获得某一个独立阶段的真实耗时，必须用后一项减去前一项，例如纯 TLS 握手耗时等于 time_appconnect 减去 time_connect。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么经过本地代理测试时，time_connect 只有 1 毫秒，网页打开却依然很慢？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为客户端本地调用 SOCKS5 或 HTTP 代理时，TCP 三次握手只是连上了本机 127.0.0.1 的代理端口，所以 time_connect 极短。真正跨海建立代理隧道以及由落地机向目标网站发起连接、执行远端 DNS 解析的时间，全部被延迟计入了后面的 time_appconnect 与 time_starttransfer 之中。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：使用 curl 测试代理时，socks5:// 与 socks5h:// 两种前缀对耗时统计有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">socks5:// 会先在本地系统发起 DNS 查询，再把解析出的 IP 发给代理服务器，因此本地网络污染或慢解析会直接推高 time_namelookup；而 socks5h:// 会把域名原样交给代理节点在远端解析，本地 time_namelookup 几乎为零，更贴近现代浏览器与代理客户端的真实行为。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：curl -w 中的 time_starttransfer 是否就是常说的 TTFB（首字节时间）？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">是的，工程排障中通常把 time_starttransfer 视作包含建连在内的端到端 TTFB。若想单纯衡量远端服务器处理请求加上链路的往返响应速度，排除本地 DNS 和 TLS 握手开销，应该用 time_starttransfer 减去 time_pretransfer，这才是纯应用层等待首字节的时间。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如何确认是目标网站服务端渲染慢，还是代理节点到落地机之间存在丢包重传？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对比 time_appconnect 与 time_starttransfer 的差值，同时连续执行五次测试观察波动幅度。如果 TLS 握手耗时每次都剧烈抖动（例如 200 毫秒跳到 1800 毫秒），说明链路存在丢包或队列拥塞；如果握手耗时稳定且极快，只有最后首字节等待固定偏高，则多为目标站服务端计算耗时或触发了人机风控。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在 Windows PowerShell 中直接复制 Linux 的 curl -w 命令经常报错？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Windows PowerShell 内置了一个指向 Invoke-WebRequest 的别名叫 curl，不支持 -w 参数；此外花括号与双引号在批处理和 PowerShell 中的转义规则也与 Bash 不同。在 Windows 下排障必须显式调用 curl.exe，并优先把格式模板保存为独立文本文件后通过 @format.txt 方式引入。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么测试 HTTPS 站点时 time_appconnect 显示为 0.000000？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常意味着请求在完成 TLS 握手之前就因为连接被重置或超时而失败了，或者请求被重定向到了纯 HTTP 地址，又或者本地使用的极老旧版本 curl 尚未实现该字段。排查时应同时输出 http_code 与 exitcode，配合 -v 参数查看握手究竟在哪一步中断。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：测试节点速度时，为什么不推荐仅用一次 curl 测出的数值下结论？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">首次请求属于冷启动：本地可能没有 DNS 缓存，代理核心可能尚未建立到中转入口的长连接复用池，TLS 会话复用（Session Resumption）也未生效。建议连续运行三到五次，分别记录首次冷握手耗时与后续热连接稳定耗时，才能准确区分建连瓶颈与持续吞吐问题。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：curl 7.70 及以上版本提供的 %{json} 输出有什么实战价值？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在命令行追加 -w %{json} 后，curl 会直接吐出一行结构化 JSON，把全部计时指标、响应码、远端 IP、SSL 验证结果与下载速率打包输出，无需手动编写复杂的换行模板。把结果管道送给 jq 工具即可快速做批量多节点延迟对比与自动化巡检。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：用 curl 测出代理握手耗时正常，但浏览器打开同一网页依然转圈卡顿是怎么回事？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">单次 curl 只拉取了主文档 HTML，而现代网页往往同时向十几个第三方静态资源域名、API 接口或广告脚本发起并发请求。主域名快不代表第三方 CDN 域名分流正确，也不排除浏览器开启了 HTTP/3 QUIC 导致部分节点 UDP 转发异常，需配合浏览器开发者工具的网络瀑布图进一步排查。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="openssl-sclient-alpn-tls13-cipher-verification.html" class="text-cyan-400 hover:underline">TLS 握手审计：openssl s_client 实战探测 &rarr;</a>
+                            <a href="proxy-latency-testing-url-test-tcp-ping-flaws.html" class="text-cyan-400 hover:underline">TCP Ping 与 URL-Test 测速局限分析 &rarr;</a>
+                            <a href="proxy-troubleshooting-systematic-checklist-2027.html" class="text-cyan-400 hover:underline">系统化代理排障清单 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海网络配置避坑总览 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

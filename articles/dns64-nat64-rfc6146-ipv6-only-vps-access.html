@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>纯 IPv6 环境访问 IPv4 资源工程：DNS64（RFC 6147）与 NAT64（RFC 6146）前缀合成及代理单栈适配 - 航线引航</title>
+    <meta name="description" content="阐述 64:ff9b::/96 合成地址如何让纯 IPv6 VPS 落地机或蜂窝网络正常回源访问 GitHub/IPv4 网站，及节点禁用仅 IPv4 解析配置。">
+    <meta name="keywords" content="DNS64 RFC 6147,NAT64 RFC 6146,64:ff9b::/96,纯 IPv6 VPS,单栈代理配置,PREF64,CLAT">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/dns64-nat64-rfc6146-ipv6-only-vps-access">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="纯 IPv6 环境访问 IPv4 资源工程：DNS64（RFC 6147）与 NAT64（RFC 6146）前缀合成及代理单栈适配 - 航线引航">
+    <meta property="og:description" content="阐述 64:ff9b::/96 合成地址如何让纯 IPv6 VPS 落地机或蜂窝网络正常回源访问 GitHub/IPv4 网站，及节点禁用仅 IPv4 解析配置。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/dns64-nat64-rfc6146-ipv6-only-vps-access">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "纯 IPv6 环境访问 IPv4 资源工程：DNS64（RFC 6147）与 NAT64（RFC 6146）前缀合成及代理单栈适配",
+      "description": "阐述 64:ff9b::/96 合成地址如何让纯 IPv6 VPS 落地机或蜂窝网络正常回源访问 GitHub/IPv4 网站，及节点禁用仅 IPv4 解析配置。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/dns64-nat64-rfc6146-ipv6-only-vps-access"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "什么是 64:ff9b::/96 著名 NAT64 前缀，为什么它能表示任何 IPv4 地址？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 RFC 6052 规范，64:ff9b::/96 占用 IPv6 地址的前 96 个比特，刚好剩下末尾 32 个比特。DNS64 服务器将目标域名的 32 位 IPv4 地址直接嵌入最后 32 位，即可在纯 IPv6 路由表中唯一映射出任意公网 IPv4 地址，并把报文路由至 NAT64 网关完成协议头转换。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "DNS64（RFC 6147）在什么情况下才会触发合成 AAAA 记录？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当纯 IPv6 终端向 DNS64 解析器发起 AAAA 查询时，解析器首先检查权威域是否存在原生的真实 AAAA 记录。只有在目标域名不存在 AAAA 记录（即纯 IPv4 站点，如 GitHub）时，DNS64 才会回退查询 A 记录，并将返回的 IPv4 地址与 NAT64 前缀合成为伪造的 AAAA 记录。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在纯 IPv6 VPS 落地机上必须禁止代理核心配置 ipv4_only 解析策略？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "纯 IPv6 VPS 网卡没有默认 IPv4 路由（即缺少 0.0.0.0/0 网关）。如果在 sing-box 或 Xray 服务端出站里强制设置 ipv4_only 策略，程序向系统索取 A 记录后尝试建立 IPv4 TCP 套接字，系统内核会立刻报 network is unreachable 错误，导致 GitHub 等纯 IPv4 网站彻底打不开。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "纯 IPv6 VPS 上遇到部分客户端直接传裸 IPv4 字面量（如 1.1.1.1）该如何通过 NAT64 出网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "由于裸 IPv4 目标不经过 DNS 查询，DNS64 无法拦截合成。此时需要在本机启用 464XLAT 的 CLAT 客户端守护进程（如 tayga 或 clatd），或在代理软件服务端启用本地地址前缀转换，将出站目标的 32 位 IPv4 字面量自动拼接到 64:ff9b::/96 后再发起 IPv6 连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 DNS64 合成记录后，本地严格 DNSSEC 校验为什么往往会失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 DNS64 返回的 AAAA 记录是由递归服务器在中间临时合成的，权威域名管理员从未对这个合成的 IPv6 地址签发过 RRSIG。若本机存根解析器开启了强制 DNSSEC 校验，它会判定这条没有有效签名的 AAAA 应答属于伪造攻击并丢弃，此时通常需由 DNS64 服务器验证源 A 记录后替代完成信任委托。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在公共网络或 VPS 上使用第三方免费公共 NAT64 网关有哪些性能与安全隐患？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "公共 NAT64 网关本质上承担了你全部 IPv4 出站流量的转发节点角色。如果公共网关位于高延迟的欧洲地区而你的 VPS 在东京或新加坡，访问 GitHub 会出现跨洲绕路导致速度暴跌；同时公共出口 IP 常被大量用户共享，极易触发 Cloudflare 验证码或流媒体封锁。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "蜂窝移动网络（5G/LTE）里的 IPv6-only 接入为什么不用装代理也能打开纯 IPv4 App？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代 iOS 和 Android 系统在蜂窝单栈环境下内置了 464XLAT（RFC 6877）与 PREF64 发现机制。基站通过路由器通告（RA）或 DNS64 下发运营商专用的 NAT64 前缀，手机内部 CLAT 模块自动接管老旧 App 的 IPv4 套接字并转译为 IPv6 报文发出，再由运营商核心网 NAT64 还原。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果纯 IPv6 VPS 同时配置了 Cloudflare WARP 虚拟网卡，还需要 DNS64 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不需要强依赖公共 NAT64。通过 WireGuard 接入 Cloudflare WARP 后，本机会获得一个隧道内的虚拟 IPv4 地址（如 172.16.0.2）并经由 IPv6 Endpoint 封装传输，从而使无公网 IPv4 的 VPS 具备稳定的双栈出站能力，往往比公共 NAT64 延时更低且可控。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 DNS64 访问固定绑定在某私有 IPv4 的内网服务会遇到什么问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 RFC 6052 和 RFC 6146 安全性要求，著名公共前缀 64:ff9b::/96 严禁映射 RFC 1918 私有地址或回环保留地址（如 10.0.0.0/8 或 192.168.0.0/16）。如果企业内网需要跨越纯 IPv6 链路访问私有 IPv4 段，必须申请并配置独立的本地专用 NAT64 前缀。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何快速检验一台刚开通的纯 IPv6 VPS 是否已经正确配置了 DNS64 与 NAT64 连通性？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "只需在终端执行两条命令：先用 dig 查询纯 IPv4 域名（如 github.com）的 AAAA 记录，确认返回了以 64:ff9b:: 开头的合成地址；接着直接对该合成地址执行 curl -6 或 ping6 测试，如果能收到 HTTP 响应头，说明 DNS64 与路由级 NAT64 网关均已打通。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">网络拓扑与协议架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">NAT64 架构 · 172</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 6146 / RFC 6147 / RFC 6052</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        纯 IPv6 环境访问 IPv4 资源工程：DNS64（RFC 6147）与 NAT64（RFC 6146）前缀合成及代理单栈适配
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        阐述 64:ff9b::/96 合成地址如何让纯 IPv6 VPS 落地机或蜂窝网络正常回源访问 GitHub/IPv4 网站，及节点禁用仅 IPv4 解析配置。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">核心背景：低成本纯 IPv6 单栈落地机的回源困境</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            随着公网 IPv4 地址枯竭与租金上涨，大量高性价比海外 VPS（如部分日本、德国、新加坡单栈机器）默认仅分配一个公网 <code>/64</code> IPv6 网段而剥离了 IPv4 网卡。然而在现实互联网中，包含 <code>github.com</code>、<code>api.openai.com</code>（部分接入节点）乃至大量软件源至今仍只有 IPv4 <code>A</code> 记录而没有原生 <code>AAAA</code> 记录。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            要在纯 IPv6 单栈机器上透明访问这些“IPv4 孤岛”，或者让处于纯 IPv6 蜂窝网络下的移动终端正常连接没有双栈域名解析的目标，工程界依赖的核心组合便是 <strong>DNS64（RFC 6147）</strong> 与有状态网络层转换 <strong>NAT64（RFC 6146）</strong>。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 64:ff9b::/96 前缀合成与 IPv4 嵌入数学映射（RFC 6052）
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            IPv6 地址长达 128 位，而 IPv4 地址只有 32 位。RFC 6052 专门定义了著名公共转换前缀（Well-Known Prefix）<code>64:ff9b::/96</code>：前 96 位固定用于互联网路由寻址指向 NAT64 转换网关，紧随其后的末尾 32 位直接填入目标主机的 4 字节 IPv4 地址。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">例：将 GitHub 的 IPv4 地址 140.82.114.4 合成到 64:ff9b::/96</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>IPv4 十进制点分:  140  .  82  . 114  .  4
+转十六进制字节:    8c     52     72    04
+嵌入 96 位前缀后: 64:ff9b::8c52:7204  (等价写法: 64:ff9b::140.82.114.4)</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于纯 IPv6 主机的操作系统协议栈而言，<code>64:ff9b::8c52:7204</code> 就是一个极其标准的 128 位 IPv6 单播目标地址，应用程序无需对 Socket 代码做任何 IPv4 兼容改造即可直接调用 <code>connect()</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 DNS64（RFC 6147）与 NAT64（RFC 6146）端到端协同流程
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            DNS64 负责控制面（把域名变成合成 IPv6 地址），NAT64 负责数据面（把 IPv6 报文头无损重封成 IPv4 报文头并维护连接状态表）。完整一次访问包含以下五个严谨步骤：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>步骤 1（AAAA 查询）：</strong>纯 IPv6 主机向配置的 DNS64 解析器发起 <code>AAAA</code> 记录查询。</li>
+                            <li><strong>步骤 2（原生优先原则）：</strong>DNS64 向权威查询 <code>AAAA</code>。若目标本就具备原生 IPv6（如 Google、Cloudflare），则直接透传真实 <code>AAAA</code>，绝不干预直连。</li>
+                            <li><strong>步骤 3（回退合成）：</strong>若权威返回空回答（NODATA），DNS64 随即改查 <code>A</code> 记录，拿到例如 <code>140.82.114.4</code> 后，拼装出 <code>64:ff9b::8c52:7204</code> 作为伪造 <code>AAAA</code> 响应返回给终端。</li>
+                            <li><strong>步骤 4（路由至网关）：</strong>终端发出源 IP 为自身公网 IPv6、目的 IP 为 <code>64:ff9b::8c52:7204</code> 的 TCP SYN 数据包，BGP 路由将其导向最近的 NAT64 网关。</li>
+                            <li><strong>步骤 5（有状态 NAT64 转换）：</strong>NAT64 网关剥离前 96 位提取出目的 IPv4，从自身 IPv4 地址池分配一个公网源 IP 和临时端口（五元组映射表），向 GitHub 发起标准 IPv4 连接，并在回程时做反向重封。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 纯 IPv6 落地机回源常见方案对比：公共 NAT64 vs WARP vs 自建隧道
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">IPv4 出站补齐方案</th>
+                                        <th class="p-3 font-semibold">适用场景与原理</th>
+                                        <th class="p-3 font-semibold">延时、风险与稳定性评估</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">运营商/机房内置 NAT64</td>
+                                        <td class="p-3">机房内部已通过 BGP 广播 64:ff9b::/96 任播路由并提供内网 DNS64</td>
+                                        <td class="p-3">延时最低（同机房跳数），适合下载 GitHub 安装包与常规网页回源</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">第三方公共 NAT64 网关</td>
+                                        <td class="p-3">将 /etc/resolv.conf 设为如 nat64.net 或 trexs 等社区公益 DNS64 地址</td>
+                                        <td class="p-3">网关多位于欧洲或北美，亚太 VPS 借道易增加 100–250ms 绕路且易触发流控验证码</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Cloudflare WARP (IPv6 Endpoint)</td>
+                                        <td class="p-3">通过 WireGuard 连接就近 Cloudflare 边缘节点获取隧道虚拟 IPv4</td>
+                                        <td class="p-3">不依赖 DNS64 合成，支持裸 IPv4 字面量出站，适合代理服务端作为兜底分流出口</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">464XLAT (CLAT + NAT64)</td>
+                                        <td class="p-3">本机启动 tayga/clatd 生成虚拟 IPv4 网卡并自动映射所有出站流量至 NAT64</td>
+                                        <td class="p-3">完美兼容硬编码 IPv4 字面量的老旧二进制程序与容器服务</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 代理核心单栈适配铁律：禁用仅 IPv4 解析与策略路由协同
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际运维纯 IPv6 VPS 作为代理服务端（sing-box / Xray-core / mihomo）时，最常见的低级故障不是节点不通，而是服务端出站模块里沿用了默认的 IPv4 优先或 <code>ipv4_only</code> 配置。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理核心 / 字段名称</th>
+                                        <th class="p-3 font-semibold">错误配置（单栈必然报错）</th>
+                                        <th class="p-3 font-semibold">纯 IPv6 + DNS64 正确配置</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">sing-box (domain_strategy)</td>
+                                        <td class="p-3"><code>"ipv4_only"</code>（向 DNS64 查 A 记录导致拿到不可达的真 IPv4）</td>
+                                        <td class="p-3"><code>"ipv6_only"</code> 或 <code>"prefer_ipv6"</code>，强制向 DNS64 索取原生或合成 AAAA</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Xray-core (domainStrategy)</td>
+                                        <td class="p-3"><code>"UseIPv4"</code> / <code>"ForceIPv4"</code></td>
+                                        <td class="p-3"><code>"UseIPv6"</code> / <code>"UseIPv6v4"</code>（配合 system DNS 调用本地 DNS64）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">客户端到纯 IPv6 落地直连</td>
+                                        <td class="p-3">本地家庭宽带无 IPv6 或代理前置未开启双栈</td>
+                                        <td class="p-3">客户端若无 IPv6，必须通过支持双栈的国内中转机（Relay）转接纯 IPv6 落地</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战验证：在纯 IPv6 VPS 上部署 sing-box 单栈直出与连通性测试
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            以下展示如何在已配置 DNS64（或由运营商/机房提供 <code>64:ff9b::/96</code> 路由）的纯 IPv6 节点上验证 GitHub 合成解析，并给出 sing-box 服务端强制仅走 IPv6 栈（含 DNS64 合成地址）的最小可行配置。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. 验证 DNS64 合成记录与 NAT64 路由连通性</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 确认本机确无公网 IPv4 默认路由
+ip -4 route show
+
+# 查询纯 IPv4 域名 github.com 的 AAAA 记录，观察是否返回 64:ff9b::/96 前缀地址
+dig AAAA github.com +short
+
+# 通过 IPv6 协议栈向合成地址发起 HTTPS 请求
+curl -6 -I https://github.com</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">2. sing-box 服务端纯 IPv6 单栈出站与 DNS64 策略配置（1.12+ 语法参考）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "dns-local-nat64"
+      }
+    ],
+    "strategy": "ipv6_only"
+  },
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct-v6-nat64",
+      "domain_resolver": {
+        "server": "dns-local-nat64",
+        "strategy": "ipv6_only"
+      }
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意：若客户端发出的代理请求直接携带了原始 IPv4 字面量（例如某个 App 内置了 <code>1.1.1.1</code> 或 <code>8.8.8.8</code> 而未先在本地做域名解析），仅靠 DNS64 无法处理。此时应在服务端通过路由规则将纯 IPv4 目标分流给同一台机上开启的 WARP WireGuard 出站，或部署本地 CLAT 将裸 IPv4 自动改写至 <code>64:ff9b::/96</code>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 DNS64 与 NAT64 单栈代理常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：什么是 64:ff9b::/96 著名 NAT64 前缀，为什么它能表示任何 IPv4 地址？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 RFC 6052 规范，64:ff9b::/96 占用 IPv6 地址的前 96 个比特，刚好剩下末尾 32 个比特。DNS64 服务器将目标域名的 32 位 IPv4 地址直接嵌入最后 32 位，即可在纯 IPv6 路由表中唯一映射出任意公网 IPv4 地址，并把报文路由至 NAT64 网关完成协议头转换。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：DNS64（RFC 6147）在什么情况下才会触发合成 AAAA 记录？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当纯 IPv6 终端向 DNS64 解析器发起 AAAA 查询时，解析器首先检查权威域是否存在原生的真实 AAAA 记录。只有在目标域名不存在 AAAA 记录（即纯 IPv4 站点，如 GitHub）时，DNS64 才会回退查询 A 记录，并将返回的 IPv4 地址与 NAT64 前缀合成为伪造的 AAAA 记录。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么在纯 IPv6 VPS 落地机上必须禁止代理核心配置 ipv4_only 解析策略？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">纯 IPv6 VPS 网卡没有默认 IPv4 路由（即缺少 0.0.0.0/0 网关）。如果在 sing-box 或 Xray 服务端出站里强制设置 ipv4_only 策略，程序向系统索取 A 记录后尝试建立 IPv4 TCP 套接字，系统内核会立刻报 network is unreachable 错误，导致 GitHub 等纯 IPv4 网站彻底打不开。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：纯 IPv6 VPS 上遇到部分客户端直接传裸 IPv4 字面量（如 1.1.1.1）该如何通过 NAT64 出网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">由于裸 IPv4 目标不经过 DNS 查询，DNS64 无法拦截合成。此时需要在本机启用 464XLAT 的 CLAT 客户端守护进程（如 tayga 或 clatd），或在代理软件服务端启用本地地址前缀转换，将出站目标的 32 位 IPv4 字面量自动拼接到 64:ff9b::/96 后再发起 IPv6 连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：开启 DNS64 合成记录后，本地严格 DNSSEC 校验为什么往往会失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 DNS64 返回的 AAAA 记录是由递归服务器在中间临时合成的，权威域名管理员从未对这个合成的 IPv6 地址签发过 RRSIG。若本机存根解析器开启了强制 DNSSEC 校验，它会判定这条没有有效签名的 AAAA 应答属于伪造攻击并丢弃，此时通常需由 DNS64 服务器验证源 A 记录后替代完成信任委托。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在公共网络或 VPS 上使用第三方免费公共 NAT64 网关有哪些性能与安全隐患？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">公共 NAT64 网关本质上承担了你全部 IPv4 出站流量的转发节点角色。如果公共网关位于高延迟的欧洲地区而你的 VPS 在东京或新加坡，访问 GitHub 会出现跨洲绕路导致速度暴跌；同时公共出口 IP 常被大量用户共享，极易触发 Cloudflare 验证码或流媒体封锁。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：蜂窝移动网络（5G/LTE）里的 IPv6-only 接入为什么不用装代理也能打开纯 IPv4 App？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代 iOS 和 Android 系统在蜂窝单栈环境下内置了 464XLAT（RFC 6877）与 PREF64 发现机制。基站通过路由器通告（RA）或 DNS64 下发运营商专用的 NAT64 前缀，手机内部 CLAT 模块自动接管老旧 App 的 IPv4 套接字并转译为 IPv6 报文发出，再由运营商核心网 NAT64 还原。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果纯 IPv6 VPS 同时配置了 Cloudflare WARP 虚拟网卡，还需要 DNS64 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不需要强依赖公共 NAT64。通过 WireGuard 接入 Cloudflare WARP 后，本机会获得一个隧道内的虚拟 IPv4 地址（如 172.16.0.2）并经由 IPv6 Endpoint 封装传输，从而使无公网 IPv4 的 VPS 具备稳定的双栈出站能力，往往比公共 NAT64 延时更低且可控。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：使用 DNS64 访问固定绑定在某私有 IPv4 的内网服务会遇到什么问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 RFC 6052 和 RFC 6146 安全性要求，著名公共前缀 64:ff9b::/96 严禁映射 RFC 1918 私有地址或回环保留地址（如 10.0.0.0/8 或 192.168.0.0/16）。如果企业内网需要跨越纯 IPv6 链路访问私有 IPv4 段，必须申请并配置独立的本地专用 NAT64 前缀。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何快速检验一台刚开通的纯 IPv6 VPS 是否已经正确配置了 DNS64 与 NAT64 连通性？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">只需在终端执行两条命令：先用 dig 查询纯 IPv4 域名（如 github.com）的 AAAA 记录，确认返回了以 64:ff9b:: 开头的合成地址；接着直接对该合成地址执行 curl -6 或 ping6 测试，如果能收到 HTTP 响应头，说明 DNS64 与路由级 NAT64 网关均已打通。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="happy-eyeballs-rfc8305-250ms-dual-stack-race.html" class="text-cyan-400 hover:underline">Happy Eyeballs v2（RFC 8305）双栈竞速深解 &rarr;</a>
+                            <a href="ipv4-mapped-ipv6-dual-stack-bind-issues.html" class="text-cyan-400 hover:underline">IPv4-Mapped IPv6 双栈绑定排障 &rarr;</a>
+                            <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 双栈代理防泄漏配置 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

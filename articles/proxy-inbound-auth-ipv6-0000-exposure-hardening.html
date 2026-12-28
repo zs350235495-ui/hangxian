@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>小心代理端口变成全网免费跳板：0.0.0.0 误监听、IPv6 公网裸露扫段风险与入站强鉴权加固规范 - 航线引航</title>
+    <meta name="description" content="排查软路由或 VPS 开启允许局域网或双栈 :: 监听后意外向公网开放无密码 SOCKS5 端口被肉鸡扫描滥用的隐患与防火墙隔离。">
+    <meta name="keywords" content="SOCKS5 暴露公网,0.0.0.0 监听风险,IPv6 入站防护,Allow LAN 隐患,nftables 入站隔离,代理入站鉴权,开放代理扫段,softrouter 防火墙">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/proxy-inbound-auth-ipv6-0000-exposure-hardening">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="小心代理端口变成全网免费跳板：0.0.0.0 误监听、IPv6 公网裸露扫段风险与入站强鉴权加固规范 - 航线引航">
+    <meta property="og:description" content="排查软路由或 VPS 开启允许局域网或双栈 :: 监听后意外向公网开放无密码 SOCKS5 端口被肉鸡扫描滥用的隐患与防火墙隔离。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/proxy-inbound-auth-ipv6-0000-exposure-hardening">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "小心代理端口变成全网免费跳板：0.0.0.0 误监听、IPv6 公网裸露扫段风险与入站强鉴权加固规范",
+      "description": "排查软路由或 VPS 开启允许局域网或双栈 :: 监听后意外向公网开放无密码 SOCKS5 端口被肉鸡扫描滥用的隐患与防火墙隔离。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/proxy-inbound-auth-ipv6-0000-exposure-hardening"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么在家里软路由开启“允许局域网连接”后，公网用户也能连上我的代理端口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "大多数代理内核开启允许局域网（allow-lan）后，会把 HTTP 或 SOCKS5 监听地址直接从 127.0.0.1 改为全网卡通配地址 0.0.0.0 或 ::，这意味着 WAN 口公网地址也在监听范围内。一旦家里宽带拥有公网 IPv4、开放了 DMZ 主机，或者运营商直接下发了可路由的公网 IPv6 前缀且防火墙未拦截入站，代理端口就会立刻裸露在公网上。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "很多人认为 IPv6 地址有 128 位不可能被扫到，无密码监听 IPv6 端口真的安全吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "极不安全。攻击者并不需要穷举整个 128 位空间：家用宽带和 VPS 的常用子网前缀（如 ::1、::2 或基于 MAC 地址生成的 EUI-64 格式）高度集中，加之 DNS 历史记录、SSL 证书透明度日志、P2P 节点表以及 NTP/ICMPv6 主动回显都会暴露活跃 IPv6 地址。一旦被命中列表收录，几分钟内就会遭批量爬虫和垃圾邮件跳板滥用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "把无密码 SOCKS5 端口暴露在公网上，除了流量被盗刷还有什么更严重的后果？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最危险的后果是成为非法扫描、撞库攻击或垃圾邮件的匿名跳板，导致你的宽带或 VPS IP 被安全黑名单永久封禁甚至招致运营商追责。此外，如果该入站节点未拦截内网网段路由，攻击者还可以通过 SOCKS5 访问你的 192.168.x.x 路由器后台、NAS 面板或云厂商 169.254.169.254 元数据接口窃取机器凭证。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Docker 里用 -p 7890:7890 映射端口时，即使 UFW 已经拒绝了 7890 端口，外部依然能连通？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Docker 引擎会自动在内核 netfilter 的 PREROUTING 与 DOCKER 链插入规则，这些 NAT 转发规则的优先级高于宿主机的 INPUT 链和 UFW 默认规则。因此 -p 7890:7890 默认绑定 0.0.0.0 并直接穿透 UFW 对外暴露，必须明确写作 -p 127.0.0.1:7890:7890，或者结合 DOCKER-USER 链做源地址拦截。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "只是给本地 SOCKS5/HTTP 入站加上简单的用户名和密码，能不能安全地直接面向公网开放？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不能。传统 SOCKS5（RFC 1929）和 HTTP Basic 代理认证采用明文或 Base64 编码传输用户名与密码，不仅容易在公网路径被明文嗅探，更极易遭遇自动化字典爆破。面向公网提供代理入站必须采用具备强加密和抗探测能力的现代协议（如 VLESS Reality、Trojan 或 Hysteria 2），明文 SOCKS5/HTTP 只允许在内网或隧道内部监听。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Linux 上排查自己是否误把代理端口暴露给了公网，最准确的命令是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在本机先执行 ss -tulnp 查看代理进程的 Local Address 列是否出现了 0.0.0.0、* 或 [::] 全网卡绑定；紧接着不要只从内网机器测试，而应该使用手机移动流量或外部测试服务器执行 nc -zv 公网IP 端口号（以及对公网 IPv6 地址测试），真实验证数据包是否能穿过边缘防火墙。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mihomo 或 sing-box 中开启局域网共享时，如何既允许内网设备连入又绝不暴露到 WAN 口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "有两种可靠做法：第一是优先绑定精确的 LAN 口内网 IP（如 listen: 192.168.10.1）而非 0.0.0.0 或 ::；第二是在必需多网卡监听时，配置内核级防火墙规则（nftables 或 OpenWrt fw4），仅允许来自 br-lan 接口或 RFC 1918 内网源段的 TCP/UDP 入站流量访问该端口，默认丢弃 WAN 口与公网 IPv6 入向请求。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果在路由器上启用了旁路由单臂模式，WAN 口并没有代理进程监听，还存在暴露风险吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "只要主路由没有针对旁路由做全端口转发（DMZ）或开放 IPv6 防火墙入向放行，IPv4 层面通常相对安全；但在双栈环境下，主路由获取公网 IPv6 /60 或 /56 前缀后往往会自动通过 SLAAC 给旁路由也分配一个全球可路由公网 IPv6 地址，如果旁路由自身防火墙没有拦截外网访问其公网 IPv6，代理端口同样会直接裸奔。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "代理服务端开启了内网屏蔽规则（如阻断私有 IP 出站），具体应该封锁哪些 CIDR 网段？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了常规的 IPv4 私有网段 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 与回环 127.0.0.0/8 之外，在云服务器上还必须封锁链路本地及云元数据网段 169.254.0.0/16、运营商级 NAT 共享段 100.64.0.0/10，以及 IPv6 的 ::1/128、fe80::/10 和 fc00::/7 唯一本地地址。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何把 Clash/Mihomo 的外部控制接口（external-controller，如 9090 端口）一起纳入防暴露基线？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "external-controller 一旦暴露且未配置强随机 secret，攻击者可直接通过 RESTful API 修改你的代理节点、插入恶意路由规则甚至劫持全部本地流量。工程上应将其严格绑定在 127.0.0.1:9090 或仅对特定内网管理 IP 放行，并且无论是否在内网使用，都必须强制设置 32 位以上随机 secret 密钥。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">安全实践与暴露防护</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">暴露防护 · 159</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心加固：Socket Binding / IPv6 防火墙 / SSRF 隔离</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        小心代理端口变成全网免费跳板：0.0.0.0 误监听、IPv6 公网裸露扫段风险与入站强鉴权加固规范
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        排查软路由或 VPS 开启允许局域网或双栈 :: 监听后意外向公网开放无密码 SOCKS5 端口被肉鸡扫描滥用的隐患与防火墙隔离。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-sm font-bold text-cyan-300">安全警钟：一个“允许局域网”勾选引发的全网跳板危机</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            几乎每天都有大量 VPS 或家用宽带路由器因为管理员随手打开了代理软件里的“允许局域网连接（Allow LAN）”、把 <code>listen</code> 写成了 <code>0.0.0.0</code> 或 <code>::</code>，或者在 Docker 启动命令里直接映射了 <code>-p 7890:7890</code>，导致本地无密码的 SOCKS5 / HTTP 代理端口连同控制面板 API 一起暴露在公网上。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            自动化全网扫描器发现一个开放代理往往只需要不到十分钟。一旦沦为公共跳板，轻则几十 GB 出站流量被迅速刷空、IP 遭云厂商封停，重则内网 NAS、路由器后台和云平台元数据密钥遭到横向穿透。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 常见“隐形暴露”路径：从 0.0.0.0 绑定到 Docker 穿透 UFW
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            多数人以为“我配置了防火墙”或者“我家在路由器后面”，端口就不会暴露。但在工程实践中，有四大经典陷阱会悄无声息地把本地代理暴露给全网扫描器：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">暴露场景</th>
+                                        <th class="p-3 font-semibold">常见错误配置</th>
+                                        <th class="p-3 font-semibold">为何会绕过预期防护直接暴露公网</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">VPS 开启 <code>allow-lan: true</code></td>
+                                        <td class="p-3"><code>mixed-port: 7890</code> + <code>allow-lan: true</code></td>
+                                        <td class="p-3">默认绑定 <code>0.0.0.0</code> 与 <code>::</code>，若云服务器安全组“放通全部端口”即直接公网裸奔</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Docker 容器端口映射</td>
+                                        <td class="p-3"><code>docker run -p 1080:1080</code></td>
+                                        <td class="p-3">Docker 直接改写 <code>PREROUTING/DOCKER</code> 链，完全无视 <code>ufw deny 1080</code> 规则</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">双栈 <code>::</code> 与 IPv6 旁路由</td>
+                                        <td class="p-3"><code>"listen": "::"</code> 无入站策略</td>
+                                        <td class="p-3">家庭宽带或 VPS 分配公网 IPv6 后无 NAT 屏障，WAN 口直接把包路由到主机公网 IPv6</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Web 控制面板未设鉴权</td>
+                                        <td class="p-3"><code>external-controller: 0.0.0.0:9090</code> 无 <code>secret</code></td>
+                                        <td class="p-3">外部可直接调用 API 切换节点、读取日志甚至添加指向攻击者节点的出站策略</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 破除“IPv6 地址巨大所以不会被扫描到”的安全幻觉
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在部署双栈网络时，最危险的迷思之一是：“IPv6 地址空间有 128 位，黑客根本扫不到我家路由器的 IPv6”。实际上，现代互联网测绘机构与肉鸡扫段脚本从来不盲扫 128 位全空间，而是依靠<strong>结构化命中与被动情报收集</strong>：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>低比特规律地址遍历：</strong>许多 VPS 商家与静态 IPv6 配置习惯使用 <code>前缀::1</code>、<code>前缀::2</code>、<code>前缀::a</code> 或 <code>前缀::100</code> 等极简后缀，扫描器只需枚举云厂商已公布的 /32 或 /48 BGP 路由公告前段即可精准撞中。</li>
+                            <li><strong>EUI-64 与 MAC OUI 规律：</strong>未启用隐私扩展（RFC 4941）的 Linux 网关或 OpenWrt 设备，其后缀直接由网卡厂商前 24 位 OUI 加上固定 <code>ff:fe</code> 嵌入构成，有效熵值被急剧压缩。</li>
+                            <li><strong>多通道外泄与日志索引：</strong>只要这台机器或内网终端发起过一次 DNS 请求、连接过一次 BT/DHT 网络、上报过一次客户端遥测或申请过带 AAAA 记录的域名证书，你的公网 IPv6 前缀就会立刻出现在全网扫描样本库中。</li>
+                        </ul>
+                        <p class="text-slate-300 leading-relaxed">
+                            因此，无论 IPv4 还是 IPv6，只要进程在公网可路由接口上监听 SOCKS5/HTTP 端口，就必须在内核防火墙或入站配置层面做绝对的源地址与接口白名单隔离。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 开放代理如何诱发内网渗透与云元数据（SSRF）失陷
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            代理端口裸露的危害远不止“替陌生人免费翻墙”。由于代理进程本身运行在你的 VPS 或局域网核心节点上，它天然拥有<strong>访问本机回环和内网保留网段的权限</strong>。一旦无鉴权 SOCKS5 暴露，攻击者只需一条 <code>curl --socks5</code> 指令就能打穿所有内网边界：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-rose-300 font-mono leading-relaxed"><code># 攻击者利用暴露的 1080 端口直接探测宿主机内部服务与云厂商 IMDS 凭证
+curl --socks5 203.0.113.55:1080 http://127.0.0.1:9090/configs
+curl --socks5 203.0.113.55:1080 http://169.254.169.254/latest/meta-data/iam/security-credentials/
+curl --socks5 203.0.113.55:1080 http://192.168.1.1/cgi-bin/luci</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 AWS/GCP/阿里云等 VPS 上，未拦截 <code>169.254.169.254</code> 会导致实例 IAM 临时角色密钥直接泄漏；在软路由上，攻击者可以通过 <code>127.0.0.1</code> 或内网 IP 直接探测 Redis、Docker Daemon、OpenWrt LuCI 甚至内网 SMB 文件共享。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 立体加固规范：监听绑定、nftables 隔离与 Docker 补丁
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            完整的代理入站加固应当遵循“<strong>最小监听接口 + 默认拒绝入站 + 私有网段回环阻断</strong>”三道纵深防御：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">1. sing-box / Mihomo 安全入站绑定与防 SSRF 路由阻断示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>// sing-box: 精确绑定到内网桥接地址，禁止写 0.0.0.0 或 ::
+"inbounds": [
+  {
+    "type": "mixed",
+    "tag": "lan-mixed-in",
+    "listen": "192.168.10.1",
+    "listen_port": 7890,
+    "users": [{ "username": "lan_dev", "password": "StrongRandomPassword_9x" }]
+  }
+],
+// 路由层面明确阻断通过代理出站请求本机与云元数据敏感段
+"route": {
+  "rules": [
+    { "ip_cidr": ["169.254.0.0/16", "127.0.0.0/8", "::1/128"], "action": "reject" }
+  ]
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-cyan-300">2. Docker 安全映射与 Linux nftables 仅限内网接口访问规则</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 错误: docker run -p 7890:7890 ...
+# 正确: 仅映射至本机回环或指定内网接口，彻底杜绝公网接口可达
+docker run -d --name sing-box -p 127.0.0.1:7890:7890 ghcr.io/sagernet/sing-box
+
+# nftables 防火墙隔离: 仅放行回环与 LAN 桥接网卡 br-lan 访问 7890，拒绝 WAN 与公网 IPv6
+table inet proxy_guard {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport 7890 iifname { "lo", "br-lan" } accept
+    udp dport 7890 iifname { "lo", "br-lan" } accept
+    tcp dport 7890 drop
+    udp dport 7890 drop
+  }
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 验收自检清单：从公网角度验证端口真实暴露状态
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            每次修改软路由配置、升级代理面板或重装 Docker 容器后，务必执行以下双栈自检，确保本地端口没有变成面向公网的免费跳板：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">审计项</th>
+                                        <th class="p-3 font-semibold">本地核查指令 / 现象</th>
+                                        <th class="p-3 font-semibold">安全合格标准</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">1. 本地套接字监听核查</td>
+                                        <td class="p-3"><code>ss -tulnp | grep -E "7890|1080|9090"</code></td>
+                                        <td class="p-3">应显示 <code>127.0.0.1</code> 或精确内网 IP，而非全网卡 <code>0.0.0.0</code> / <code>*</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">2. 公网 IPv4 / IPv6 外部探测</td>
+                                        <td class="p-3">使用手机 5G 网络向家庭/VPS 公网 IP 发起连接</td>
+                                        <td class="p-3">除加密代理端口（如 443）外，SOCKS5/HTTP/控制端口均应超时丢弃</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">3. 远程接入方案规范</td>
+                                        <td class="p-3">出门在外需要临时连接家中软路由代理</td>
+                                        <td class="p-3">禁止直接裸露 SOCKS5；改用 WireGuard、Tailscale 或 TLS 强认证入站接入</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">4. 控制面板密钥强度</td>
+                                        <td class="p-3">检查 <code>external-controller</code> 与 <code>secret</code></td>
+                                        <td class="p-3">绑定回环地址且强随机密钥长度不少于 32 字符</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            请记住一条核心原则：<strong>明文协议（SOCKS5、HTTP 代理、未加密控制 API）永远不要直接面向任何公网接口</strong>。如果确需在异地调用家中或公司内部代理，请先建立 WireGuard / Tailscale 加密隧道或借助 VLESS Reality、Trojan 等强加密入站中转，再在安全边界内部使用本地端口。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 代理入站暴露防护常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么在家里软路由开启“允许局域网连接”后，公网用户也能连上我的代理端口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">大多数代理内核开启允许局域网（allow-lan）后，会把 HTTP 或 SOCKS5 监听地址直接从 127.0.0.1 改为全网卡通配地址 0.0.0.0 或 ::，这意味着 WAN 口公网地址也在监听范围内。一旦家里宽带拥有公网 IPv4、开放了 DMZ 主机，或者运营商直接下发了可路由的公网 IPv6 前缀且防火墙未拦截入站，代理端口就会立刻裸露在公网上。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：很多人认为 IPv6 地址有 128 位不可能被扫到，无密码监听 IPv6 端口真的安全吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">极不安全。攻击者并不需要穷举整个 128 位空间：家用宽带和 VPS 的常用子网前缀（如 ::1、::2 或基于 MAC 地址生成的 EUI-64 格式）高度集中，加之 DNS 历史记录、SSL 证书透明度日志、P2P 节点表以及 NTP/ICMPv6 主动回显都会暴露活跃 IPv6 地址。一旦被命中列表收录，几分钟内就会遭批量爬虫和垃圾邮件跳板滥用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：把无密码 SOCKS5 端口暴露在公网上，除了流量被盗刷还有什么更严重的后果？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最危险的后果是成为非法扫描、撞库攻击或垃圾邮件的匿名跳板，导致你的宽带或 VPS IP 被安全黑名单永久封禁甚至招致运营商追责。此外，如果该入站节点未拦截内网网段路由，攻击者还可以通过 SOCKS5 访问你的 192.168.x.x 路由器后台、NAS 面板或云厂商 169.254.169.254 元数据接口窃取机器凭证。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么在 Docker 里用 -p 7890:7890 映射端口时，即使 UFW 已经拒绝了 7890 端口，外部依然能连通？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Docker 引擎会自动在内核 netfilter 的 PREROUTING 与 DOCKER 链插入规则，这些 NAT 转发规则的优先级高于宿主机的 INPUT 链和 UFW 默认规则。因此 -p 7890:7890 默认绑定 0.0.0.0 并直接穿透 UFW 对外暴露，必须明确写作 -p 127.0.0.1:7890:7890，或者结合 DOCKER-USER 链做源地址拦截。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：只是给本地 SOCKS5/HTTP 入站加上简单的用户名和密码，能不能安全地直接面向公网开放？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不能。传统 SOCKS5（RFC 1929）和 HTTP Basic 代理认证采用明文或 Base64 编码传输用户名与密码，不仅容易在公网路径被明文嗅探，更极易遭遇自动化字典爆破。面向公网提供代理入站必须采用具备强加密和抗探测能力的现代协议（如 VLESS Reality、Trojan 或 Hysteria 2），明文 SOCKS5/HTTP 只允许在内网或隧道内部监听。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在 Linux 上排查自己是否误把代理端口暴露给了公网，最准确的命令是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在本机先执行 ss -tulnp 查看代理进程的 Local Address 列是否出现了 0.0.0.0、* 或 [::] 全网卡绑定；紧接着不要只从内网机器测试，而应该使用手机移动流量或外部测试服务器执行 nc -zv 公网IP 端口号（以及对公网 IPv6 地址测试），真实验证数据包是否能穿过边缘防火墙。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在 Mihomo 或 sing-box 中开启局域网共享时，如何既允许内网设备连入又绝不暴露到 WAN 口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">有两种可靠做法：第一是优先绑定精确的 LAN 口内网 IP（如 listen: 192.168.10.1）而非 0.0.0.0 或 ::；第二是在必需多网卡监听时，配置内核级防火墙规则（nftables 或 OpenWrt fw4），仅允许来自 br-lan 接口或 RFC 1918 内网源段的 TCP/UDP 入站流量访问该端口，默认丢弃 WAN 口与公网 IPv6 入向请求。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果在路由器上启用了旁路由单臂模式，WAN 口并没有代理进程监听，还存在暴露风险吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">只要主路由没有针对旁路由做全端口转发（DMZ）或开放 IPv6 防火墙入向放行，IPv4 层面通常相对安全；但在双栈环境下，主路由获取公网 IPv6 /60 或 /56 前缀后往往会自动通过 SLAAC 给旁路由也分配一个全球可路由公网 IPv6 地址，如果旁路由自身防火墙没有拦截外网访问其公网 IPv6，代理端口同样会直接裸奔。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：代理服务端开启了内网屏蔽规则（如阻断私有 IP 出站），具体应该封锁哪些 CIDR 网段？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了常规的 IPv4 私有网段 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 与回环 127.0.0.0/8 之外，在云服务器上还必须封锁链路本地及云元数据网段 169.254.0.0/16、运营商级 NAT 共享段 100.64.0.0/10，以及 IPv6 的 ::1/128、fe80::/10 和 fc00::/7 唯一本地地址。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何把 Clash/Mihomo 的外部控制接口（external-controller，如 9090 端口）一起纳入防暴露基线？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">external-controller 一旦暴露且未配置强随机 secret，攻击者可直接通过 RESTful API 修改你的代理节点、插入恶意路由规则甚至劫持全部本地流量。工程上应将其严格绑定在 127.0.0.1:9090 或仅对特定内网管理 IP 放行，并且无论是否在内网使用，都必须强制设置 32 位以上随机 secret 密钥。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ipv4-mapped-ipv6-dual-stack-bind-issues.html" class="text-cyan-400 hover:underline">双栈绑定陷阱：IPv4-mapped IPv6 与监听隔离 &rarr;</a>
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">nftables / OpenWrt fw4 规则隔离实践 &rarr;</a>
+                            <a href="fail2ban-ssh-hardening-port-knocking-vps.html" class="text-cyan-400 hover:underline">VPS 主机安全基线与端口敲门加固 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全与避坑总览 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

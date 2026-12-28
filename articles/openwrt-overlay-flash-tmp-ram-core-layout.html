@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>路由器 16MB/32MB Flash 防撑爆架构：理解 OpenWrt OverlayFS 与 /tmp tmpfs 内存盘的核心二进制部署规划 - 航线引航</title>
+    <meta name="description" content="剖析将十余兆 Mihomo/sing-box 内核和大型 GeoData 反复写入 NOR/NAND Flash 导致的坏块与开机丢失配置问题及启动动态下载解法。">
+    <meta name="keywords" content="OpenWrt OverlayFS,16MB Flash 扩容,tmpfs 内存盘,Mihomo 内存运行,sing-box 轻量化部署,SPI NOR 擦写寿命,procd 启动下载">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/openwrt-overlay-flash-tmp-ram-core-layout">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="路由器 16MB/32MB Flash 防撑爆架构：理解 OpenWrt OverlayFS 与 /tmp tmpfs 内存盘的核心二进制部署规划 - 航线引航">
+    <meta property="og:description" content="剖析将十余兆 Mihomo/sing-box 内核和大型 GeoData 反复写入 NOR/NAND Flash 导致的坏块与开机丢失配置问题及启动动态下载解法。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/openwrt-overlay-flash-tmp-ram-core-layout">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "路由器 16MB/32MB Flash 防撑爆架构：理解 OpenWrt OverlayFS 与 /tmp tmpfs 内存盘的核心二进制部署规划",
+      "description": "剖析将十余兆 Mihomo/sing-box 内核和大型 GeoData 反复写入 NOR/NAND Flash 导致的坏块与开机丢失配置问题及启动动态下载解法。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/openwrt-overlay-flash-tmp-ram-core-layout"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 16MB Flash 的路由器在写入代理内核后经常出现配置无法保存甚至重启失忆？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OpenWrt 将系统分区划分为只读的 SquashFS 和可写的 overlay 分区。16MB 闪存除去引导程序、无线校准数据与基础内核后，可用 overlay 空间往往不足 6MB。一旦强行放入十余兆的代理内核或 GeoData，overlay 会彻底写满并触发只读保护，随后对 UCI 配置的修改将无法落盘，重启后就会恢复到写满前的旧状态。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "删除 overlay 里的文件为什么有时 df -h 显示的可用空间并没有立刻释放？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "原因主要有两点。第一，如果删除的是预打包在 SquashFS 只读固件里的原始文件，OverlayFS 只是在可写层创建一个 whiteout 标记文件，底层只读镜像占用的块并不会减少。第二，在 JFFS2 等闪存文件系统上，删除大文件后需要等待内核后台垃圾回收线程完成擦除块整理，或者需要清理残留的旧日志文件后才会真正腾出空间。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "把 Mihomo 或 sing-box 二进制和规则库放到 /tmp 目录有什么利弊？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "/tmp 挂载在 tmpfs 内存文件系统上，读写速度极快且完全不消耗 SPI NOR 或 NAND 闪存的擦写寿命，非常适合存放频繁更新的订阅文件、缓存数据库和大型规则集。缺点是内存容量有限且断电即失，因此适合内存充裕但闪存紧张的机器，并且必须配合开机自启脚本从局域网或内网服务器重新拉取运行文件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "SPI NOR 闪存与 SPI NAND 闪存在高频写入场景下的耐受度差多少？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见 16MB 和 32MB 的 SPI NOR 闪存擦除块较大且写入速度慢，单块擦写寿命通常在数万到十万次之间，缺乏复杂硬件磨损均衡时持续写入日志极易触发卡顿与块损坏。SPI NAND 容量通常在 128MB 以上并配合 UBI 卷管理实现磨损均衡，容错率明显更高，但仍不建议将高频订阅刷新或监控数据库直接落盘。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 UPX 压缩 Mihomo 或 sing-box 可执行文件能彻底解决空间问题吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "UPX 压缩通常能把 25MB 左右的 Go 二进制缩小到 8MB 至 10MB，但对 16MB 闪存路由器依然过大，且会带来严重的内存副作用。UPX 在运行启动时需要将完整二进制解压进匿名内存页，导致进程常驻内存瞬间暴涨，反而容易把 128MB 或 256MB 内存的小路由器直接触发 OOM 杀死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 OpenWrt 固件编译阶段直接内置二进制比开机后 opkg 安装更省空间？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在固件编译阶段放入的文件会被打包进 SquashFS 只读分区，采用高压缩率的 XZ 或 Zstd 块级压缩算法，压缩率远高于运行时的 JFFS2 动态写入。对于确定长期不换的精简版内核与核心脚本，直接通过定制固件或 ImageBuilder 压入 SquashFS 能省出大量可写空间留给配置与运行态缓存。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开机启动时从远端拉取二进制文件到 /tmp 存在哪些网络死锁风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最大的风险是鸡生蛋死锁，也就是路由器刚开机时尚未拉起代理内核，如果下载链接指向被屏蔽或解析依赖代理的域名，脚本就会无限卡死。正确做法是将内核与规则托管在纯直连的国内对象存储、本地 NAS 或通过可直连的 IP 与固定域名下载，并配合本地回退策略确保即使下载失败也不影响基础路由拨号与 DHCP 服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "路由器拥有 256MB 内存时，/tmp 默认分配了多少上限以及如何调整？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Linux 和 OpenWrt 默认为 tmpfs 分配物理内存总量的百分之五十作为上限，也就是说 256MB 内存机器的 /tmp 上限约为 128MB。但 tmpfs 与内核进程共享同一块物理内存，不能只看目录上限。如果在 256MB 机器上往 /tmp 塞入 50MB 文件，实际留给内核、Wi-Fi 驱动和代理进程的内存只剩 200MB 左右，极易引发内存耗尽。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何判断是该把规则保留在内存还是启用精简 GeoData 格式如 MRS？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统的 GeoSite 全量 DAT 文件动辄十余兆，解析进内存后还会膨胀数倍。对于闪存和内存双受限的嵌入式 OpenWrt，应当弃用全量 DAT，改用 Mihomo 原生的 MRS 二进制规则集或 sing-box 的 SRS 格式，只按需拉取当前分流策略真正用到的几个分类，这样既能把磁盘占用压到 1MB 以内，又能把解析内存降到最低。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果路由器有 USB 接口，Extroot 挂载 U 盘和 /tmp 内存盘方案该如何抉择？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果路由器具备稳定的 USB 3.0 或 2.0 接口且对持久化和日志审计有刚需，使用高质量工业级 U 盘或固态硬盘做 Extroot 扩容能获得数 GB 空间，彻底摆脱容量焦虑。但廉价 U 盘在长期高温下容易掉盘导致系统崩溃；而对于无 USB 接口的 16MB 或 32MB 机器，基于 /tmp 内存盘配合精简规则是最安全零硬件成本的架构。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">路由存储架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">路由存储 · 166</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：OpenWrt OverlayFS / tmpfs / SPI Flash</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        路由器 16MB/32MB Flash 防撑爆架构：理解 OpenWrt OverlayFS 与 /tmp tmpfs 内存盘的核心二进制部署规划
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        剖析将十余兆 Mihomo/sing-box 内核和大型 GeoData 反复写入 NOR/NAND Flash 导致的坏块与开机丢失配置问题及启动动态下载解法。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么硬件跑得动，闪存却先“爆盘失忆”？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            大量普及型硬路由（如基于 MT7621 或早期 IPQ40xx 平台）虽然拥有双核处理器和 256MB 甚至 512MB 内存，但其板载存储依然停留在 16MB 或 32MB 的 SPI NOR Flash。而现代基于 Go 语言编译的 Mihomo、sing-box 或 Xray-core 单一二进制文件往往达到 15MB–30MB，再叠加 GeoIP/GeoSite 规则库和频繁拉取的订阅缓存，直接往默认路径安装不仅会瞬间填满可写分区，更会触发 OpenWrt 经典的“配置无法保存、重启还原、甚至 SPI 闪存擦写耗尽”故障。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 解剖 OpenWrt 存储栈：SquashFS + OverlayFS 的分层真相
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            标准 OpenWrt 固件并不是直接把整个根文件系统放进一个普通的可读写分区，而是采用 <strong>SquashFS（只读压缩底层）</strong> 与 <strong>JFFS2/UBIFS（可写覆盖层，挂载于 <code>/overlay</code>）</strong> 联合挂载而成的 <code>OverlayFS</code>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">OpenWrt 联合文件系统挂载结构示意</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>+-----------------------------------------------------------------------+
+|  / (Unified Root View via OverlayFS)                                  |
++-----------------------------------+-----------------------------------+
+|  upperdir: /overlay/upper         |  lowerdir: /rom (SquashFS, RO)    |
+|  - JFFS2 (SPI NOR) / UBIFS (NAND) |  - XZ/Zstd 高密度块压缩固件       |
+|  - 存放 opkg 安装包、/etc 修改    |  - 系统出厂内核、基础命令与默认配置 |
++-----------------------------------+-----------------------------------+
+|  特殊挂载点：/tmp -> tmpfs (纯 RAM 内存盘，默认上限为物理内存 50%)     |
++-----------------------------------------------------------------------+</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>不可逆的“假删除”陷阱：</strong>如果一个文件原本打包在 <code>/rom</code>（SquashFS）中，你在系统里执行 <code>rm</code>，OverlayFS 只是在 <code>/overlay/upper</code> 写入一个零字节字符设备标记（whiteout），底层 <code>/rom</code> 块空间不会多出一字节。</li>
+                            <li><strong>写满即只读保护：</strong>16MB SPI NOR 扣除 U-Boot、Factory（无线校准参数）和 Linux 内核后，留给 <code>rootfs_data</code>（即 <code>/overlay</code>）的通常仅有 3MB–6MB。一旦 <code>/overlay</code> 剩余空间降至数个擦除块以下，JFFS2 会拒绝写入并回退为只读，导致 LuCI 页面修改密码、Wi-Fi 或节点订阅在重启后全部丢失。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 闪存介质物理寿命与高频写入场景的风险矩阵
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            代理插件在日常运行时并不只占用静态二进制空间，还会不断产生运行日志、Clash/Mihomo 的 <code>cache.db</code>（持久化节点选中状态与 Fake-IP 映射表）以及定时订阅更新。不同闪存控制器对这些随机小写操作（Write Amplification）的承受力差异巨大。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">闪存类型与典型容量</th>
+                                        <th class="p-3 font-semibold">OpenWrt 可写层文件系统</th>
+                                        <th class="p-3 font-semibold">擦写块特征与寿命短板</th>
+                                        <th class="p-3 font-semibold">二进制与缓存部署建议</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">16MB / 32MB SPI NOR</td>
+                                        <td class="p-3">JFFS2</td>
+                                        <td class="p-3">擦除块大（常为 64KB）、写入极慢（KB/s 级），高频更新极易阻塞 CPU iowait</td>
+                                        <td class="p-3">严禁落盘大型内核与 GeoData；仅留 UCI 配置，二进制放 <code>/tmp</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">128MB / 256MB SPI NAND</td>
+                                        <td class="p-3">UBI / UBIFS</td>
+                                        <td class="p-3">具备硬件坏块管理与动态磨损均衡，但频繁写入日志仍加速老化</td>
+                                        <td class="p-3">内核可驻留闪存，但 <code>cache.db</code>、日志与订阅临时文件仍建议映射至 <code>/tmp</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">eMMC / NVMe / USB Extroot</td>
+                                        <td class="p-3">Ext4 / F2FS</td>
+                                        <td class="p-3">自带 FTL 主控磨损均衡与大缓存，吞吐量高</td>
+                                        <td class="p-3">可安全落盘全量内核、规则集与审计日志</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 /tmp tmpfs 内存盘架构：零闪存损耗的动态拉取方案
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于 16MB/32MB Flash 但拥有 128MB–512MB RAM 的路由器，最优雅的工程解法是：在 <code>/overlay</code> 中只保留几十 KB 的控制脚本、<code>/etc/config/</code> 配置文件与轻量 <code>curl</code> 工具；系统开机联网后，由 <code>procd</code> 启动脚本在后台将核心二进制和精简 MRS 规则直接下载至 <code>/tmp</code> 内存盘运行。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">验证当前存储空间分布与 /tmp tmpfs 挂载配额</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>root@OpenWrt:~# df -hT
+Filesystem           Type       Size  Used Available Use% Mounted on
+/dev/root            squashfs   8.5M  8.5M         0 100% /rom
+tmpfs                tmpfs    121.4M  2.1M    119.3M   2% /tmp
+/dev/mtdblock5       jffs2      4.8M  1.1M      3.7M  23% /overlay
+overlayfs:/overlay   overlay    4.8M  1.1M      3.7M  23% /
+
+# 检查是否存在异常吞噬 /overlay 的隐藏大文件
+root@OpenWrt:~# du -xhd 2 /overlay/upper | sort -h</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实施 <code>/tmp</code> 动态下载架构时，必须严格规避“鸡生蛋死锁”：路由器尚未拉起代理时，下载 URL 绝对不能依赖需要代理才能访问的境外域名或受阻 CDN，应当优先部署在内网 NAS、软路由旁路 HTTP 服务或境内可直连静态节点上，并设置原子重命名防止下载半截损坏二进制。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">/etc/init.d/core-bootstrap 基于 procd 的安全内存盘引导示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>#!/bin/sh /etc/rc.common
+START=95
+USE_PROCD=1
+
+CORE_BIN="/tmp/run/mihomo"
+CORE_URL="http://192.168.1.10:8080/router-bins/mihomo-mipsle"
+
+start_service() {
+    mkdir -p /tmp/run /tmp/mihomo-work
+    if [ ! -x "$CORE_BIN" ]; then
+        # 先下载到临时文件并校验非空，再原子 mv 替换
+        if curl -fsSL --connect-timeout 5 --max-time 30 \
+            -o /tmp/run/mihomo.tmp "$CORE_URL"; then
+            chmod +x /tmp/run/mihomo.tmp
+            mv /tmp/run/mihomo.tmp "$CORE_BIN"
+        else
+            logger -t core-bootstrap "Download failed, skipping proxy startup"
+            return 1
+        fi
+    fi
+
+    procd_open_instance
+    procd_set_param command "$CORE_BIN" -d /tmp/mihomo-work -f /etc/mihomo/config.yaml
+    procd_set_param respawn 3600 5 5
+    procd_set_param limits core="0 0"
+    procd_close_instance
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 内存与闪存的双重瘦身：UPX 陷阱、MRS 规则与配置文件剥离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            将二进制转移到 <code>/tmp</code> 后，压力会从“闪存空间”转移到“物理 RAM 上限”。许多教程盲目推荐用 UPX 压缩 Go 二进制以节省空间，但在嵌入式设备上，UPX 往往是触发 OOM（Out of Memory）的元凶。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">优化手段</th>
+                                        <th class="p-3 font-semibold">磁盘 / tmpfs 占用变化</th>
+                                        <th class="p-3 font-semibold">运行时物理内存开销</th>
+                                        <th class="p-3 font-semibold">嵌入式路由器适用性结论</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">UPX 压缩二进制运行</td>
+                                        <td class="p-3">体积减小约 60%（如 24MB 压至 9MB）</td>
+                                        <td class="p-3">启动时全量解压至匿名内存页，无法共享代码段，额外多耗 25MB+ RAM</td>
+                                        <td class="p-3">128MB/256MB 内存设备极易 OOM，得不偿失</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">按需裁剪编译（Build Tags）</td>
+                                        <td class="p-3">sing-box 剔除不用的入站/数据库模块可缩至 10MB 内</td>
+                                        <td class="p-3">代码段按页按需换入（mmap），内存占用最低</td>
+                                        <td class="p-3">最优解法，既省空间又省物理内存</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">GeoSite DAT 换为 MRS/SRS</td>
+                                        <td class="p-3">从 15MB+ 全量库降至不足 800KB 按需子集</td>
+                                        <td class="p-3">避免一次性构建庞大正则/前缀树，峰值内存可降 50MB 以上</td>
+                                        <td class="p-3">所有小内存 OpenWrt 路由器的必选项</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>profile.store-selected: false</code></td>
+                                        <td class="p-3">避免持续向闪存写入 <code>cache.db</code></td>
+                                        <td class="p-3">若开启持久化则工作目录必须指向 <code>/tmp</code></td>
+                                        <td class="p-3">防止 JFFS2 坏块的关键配置开关</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程落地路线：固件内置 SquashFS、/tmp 引导与 Extroot 的选型决策
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际规划家庭或分支机构路由部署时，不应只有单一手段，而应根据设备硬件接口和版本迭代频率匹配对应的存储层级：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>16MB Flash + 128MB RAM（无 USB）：</strong>严禁安装带全套前端 UI 的重型插件（如自带十余个依赖二进制的聚合套件）。应使用 OpenWrt ImageBuilder 剔除无用驱动，仅打包 <code>nftables</code> 与精简调度脚本至 SquashFS，开机后通过内网 HTTP 拉取精简内核至 <code>/tmp</code> 运行，并限制 <code>GOMEMLIMIT</code> 防止内存溢出。</li>
+                            <li><strong>32MB Flash + 256MB/512MB RAM（无 USB）：</strong>可用 SquashFS 固化一个稳定版精简内核（利用 XZ 压缩通常能压到 6–8MB），将所有的规则集 <code>.mrs</code>/<code>.srs</code>、<code>cache.db</code> 和订阅配置文件全部指向 <code>/tmp</code> 目录，兼顾断电即通与零闪存磨损。</li>
+                            <li><strong>带 USB 3.0 的老旧主机：</strong>使用 <code>block-mount</code> 将固态硬盘盒或高耐久工业 U 盘挂载为 Extroot，把整个 <code>/overlay</code> 迁移出去。同时在 <code>/etc/config/fstab</code> 中务必配置合理超时，确保外置盘意外拔出时路由器仍能回退基础路由通信。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">小内存环境为 Go 代理内核注入内存软上限（procd env）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 在 procd_open_instance 内限制 Go GC 触发阈值，防止吞噬全部 tmpfs 与系统内存
+procd_set_param env GOMEMLIMIT="64MiB" GOGC="50"</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 路由器存储规划常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 16MB Flash 的路由器在写入代理内核后经常出现配置无法保存甚至重启失忆？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OpenWrt 将系统分区划分为只读的 SquashFS 和可写的 overlay 分区。16MB 闪存除去引导程序、无线校准数据与基础内核后，可用 overlay 空间往往不足 6MB。一旦强行放入十余兆的代理内核或 GeoData，overlay 会彻底写满并触发只读保护，随后对 UCI 配置的修改将无法落盘，重启后就会恢复到写满前的旧状态。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：删除 overlay 里的文件为什么有时 df -h 显示的可用空间并没有立刻释放？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">原因主要有两点。第一，如果删除的是预打包在 SquashFS 只读固件里的原始文件，OverlayFS 只是在可写层创建一个 whiteout 标记文件，底层只读镜像占用的块并不会减少。第二，在 JFFS2 等闪存文件系统上，删除大文件后需要等待内核后台垃圾回收线程完成擦除块整理，或者需要清理残留的旧日志文件后才会真正腾出空间。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：把 Mihomo 或 sing-box 二进制和规则库放到 /tmp 目录有什么利弊？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">/tmp 挂载在 tmpfs 内存文件系统上，读写速度极快且完全不消耗 SPI NOR 或 NAND 闪存的擦写寿命，非常适合存放频繁更新的订阅文件、缓存数据库和大型规则集。缺点是内存容量有限且断电即失，因此适合内存充裕但闪存紧张的机器，并且必须配合开机自启脚本从局域网或内网服务器重新拉取运行文件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：SPI NOR 闪存与 SPI NAND 闪存在高频写入场景下的耐受度差多少？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见 16MB 和 32MB 的 SPI NOR 闪存擦除块较大且写入速度慢，单块擦写寿命通常在数万到十万次之间，缺乏复杂硬件磨损均衡时持续写入日志极易触发卡顿与块损坏。SPI NAND 容量通常在 128MB 以上并配合 UBI 卷管理实现磨损均衡，容错率明显更高，但仍不建议将高频订阅刷新或监控数据库直接落盘。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：使用 UPX 压缩 Mihomo 或 sing-box 可执行文件能彻底解决空间问题吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">UPX 压缩通常能把 25MB 左右的 Go 二进制缩小到 8MB 至 10MB，但对 16MB 闪存路由器依然过大，且会带来严重的内存副作用。UPX 在运行启动时需要将完整二进制解压进匿名内存页，导致进程常驻内存瞬间暴涨，反而容易把 128MB 或 256MB 内存的小路由器直接触发 OOM 杀死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在 OpenWrt 固件编译阶段直接内置二进制比开机后 opkg 安装更省空间？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在固件编译阶段放入的文件会被打包进 SquashFS 只读分区，采用高压缩率的 XZ 或 Zstd 块级压缩算法，压缩率远高于运行时的 JFFS2 动态写入。对于确定长期不换的精简版内核与核心脚本，直接通过定制固件或 ImageBuilder 压入 SquashFS 能省出大量可写空间留给配置与运行态缓存。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：开机启动时从远端拉取二进制文件到 /tmp 存在哪些网络死锁风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最大的风险是鸡生蛋死锁，也就是路由器刚开机时尚未拉起代理内核，如果下载链接指向被屏蔽或解析依赖代理的域名，脚本就会无限卡死。正确做法是将内核与规则托管在纯直连的国内对象存储、本地 NAS 或通过可直连的 IP 与固定域名下载，并配合本地回退策略确保即使下载失败也不影响基础路由拨号与 DHCP 服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：路由器拥有 256MB 内存时，/tmp 默认分配了多少上限以及如何调整？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Linux 和 OpenWrt 默认为 tmpfs 分配物理内存总量的百分之五十作为上限，也就是说 256MB 内存机器的 /tmp 上限约为 128MB。但 tmpfs 与内核进程共享同一块物理内存，不能只看目录上限。如果在 256MB 机器上往 /tmp 塞入 50MB 文件，实际留给内核、Wi-Fi 驱动和代理进程的内存只剩 200MB 左右，极易引发内存耗尽。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如何判断是该把规则保留在内存还是启用精简 GeoData 格式如 MRS？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统的 GeoSite 全量 DAT 文件动辄十余兆，解析进内存后还会膨胀数倍。对于闪存和内存双受限的嵌入式 OpenWrt，应当弃用全量 DAT，改用 Mihomo 原生的 MRS 二进制规则集或 sing-box 的 SRS 格式，只按需拉取当前分流策略真正用到的几个分类，这样既能把磁盘占用压到 1MB 以内，又能把解析内存降到最低。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如果路由器有 USB 接口，Extroot 挂载 U 盘和 /tmp 内存盘方案该如何抉择？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果路由器具备稳定的 USB 3.0 或 2.0 接口且对持久化和日志审计有刚需，使用高质量工业级 U 盘或固态硬盘做 Extroot 扩容能获得数 GB 空间，彻底摆脱容量焦虑。但廉价 U 盘在长期高温下容易掉盘导致系统崩溃；而对于无 USB 接口的 16MB 或 32MB 机器，基于 /tmp 内存盘配合精简规则是最安全零硬件成本的架构。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mihomo-geodata-mode-mrs-dat-mmdb-memory.html" class="text-cyan-400 hover:underline">GeoData 瘦身：MRS 与 DAT 内存对比 &rarr;</a>
+                            <a href="openwrt-passwall-vs-openclash-vs-homeproxy.html" class="text-cyan-400 hover:underline">OpenWrt 代理插件架构对比 &rarr;</a>
+                            <a href="openwrt-fw4-nftables-d-custom-hook-development.html" class="text-cyan-400 hover:underline">fw4 自定义 nft 扩展开发 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">软硬路由出海部署避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

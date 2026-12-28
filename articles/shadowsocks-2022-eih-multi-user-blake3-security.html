@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shadowsocks 2022 EIH 扩展身份头与多用户密钥体系：BLAKE3 密钥派生及防多用户串联攻击设计 - 航线引航</title>
+    <meta name="description" content="依据 SIP022 规范拆解 2022-blake3-aes-128-gcm 多用户架构下的 Extensible Identity Header 认证流程与单端泄露隔离机制。">
+    <meta name="keywords" content="Shadowsocks 2022,EIH 扩展身份头,SIP022,BLAKE3 密钥派生,多用户密钥,2022-blake3-aes-128-gcm,单端口多用户">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/shadowsocks-2022-eih-multi-user-blake3-security">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Shadowsocks 2022 EIH 扩展身份头与多用户密钥体系：BLAKE3 密钥派生及防多用户串联攻击设计 - 航线引航">
+    <meta property="og:description" content="依据 SIP022 规范拆解 2022-blake3-aes-128-gcm 多用户架构下的 Extensible Identity Header 认证流程与单端泄露隔离机制。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/shadowsocks-2022-eih-multi-user-blake3-security">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Shadowsocks 2022 EIH 扩展身份头与多用户密钥体系：BLAKE3 密钥派生及防多用户串联攻击设计",
+      "description": "依据 SIP022 规范拆解 2022-blake3-aes-128-gcm 多用户架构下的 Extensible Identity Header 认证流程与单端泄露隔离机制。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/shadowsocks-2022-eih-multi-user-blake3-security"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Shadowsocks 2022 规范中的 EIH（扩展身份头）解决什么痛点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在传统单密码 Shadowsocks 模型中，如果多个用户共享同一端口，服务端无法直接区分具体是哪个用户发起连接，必须为每位用户单独分配端口或逐一尝试所有密钥解密首包。EIH 允许在同一个监听端口内通过固定 16 字节身份头直接索引用户密钥，既实现单端口多用户隔离，又避免服务端遭受逐个试密钥带来的 CPU 放大攻击。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么多用户 EIH 客户端需要配置两段用冒号分隔的 Base64 密钥？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 SIP022 多用户部署中，客户端的 password 字段格式为服务器密钥与用户独立密钥以英文冒号拼接（例如 iPSK:uPSK）。其中前一段主密钥用于派生身份头的加密密钥，后一段用户密钥才真正参与该用户业务数据流的会话加密与身份验证。这种分层机制确保客户端即便共享节点端口，也各自持有独立的业务密钥。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "服务端在收到 EIH 报文时如何用 O(1) 复杂度定位对应用户？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "服务端预先对每位合法用户的 uPSK 计算 BLAKE3 摘要并截取前 16 字节作为其公开用户身份哈希（identity hash），存入内存哈希表。收到连接首包后，服务端先用服务端主密钥 iPSK 与报文 Salt 派生身份头密钥并解密出 16 字节身份标识，随即在哈希表中以 O(1) 复杂度精确查出目标用户，随后用该用户的 uPSK 验证后续正式协议头。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果某位普通用户的 uPSK 不慎泄露，会影响同一端口下的其他用户吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "只要攻击者没有同时拿到服务端主密钥 iPSK 且攻击对象之间不共用同一段 uPSK，其他用户的会话流加密密钥完全独立。但需要清醒认识到，如果所有客户端都同时持有相同的 iPSK 密钥，掌握任一合法账号的用户在截取他人流量后能够剥离外层 EIH 并知晓该连接属于哪个身份哈希，而无法解密对方受各自 uPSK 保护的载荷数据。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 SIP022 规范规定 EIH 仅适用于 AES 系列密码套件而不用于 ChaCha20？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 SIP022 规范定义，Extensible Identity Header 的单块加密采用的是原始 AES-128 或 AES-256 块密码（ECB 模式下单 16 字节分组直接异或或加密身份哈希，对应具体密钥长度）。因此 EIH 官方规范仅针对 2022-blake3-aes-128-gcm 与 2022-blake3-aes-256-gcm 套件定义，2022-blake3-chacha20-poly1305 通常不用于多用户 EIH。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 Shadowsocks 2022 的密钥不再支持普通任意字符串密码而强制要求 Base64 随机字节？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统 Shadowsocks 采用 EVP_BytesToKey 从人类可读密码派生密钥，熵值低且容易被离线字典暴力破解。SIP022 彻底废除了弱口令派生，规定密钥必须为经 Base64 编码的 16 字节（AES-128）或 32 字节（AES-256 与 ChaCha20）密码学真随机数，直接提供完整 128 位或 256 位安全强度。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "EIH 头部的加密在多跳串联转发（中转链路）中能起到防关联作用吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "每一条客户端到接入节点的连接都会随机生成 16 字节（或 32 字节）Salt 并使用 BLAKE3 派生一次性 EIH 密钥，因此网络窃听者在外部观察不到固定的明文用户 ID 字节，不同连接上的 EIH 密文完全呈现高熵随机分布，防止通过固定身份标签对用户跨会话行为进行串联追踪。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 EIH 多用户模式时，客户端与服务端系统时间不同步会出现什么错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "无论是否开启 EIH，Shadowsocks 2022 的 Fixed-Length Header 中都强制包含 8 字节 Unix 秒级时间戳，服务端默认只接受前后 30 秒时间窗口内的请求。如果任意一方时钟偏移超过 30 秒，服务端会在解密固定长度头后立刻丢弃或静默关闭连接，日志通常会记录 invalid timestamp 错误。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么部分早期客户端不支持带冒号的 EIH 多用户密钥配置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分早期仅实现单用户 SIP022 草案的客户端只将 password 解析为单个 Base64 密钥并校验解码后字节长度是否等于 16 或 32。当遇到包含冒号的多段密钥格式时，客户端会因 Base64 解码报错或长度不符而拒绝启动。目前现代 sing-box、mihomo 与主流客户端均已按新规范支持冒号分隔的多用户密码。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在单用户自建场景下，是否有必要强行开启 EIH 多用户密钥配置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果整个端口仅供个人设备使用且不需要按用户区分流量配额，单密钥模式不仅配置更简洁、兼容全部支持 SS-2022 的内核与套件（包括 ChaCha20），而且每个连接还可减少额外的 EIH 头部字节开销与身份哈希表查询步骤。只有多租户分账或需要按设备独立吊销凭证时才需要启用 EIH。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">密码安全架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">密码安全 · 152</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">规范参考：SIP022 / BLAKE3 KDF / EIH</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Shadowsocks 2022 EIH 扩展身份头与多用户密钥体系：BLAKE3 密钥派生及防多用户串联攻击设计
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        依据 SIP022 规范拆解 2022-blake3-aes-128-gcm 多用户架构下的 Extensible Identity Header 认证流程与单端泄露隔离机制。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：从单密钥共享到多用户 O(1) 隔离的密码学演进</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            传统 Shadowsocks（AEAD 2017）如果要在一台服务器上支持多个用户，往往只能为每个用户绑定不同监听端口（如 10001、10002…），或者依赖 ShadowsocksR 的协议插件通过明文/弱混淆 ID 区分租户。多端口不仅消耗海量防火墙规则，还暴露出“一端口一用户”的流量关联特征；而逐密钥暴力试解（Trial Decryption）则让服务端在面对大并发未知流量时极易遭受 CPU 耗尽拒绝服务。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            Shadowsocks 2022（SIP022）引入的 <strong>Extensible Identity Header（EIH，扩展身份头）</strong> 机制，通过“服务端主密钥 + 用户独立密钥 + BLAKE3 KDF”双层密码体系，实现了单端口下的多用户密文隐身、O(1) 查表鉴权与会话密钥隔离。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 BLAKE3 密钥派生体系与传统 HKDF 的代差
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            SIP022 彻底摒弃了早期的 <code>EVP_BytesToKey</code> 与 <code>HKDF-SHA1</code>，全面转向密码学哈希函数 <strong>BLAKE3</strong> 的内置密钥派生模式（Key Derivation Mode）。这一改动不仅消除低熵密码风险，也让每次连接建立的密钥派生耗时降至亚微秒级。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>强制真随机 Base64 密钥：</strong><code>2022-blake3-aes-128-gcm</code> 要求 16 字节密钥（Base64 编码后固定 24 字符含等号填充）；<code>2022-blake3-aes-256-gcm</code> 与 <code>2022-blake3-chacha20-poly1305</code> 要求 32 字节密钥（Base64 编码后固定 44 字符）。</li>
+                            <li><strong>上下文绑定派生：</strong>单用户会话子密钥直接通过 <code>blake3::derive_key("shadowsocks 2022 session subkey", PSK || Salt)</code> 生成，将 Salt 直接揉入 KDF 上下文，避免重用历史密钥材料。</li>
+                            <li><strong>重放窗口强制校验：</strong>固定长度请求头内嵌入 8 字节大端序 Unix 秒级时间戳，结合 Salt 历史缓存（Replay Cache）使任意截获的重放探测包无法在 30 秒外或同窗口内二次生效。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 EIH（扩展身份头）双密钥封装与字节布局拆解
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在开启 EIH 的多用户模式下，服务端与每位客户端共同维护两级密钥：服务端全局的 <code>iPSK</code>（Identity Pre-Shared Key，用于识别身份），以及每个用户独享的 <code>uPSK</code>（User Pre-Shared Key，用于解密实际数据帧）。客户端配置中通过冒号将两者串联为 <code>&lt;iPSK&gt;:&lt;uPSK&gt;</code>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>+------------------+----------------------------------+------------------------------+
+|   Client Salt    |   Encrypted EIH Block (16 bytes) |  Fixed-Length &amp; Payload      |
+|  (16 / 32 bytes) |   AES_ENC(EIH_Key, IdentityHash) |  Encrypted with uPSK subkey  |
++------------------+----------------------------------+------------------------------+
+        |                        |                                    |
+        v                        v                                    v
+  明文随机 Salt      EIH_Key = BLAKE3_KDF(iPSK || Salt)    SessionKey = BLAKE3_KDF(uPSK || Salt)
+                     IdentityHash = BLAKE3(uPSK)[0..16]    校验 Timestamp + SOCKS 目标地址</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            由于每一个 TCP 连接或 UDP 会话都有独立的随机 <code>Salt</code>，同一用户连续发起两次请求时，网络层看到的 <code>Encrypted EIH Block</code> 密文完全不同，外部被动嗅探者无法通过固定的字节指纹判断两次连接是否来自同一个用户账号。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 服务端 O(1) 路由与防多用户串联攻击安全边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在工程安全模型上，EIH 既要保障高性能路由，也必须清晰界定不同威胁模型下的攻防边界：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">威胁场景 / 攻击维度</th>
+                                        <th class="p-3 font-semibold">传统单密钥试解架构</th>
+                                        <th class="p-3 font-semibold">SIP022 EIH 双密钥体系</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">海量垃圾连接扫描探测</td>
+                                        <td class="p-3">服务端须遍历全部 N 个用户密钥依次解密，CPU 开销呈 O(N) 线性爆炸</td>
+                                        <td class="p-3">仅执行一次 BLAKE3 + AES 解出 16 字节哈希并查表，未知哈希直接 O(1) 抛弃</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">单用户密钥泄露横向移动</td>
+                                        <td class="p-3">多用户共用单密码时，一人泄密即全员流量遭旁路解密</td>
+                                        <td class="p-3">每位用户持有独立 <code>uPSK</code>，B 用户泄密完全无法解密 A 用户的会话载荷</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">同租户关联风险（已知 iPSK）</td>
+                                        <td class="p-3">不同端口可被网路层直接按端口区分归属</td>
+                                        <td class="p-3">同节点持相同 <code>iPSK</code> 的恶意用户旁路嗅探时，能剥出他人的 <code>IdentityHash</code> 进行会话归因，但仍解不开正文</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">无条件服务端防主动探测</td>
+                                        <td class="p-3">早期实现存在响应时间侧信道差异</td>
+                                        <td class="p-3">EIH 与固定头校验失败时采用静默丢弃或随机延时策略，避免暴露端口协议特征</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            正因第三行提到的同租户旁路关联边界（拥有同一 <code>iPSK</code> 的用户能计算同节点他人的 <code>IdentityHash</code> 从而统计其上线频次），如果对多租户隐私隔离要求极高，工程上建议结合外层加密传输（如前置隧道或独立端口分段），或在多人分组间分配不同的服务端 <code>iPSK</code> 监听组。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 密码套件限制与多端配置对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在部署 <code>2022-blake3-*</code> 家族协议时，必须注意并非所有套件都支持 EIH 扩展头，同时多用户链式密钥的长度必须严格与算法块大小匹配。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">加密方法名</th>
+                                        <th class="p-3 font-semibold">密钥原始长度 / Salt 长度</th>
+                                        <th class="p-3 font-semibold">是否支持 EIH 多用户</th>
+                                        <th class="p-3 font-semibold">适用硬件环境</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>2022-blake3-aes-128-gcm</code></td>
+                                        <td class="p-3">16 字节 / 16 字节</td>
+                                        <td class="p-3 text-emerald-400 font-semibold">原生支持（16 字节 AES-128 单块加密）</td>
+                                        <td class="p-3">带 AES-NI 或 ARMv8 Crypto 指令集的现代服务器与手机，性价比最高</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>2022-blake3-aes-256-gcm</code></td>
+                                        <td class="p-3">32 字节 / 32 字节</td>
+                                        <td class="p-3 text-emerald-400 font-semibold">原生支持（256 位密钥加密 16 字节块）</td>
+                                        <td class="p-3">高合规安全要求场景，密钥轮换与算力开销略高于 AES-128</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>2022-blake3-chacha20-poly1305</code></td>
+                                        <td class="p-3">32 字节 / 32 字节</td>
+                                        <td class="p-3 text-rose-400 font-semibold">规范不支持 EIH</td>
+                                        <td class="p-3">无硬件 AES 加速的纯软件 MIPS/ARM 嵌入式路由器单用户部署</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 sing-box 与 mihomo 服务端/客户端工程配置示例
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            部署多用户 EIH 时，最常见的配置失误是 <code>iPSK</code> 与 <code>uPSK</code> 字节长度不符（例如把 32 字节密钥填进了 <code>aes-128-gcm</code> 配置里）。下面给出标准的密钥生成指令与 sing-box 服务端及客户端完整 JSON 结构：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">生成 16 字节标准随机密钥及 sing-box EIH 多用户配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 生成两段 16 字节 Base64 密钥（分别用作服务端 iPSK 与用户 uPSK）
+openssl rand -base64 16
+# 示例输出 iPSK:  6u2s7H8n5K9qW1eX4zY0rA==
+# 示例输出 uPSK1: mP4vB9cN2xZ7kL3jH6gF1Q==
+
+// sing-box 服务端 inbound 片段
+{
+  "type": "shadowsocks",
+  "tag": "ss2022-multi",
+  "listen": "::",
+  "listen_port": 8443,
+  "method": "2022-blake3-aes-128-gcm",
+  "password": "6u2s7H8n5K9qW1eX4zY0rA==",
+  "users": [
+    { "name": "alice", "password": "mP4vB9cN2xZ7kL3jH6gF1Q==" },
+    { "name": "bob",   "password": "qW8eR5tY2uI9oP4aS7dF3G==" }
+  ]
+}
+
+// sing-box 客户端 outbound 片段（alice 使用 iPSK:uPSK 格式）
+{
+  "type": "shadowsocks",
+  "tag": "ss2022-out",
+  "server": "edge.example.com",
+  "server_port": 8443,
+  "method": "2022-blake3-aes-128-gcm",
+  "password": "6u2s7H8n5K9qW1eX4zY0rA==:mP4vB9cN2xZ7kL3jH6gF1Q=="
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            上线后，管理员若需要吊销 <code>alice</code> 的访问权限，只需在服务端 <code>users</code> 数组中移除 <code>alice</code> 的记录并重载配置，完全无需更换服务端主 <code>iPSK</code>，其余用户（如 <code>bob</code>）的连接密钥与订阅配置均可保持零改动继续运行。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Shadowsocks 2022 EIH 常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Shadowsocks 2022 规范中的 EIH（扩展身份头）解决什么痛点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在传统单密码 Shadowsocks 模型中，如果多个用户共享同一端口，服务端无法直接区分具体是哪个用户发起连接，必须为每位用户单独分配端口或逐一尝试所有密钥解密首包。EIH 允许在同一个监听端口内通过固定 16 字节身份头直接索引用户密钥，既实现单端口多用户隔离，又避免服务端遭受逐个试密钥带来的 CPU 放大攻击。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么多用户 EIH 客户端需要配置两段用冒号分隔的 Base64 密钥？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 SIP022 多用户部署中，客户端的 password 字段格式为服务器密钥与用户独立密钥以英文冒号拼接（例如 iPSK:uPSK）。其中前一段主密钥用于派生身份头的加密密钥，后一段用户密钥才真正参与该用户业务数据流的会话加密与身份验证。这种分层机制确保客户端即便共享节点端口，也各自持有独立的业务密钥。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：服务端在收到 EIH 报文时如何用 O(1) 复杂度定位对应用户？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">服务端预先对每位合法用户的 uPSK 计算 BLAKE3 摘要并截取前 16 字节作为其公开用户身份哈希（identity hash），存入内存哈希表。收到连接首包后，服务端先用服务端主密钥 iPSK 与报文 Salt 派生身份头密钥并解密出 16 字节身份标识，随即在哈希表中以 O(1) 复杂度精确查出目标用户，随后用该用户的 uPSK 验证后续正式协议头。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如果某位普通用户的 uPSK 不慎泄露，会影响同一端口下的其他用户吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">只要攻击者没有同时拿到服务端主密钥 iPSK 且攻击对象之间不共用同一段 uPSK，其他用户的会话流加密密钥完全独立。但需要清醒认识到，如果所有客户端都同时持有相同的 iPSK 密钥，掌握任一合法账号的用户在截取他人流量后能够剥离外层 EIH 并知晓该连接属于哪个身份哈希，而无法解密对方受各自 uPSK 保护的载荷数据。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么 SIP022 规范规定 EIH 仅适用于 AES 系列密码套件而不用于 ChaCha20？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 SIP022 规范定义，Extensible Identity Header 的单块加密采用的是原始 AES-128 或 AES-256 块密码（ECB 模式下单 16 字节分组直接异或或加密身份哈希，对应具体密钥长度）。因此 EIH 官方规范仅针对 2022-blake3-aes-128-gcm 与 2022-blake3-aes-256-gcm 套件定义，2022-blake3-chacha20-poly1305 通常不用于多用户 EIH。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么 Shadowsocks 2022 的密钥不再支持普通任意字符串密码而强制要求 Base64 随机字节？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统 Shadowsocks 采用 EVP_BytesToKey 从人类可读密码派生密钥，熵值低且容易被离线字典暴力破解。SIP022 彻底废除了弱口令派生，规定密钥必须为经 Base64 编码的 16 字节（AES-128）或 32 字节（AES-256 与 ChaCha20）密码学真随机数，直接提供完整 128 位或 256 位安全强度。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：EIH 头部的加密在多跳串联转发（中转链路）中能起到防关联作用吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">每一条客户端到接入节点的连接都会随机生成 16 字节（或 32 字节）Salt 并使用 BLAKE3 派生一次性 EIH 密钥，因此网络窃听者在外部观察不到固定的明文用户 ID 字节，不同连接上的 EIH 密文完全呈现高熵随机分布，防止通过固定身份标签对用户跨会话行为进行串联追踪。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 EIH 多用户模式时，客户端与服务端系统时间不同步会出现什么错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">无论是否开启 EIH，Shadowsocks 2022 的 Fixed-Length Header 中都强制包含 8 字节 Unix 秒级时间戳，服务端默认只接受前后 30 秒时间窗口内的请求。如果任意一方时钟偏移超过 30 秒，服务端会在解密固定长度头后立刻丢弃或静默关闭连接，日志通常会记录 invalid timestamp 错误。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么部分早期客户端不支持带冒号的 EIH 多用户密钥配置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分早期仅实现单用户 SIP022 草案的客户端只将 password 解析为单个 Base64 密钥并校验解码后字节长度是否等于 16 或 32。当遇到包含冒号的多段密钥格式时，客户端会因 Base64 解码报错或长度不符而拒绝启动。目前现代 sing-box、mihomo 与主流客户端均已按新规范支持冒号分隔的多用户密码。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在单用户自建场景下，是否有必要强行开启 EIH 多用户密钥配置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果整个端口仅供个人设备使用且不需要按用户区分流量配额，单密钥模式不仅配置更简洁、兼容全部支持 SS-2022 的内核与套件（包括 ChaCha20），而且每个连接还可减少额外的 EIH 头部字节开销与身份哈希表查询步骤。只有多租户分账或需要按设备独立吊销凭证时才需要启用 EIH。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="shadowsocks-2022-blake3-anti-replay-guide.html" class="text-cyan-400 hover:underline">SS-2022 BLAKE3 防重放窗口解析 &rarr;</a>
+                            <a href="aead-chacha20-poly1305-aes-gcm-arm-x86.html" class="text-cyan-400 hover:underline">AES-GCM 与 ChaCha20 硬件指令集对比 &rarr;</a>
+                            <a href="ntp-chrony-clock-skew-totp-ss2022-failure.html" class="text-cyan-400 hover:underline">时间偏差导致的 SS-2022 断连排障 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">协议安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

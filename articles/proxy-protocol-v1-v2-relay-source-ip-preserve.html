@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PROXY Protocol v1 与 v2（Binary TLV）透传工程：在中转链路上向后端 Nginx/Xray 还原真实来访 IP - 航线引航</title>
+    <meta name="description" content="对比文本格式 v1 与二进制高效 v2 头部规范，解决经过 HAProxy/Realm/Nginx 四层转发后服务端日志与审计全变成 127.0.0.1 的问题。">
+    <meta name="keywords" content="PROXY Protocol v1,PROXY Protocol v2,Binary TLV,中转透传真实 IP,HAProxy send-proxy-v2,Nginx proxy_protocol,Xray xver">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/proxy-protocol-v1-v2-relay-source-ip-preserve">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="PROXY Protocol v1 与 v2（Binary TLV）透传工程：在中转链路上向后端 Nginx/Xray 还原真实来访 IP - 航线引航">
+    <meta property="og:description" content="对比文本格式 v1 与二进制高效 v2 头部规范，解决经过 HAProxy/Realm/Nginx 四层转发后服务端日志与审计全变成 127.0.0.1 的问题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/proxy-protocol-v1-v2-relay-source-ip-preserve">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "PROXY Protocol v1 与 v2（Binary TLV）透传工程：在中转链路上向后端 Nginx/Xray 还原真实来访 IP",
+      "description": "对比文本格式 v1 与二进制高效 v2 头部规范，解决经过 HAProxy/Realm/Nginx 四层转发后服务端日志与审计全变成 127.0.0.1 的问题。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/proxy-protocol-v1-v2-relay-source-ip-preserve"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么经过 HAProxy、Nginx stream 或 Realm 转发后，后端看到的客户端 IP 全是中转机 IP？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在用户态四层端口转发模型中，中转进程首先在本地终止了客户端的 TCP 连接，随后以中转机自身的套接字向远端目标服务器发起一条全新的出站 TCP 连接。因为外层网络报文已经被中转机重新封装，后端内核从 socket 对端读取到的自然只能是中转机的出口公网 IP 或回环地址 127.0.0.1。要恢复最初来访者的源地址，必须在转发建立后、应用数据之前显式附加 PROXY Protocol 头部。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PROXY Protocol 与 HTTP 的 X-Forwarded-For 请求头有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "X-Forwarded-For 工作在七层明文 HTTP 协议内，如果前置节点本身是四层透明转发、或者转发的是 HTTPS/TLS 加密流与 VLESS/Trojan 代理流，前置节点根本无法拆开 TLS 密文去插入 HTTP 头。而 PROXY Protocol 工作在四层连接建连后的最前导字节，独立于 TLS 和 HTTP 存在，因此在 TLS 握手开始之前就能把真实来访 IP 与端口无损传递到后端。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PROXY Protocol v1 与 v2（二进制）在格式和解析开销上有什么核心差异？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "v1 采用人类可读的 ASCII 文本行格式（如 PROXY TCP4 源IP 目的IP 源端口 目的端口），结尾以回车换行界定，最长可达 108 字节，需要后端逐字符解析扫描；v2 则采用固定的 12 字节二进制魔数签名开头，紧跟版本命令、地址族长度和紧凑网络字节序二进制 IP，不仅解析零字符串分配，还支持携带可选的 TLV 扩展字段（如原始 SNI、ALPN 或认证信息），同时原生支持 Unix 域套接字和部分场景下的连接保活心跳。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果在发送端开启了 PROXY Protocol，但后端服务忘记开启对应解析开关会怎样？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这会导致协议解析立即崩溃。后端（如未加 proxy_protocol 指令的 Nginx 或未设 acceptProxyProtocol 的 Xray）会把前导的 PROXY 字符串或 12 字节二进制魔数当作正常 HTTP 请求行或 TLS ClientHello 字节流去解析，从而立即报错返回 400 Bad Request、TLS 握手失败，或者直接发送 TCP RST 切断连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么绝对禁止将开启了 acceptProxyProtocol 的后端端口直接裸露在公网上？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PROXY Protocol 协议本身不包含密码学签名鉴权，任何能直接连上该监听端口的客户端都可以自己手写一行伪造的 PROXY TCP4 头，把来源 IP 篡改成任意受信任的内网 IP 或白名单地址（IP 欺骗攻击）。因此，开启了接收 PROXY Protocol 的后端端口必须通过防火墙或绑定回环地址 127.0.0.1，仅允许受信任的指定前端中转机访问。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xray-core 的 fallback 配置里 xver 参数分别代表什么含义？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Xray-core 的 fallback 配置项中，xver 为 0 表示回落转发时不发送 PROXY Protocol 头部；设为 1 表示发送文本格式的 PROXY Protocol v1；设为 2 表示发送二进制格式的 PROXY Protocol v2。当后端 Nginx 监听在 127.0.0.1 并在 listen 指令末尾带有 proxy_protocol 参数时，Xray 的 xver 设为 1 或 2 即可让 Nginx 日志精确记录真实访客 IP。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果中转机把真实客户端流量通过公网发往跨境落地机，开启 PROXY Protocol 会暴露明文特征吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会。如果直接在无加密的公网 TCP 链路上由国内中转机向海外落地机发送 PROXY Protocol v1（以明文 PROXY 开头）或 v2 头部，首包的固定魔数特征完全暴露在骨干网路由器的视野中，不仅容易触发特征识别，还可能泄露源用户 IP。跨公网中转如果需要传递真实 IP，应当将该行为包裹在加密隧道内（如专线、WireGuard 或 TLS 封装内部）执行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PROXY Protocol v2 的 TLV 扩展字段有哪些常见工程用途？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Binary v2 规范在固定地址载荷之后允许追加若干 Type-Length-Value（TLV）三元组。例如 PP2_TYPE_ALPN（0x01）可传达前置节点观测到的 ALPN 协议；PP2_TYPE_AUTHORITY（0x02）可用于透传 TLS 握手的 SNI 主机名；云厂商负载均衡（如 AWS NLB 或阿里云 CLB）还会通过自定义 TLV 字段传递虚拟私有云连接 ID（VPCE ID），便于后端做多租户审计。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么后端 Nginx 同时处理本地直连与中转过来的流量时不能共用同一个监听端口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为标准 listen 443 ssl 与 listen 443 ssl proxy_protocol 的首包语法完全互斥。同一个端口一旦强制要求 proxy_protocol，普通浏览器直接访问就会因缺少 PROXY 前导头而握手失败；反之亦然。若需同时兼容两种来源，应当让中转流走独立端口（如 127.0.0.1:8443 proxy_protocol），而直连流走标准 443 端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Realm 或 HAProxy 中转配置中，如何区分接收 PROXY Protocol 与发送 PROXY Protocol？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HAProxy 中用 accept-proxy 表示在 frontend 入口接收上游发来的 PROXY 头，用 send-proxy（v1）或 send-proxy-v2（v2）表示在 backend 出口向下游发送头部。在 Realm 中同理通过 listen_proxy 与 remote_proxy 两个独立布尔开关分别控制入站剥离与出站注入，避免误把前段收到的头重复叠加发送给不支持的下游。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">中转与源 IP 透传</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">源 IP 透传 · 155</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">规范基准：HAProxy PROXY Protocol v1/v2 / Nginx / Xray</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        PROXY Protocol v1 与 v2（Binary TLV）透传工程：在中转链路上向后端 Nginx/Xray 还原真实来访 IP
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        对比文本格式 v1 与二进制高效 v2 头部规范，解决经过 HAProxy/Realm/Nginx 四层转发后服务端日志与审计全变成 127.0.0.1 的问题。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：当你的服务端审计日志全部变成 127.0.0.1 时发生了什么</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在本机通过 Nginx <code>stream</code> 复用 443 端口、用 HAProxy 做四层端口转发，或者让 Xray/Trojan 将非代理流量回落（Fallback）给本地 Nginx 网站时，运维人员几乎都会第一时间撞见一个尴尬现象：后端访问日志、Fail2ban 封禁策略和限流规则看到的客户端源 IP 全部变成了 <code>127.0.0.1</code> 或中转机内网 IP。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在无法修改七层加密密文（如直通转发 TLS 流量）的四层链路中，由 HAProxy 团队制定的 <strong>PROXY Protocol</strong> 正是解决这一问题的标准带内信令协议。本文系统拆解 v1 文本帧与 v2 二进制 TLV 规范，并给出多组件协同防踩坑配置。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 四层转发为什么会丢失源 IP，而 PROXY Protocol 如何还原
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            任何工作在用户态的 TCP 四层反向代理（例如 Nginx stream、HAProxy、Realm 或 Xray Fallback）都是通过“前段收包 -> 内核拆包 -> 另起一条新 TCP Socket 发往后端”的两段式连接完成的。因为后端收到的是中转进程新发起的 TCP 握手，操作系统协议栈记录的对端地址自然是中转机的出口地址。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>真实客户端 (198.51.100.25:54321)
+   │  [TCP 握手 + 原始 TLS ClientHello]
+   ▼
+前置分流层 (Nginx stream / Xray Fallback / HAProxy)
+   │  新建本地连接至 127.0.0.1:8080，在首包前抢先写入 PROXY 头：
+   │  [PROXY TCP4 198.51.100.25 203.0.113.10 54321 443\r\n] + [原始 TLS ClientHello]
+   ▼
+后端接收层 (Nginx proxy_protocol / Xray acceptProxyProtocol)
+   └─ 剥离前导 PROXY 头并还原 $proxy_protocol_addr = 198.51.100.25</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            正因为这段头部位于 TLS 握手与 HTTP 请求的最前面，后端服务在尚未解密业务流量前就已经掌握了真实来访 IP、源端口以及最初被访问的原始目的地址。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 PROXY Protocol v1 文本格式与 v2 二进制 TLV 结构对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            PROXY Protocol 存在两个完全不兼容前导字节的演进版本：易于人类抓包排查的 v1 文本版，以及面向高吞吐生产环境设计的 v2 二进制（Binary + TLV）版。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">技术维度</th>
+                                        <th class="p-3 font-semibold">PROXY Protocol v1</th>
+                                        <th class="p-3 font-semibold">PROXY Protocol v2 (Binary TLV)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">前导魔数特征</td>
+                                        <td class="p-3">明文 ASCII 字符串 <code>PROXY </code>（如 <code>PROXY TCP4 ... \r\n</code>）</td>
+                                        <td class="p-3">固定 12 字节二进制签名 <code>0x0D 0x0A 0x0D 0x0A 0x00 0x0D 0x0A 0x51 0x55 0x49 0x54 0x0A</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">头部总长度与效率</td>
+                                        <td class="p-3">不定长（最多 108 字节），需逐字节搜索 <code>\r\n</code> 并做字符串转整数解析</td>
+                                        <td class="p-3">16 字节固定头 + 12 字节 IPv4 地址（共 28 字节）或 36 字节 IPv6，固定偏移直接映射</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">地址族与协议支持</td>
+                                        <td class="p-3">仅支持 TCP over IPv4 / IPv6 与 UNKNOWN</td>
+                                        <td class="p-3">原生支持 IPv4/IPv6、UDP、Unix Domain Socket 及 LOCAL 健康检查帧</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">扩展元数据能力</td>
+                                        <td class="p-3">无扩展字段能力</td>
+                                        <td class="p-3">支持尾部追加 TLV 三元组（透传 ALPN、SNI Authority、SSL 校验状态、云商连接 ID）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 v2 二进制结构中，第 13 字节高四位固定为版本号 <code>0x2</code>，低四位为命令字（<code>0x0</code> = LOCAL 本地健康检查，<code>0x1</code> = PROXY 代理转发）；第 14 字节声明地址族（如 <code>0x11</code> 代表 IPv4 TCP，<code>0x21</code> 代表 IPv6 TCP）；第 15-16 字节为后续地址块加 TLV 的总长度。这使得接收端只需读取两次即可在内存中完成全头解析。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 常见组件协同配置：HAProxy、Nginx、Xray 与 Realm
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            中转透传工程最容易出现的故障是“发送端与接收端版本错配”或者“其中一环漏掉开启”。下表汇总了四大高频组件在发送侧与接收侧的对应开关指令：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">软件组件</th>
+                                        <th class="p-3 font-semibold">作为发送方（向下游注入头）</th>
+                                        <th class="p-3 font-semibold">作为接收方（从上游剥离头）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Nginx (stream / http)</td>
+                                        <td class="p-3">stream 块下设置 <code>proxy_protocol on;</code>（默认发 v1）</td>
+                                        <td class="p-3"><code>listen ... proxy_protocol;</code> 配合 <code>set_real_ip_from</code> 与 <code>real_ip_header proxy_protocol;</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">HAProxy</td>
+                                        <td class="p-3">backend server 行添加 <code>send-proxy</code> (v1) 或 <code>send-proxy-v2</code> (v2)</td>
+                                        <td class="p-3">frontend bind 行添加 <code>accept-proxy</code>（自动识别 v1 与 v2）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Xray-core</td>
+                                        <td class="p-3">fallback 中配置 <code>"xver": 1</code> 或 <code>"xver": 2</code></td>
+                                        <td class="p-3">inbound 的 <code>streamSettings.sockopt</code> 中配置 <code>"acceptProxyProtocol": true</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Realm</td>
+                                        <td class="p-3">endpoint 配置 <code>remote_proxy = true</code>（支持 <code>remote_proxy_version</code> 选 1 或 2）</td>
+                                        <td class="p-3">endpoint 配置 <code>listen_proxy = true</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Nginx 接收 Xray Fallback（xver: 2）并还原真实访问日志示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>server {
+    # 仅绑定本地回环端口，严禁公网直接访问以防 PROXY 头伪造
+    listen 127.0.0.1:8080 proxy_protocol;
+    server_name example.com;
+
+    # 仅信任来自本机 Xray 回落进程的 PROXY Protocol 头部
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+
+    access_log /var/log/nginx/access.log combined;
+    location / {
+        root /var/www/html;
+    }
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 致命安全红线：IP 欺骗风险与跨公网传输隔离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            启用 PROXY Protocol 必须同步落实两项不可妥协的安全隔离原则：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>绝不允许接收端口暴露于不可信网络：</strong>PROXY Protocol 是完全无密码验证的明文信令。如果一台服务器的 8080 端口既开启了 <code>proxy_protocol</code> 又对公网 <code>0.0.0.0</code> 开放，任何外部攻击者只需用 <code>nc</code> 发送一行伪造的 <code>PROXY TCP4 127.0.0.1 ...</code> 就能绕过基于 IP 的访问控制（ACL）。务必配合 <code>listen 127.0.0.1:8080</code>、Unix Socket 或防火墙白名单 <code>set_real_ip_from</code> 严格锁死来源。</li>
+                            <li><strong>禁止在裸露的跨境公网 TCP 链路直接传递明文 PROXY 头：</strong>如前所述，v1 的 <code>PROXY TCP4</code> 与 v2 的 12 字节签名在公网上没有任何加密包裹，直接在裸转发中发送给海外节点，既会成为 DPI 瞬间识别的明牌特征，也会把后端用户的原始国内 IP 明文暴露在中间传输路径上。跨主机传递源 IP，必须置入加密隧道（如 WireGuard、IPsec 或 TLS 内部）执行。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 抓包与线上排障验证技巧
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当出现连接立即断开或 <code>400 Bad Request</code> 时，利用 <code>tcpdump</code> 抓取回环或内网网卡首包载荷即可立刻判断两边是否对齐：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 抓取本机 8080 端口的回落流量前导字节，验证是否收到 v1 或 v2 魔数
+tcpdump -i lo -nn -X -c 5 port 8080
+
+# 2. 使用 curl 的 --haproxy-protocol 参数模拟前置中转发起带 v1 头的本地测试
+curl --haproxy-protocol -H "Host: example.com" http://127.0.0.1:8080/</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 PROXY Protocol 透传常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么经过 HAProxy、Nginx stream 或 Realm 转发后，后端看到的客户端 IP 全是中转机 IP？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在用户态四层端口转发模型中，中转进程首先在本地终止了客户端的 TCP 连接，随后以中转机自身的套接字向远端目标服务器发起一条全新的出站 TCP 连接。因为外层网络报文已经被中转机重新封装，后端内核从 socket 对端读取到的自然只能是中转机的出口公网 IP 或回环地址 127.0.0.1。要恢复最初来访者的源地址，必须在转发建立后、应用数据之前显式附加 PROXY Protocol 头部。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：PROXY Protocol 与 HTTP 的 X-Forwarded-For 请求头有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">X-Forwarded-For 工作在七层明文 HTTP 协议内，如果前置节点本身是四层透明转发、或者转发的是 HTTPS/TLS 加密流与 VLESS/Trojan 代理流，前置节点根本无法拆开 TLS 密文去插入 HTTP 头。而 PROXY Protocol 工作在四层连接建连后的最前导字节，独立于 TLS 和 HTTP 存在，因此在 TLS 握手开始之前就能把真实来访 IP 与端口无损传递到后端。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：PROXY Protocol v1 与 v2（二进制）在格式和解析开销上有什么核心差异？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">v1 采用人类可读的 ASCII 文本行格式（如 PROXY TCP4 源IP 目的IP 源端口 目的端口），结尾以回车换行界定，最长可达 108 字节，需要后端逐字符解析扫描；v2 则采用固定的 12 字节二进制魔数签名开头，紧跟版本命令、地址族长度和紧凑网络字节序二进制 IP，不仅解析零字符串分配，还支持携带可选的 TLV 扩展字段（如原始 SNI、ALPN 或认证信息），同时原生支持 Unix 域套接字和部分场景下的连接保活心跳。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如果在发送端开启了 PROXY Protocol，但后端服务忘记开启对应解析开关会怎样？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这会导致协议解析立即崩溃。后端（如未加 proxy_protocol 指令的 Nginx 或未设 acceptProxyProtocol 的 Xray）会把前导的 PROXY 字符串或 12 字节二进制魔数当作正常 HTTP 请求行或 TLS ClientHello 字节流去解析，从而立即报错返回 400 Bad Request、TLS 握手失败，或者直接发送 TCP RST 切断连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么绝对禁止将开启了 acceptProxyProtocol 的后端端口直接裸露在公网上？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PROXY Protocol 协议本身不包含密码学签名鉴权，任何能直接连上该监听端口的客户端都可以自己手写一行伪造的 PROXY TCP4 头，把来源 IP 篡改成任意受信任的内网 IP 或白名单地址（IP 欺骗攻击）。因此，开启了接收 PROXY Protocol 的后端端口必须通过防火墙或绑定回环地址 127.0.0.1，仅允许受信任的指定前端中转机访问。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：Xray-core 的 fallback 配置里 xver 参数分别代表什么含义？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Xray-core 的 fallback 配置项中，xver 为 0 表示回落转发时不发送 PROXY Protocol 头部；设为 1 表示发送文本格式的 PROXY Protocol v1；设为 2 表示发送二进制格式的 PROXY Protocol v2。当后端 Nginx 监听在 127.0.0.1 并在 listen 指令末尾带有 proxy_protocol 参数时，Xray 的 xver 设为 1 或 2 即可让 Nginx 日志精确记录真实访客 IP。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如果中转机把真实客户端流量通过公网发往跨境落地机，开启 PROXY Protocol 会暴露明文特征吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会。如果直接在无加密的公网 TCP 链路上由国内中转机向海外落地机发送 PROXY Protocol v1（以明文 PROXY 开头）或 v2 头部，首包的固定魔数特征完全暴露在骨干网路由器的视野中，不仅容易触发特征识别，还可能泄露源用户 IP。跨公网中转如果需要传递真实 IP，应当将该行为包裹在加密隧道内（如专线、WireGuard 或 TLS 封装内部）执行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：PROXY Protocol v2 的 TLV 扩展字段有哪些常见工程用途？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Binary v2 规范在固定地址载荷之后允许追加若干 Type-Length-Value（TLV）三元组。例如 PP2_TYPE_ALPN（0x01）可传达前置节点观测到的 ALPN 协议；PP2_TYPE_AUTHORITY（0x02）可用于透传 TLS 握手的 SNI 主机名；云厂商负载均衡（如 AWS NLB 或阿里云 CLB）还会通过自定义 TLV 字段传递虚拟私有云连接 ID（VPCE ID），便于后端做多租户审计。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么后端 Nginx 同时处理本地直连与中转过来的流量时不能共用同一个监听端口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为标准 listen 443 ssl 与 listen 443 ssl proxy_protocol 的首包语法完全互斥。同一个端口一旦强制要求 proxy_protocol，普通浏览器直接访问就会因缺少 PROXY 前导头而握手失败；反之亦然。若需同时兼容两种来源，应当让中转流走独立端口（如 127.0.0.1:8443 proxy_protocol），而直连流走标准 443 端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在 Realm 或 HAProxy 中转配置中，如何区分接收 PROXY Protocol 与发送 PROXY Protocol？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HAProxy 中用 accept-proxy 表示在 frontend 入口接收上游发来的 PROXY 头，用 send-proxy（v1）或 send-proxy-v2（v2）表示在 backend 出口向下游发送头部。在 Realm 中同理通过 listen_proxy 与 remote_proxy 两个独立布尔开关分别控制入站剥离与出站注入，避免误把前段收到的头重复叠加发送给不支持的下游。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="realm-haproxy-gost-port-forwarding-relay-guide.html" class="text-cyan-400 hover:underline">Realm / HAProxy / Gost 端口转发实战 &rarr;</a>
+                            <a href="nginx-stream-sni-preread-multiplex-443.html" class="text-cyan-400 hover:underline">Nginx Stream SNI 分流复用 443 端口 &rarr;</a>
+                            <a href="vless-reality-server-dest-shortid-troubleshooting.html" class="text-cyan-400 hover:underline">REALITY 服务端 xver 参数与回落排障 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

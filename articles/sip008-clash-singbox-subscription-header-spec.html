@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>现代代理订阅格式与 HTTP 响应头规范拆解：SIP008 JSON、subscription-userinfo 流量解析与刷新控制 - 航线引航</title>
+    <meta name="description" content="详细分析客户端如何读取订阅响应头里的 upload/download/total/expire 字段与 profile-update-interval，定位流量余量显示错误的根因。">
+    <meta name="keywords" content="SIP008 规范,subscription-userinfo,profile-update-interval,Clash 订阅响应头,sing-box 订阅格式,content-disposition,流量统计偏差">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sip008-clash-singbox-subscription-header-spec">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="现代代理订阅格式与 HTTP 响应头规范拆解：SIP008 JSON、subscription-userinfo 流量解析与刷新控制 - 航线引航">
+    <meta property="og:description" content="详细分析客户端如何读取订阅响应头里的 upload/download/total/expire 字段与 profile-update-interval，定位流量余量显示错误的根因。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sip008-clash-singbox-subscription-header-spec">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "现代代理订阅格式与 HTTP 响应头规范拆解：SIP008 JSON、subscription-userinfo 流量解析与刷新控制",
+      "description": "详细分析客户端如何读取订阅响应头里的 upload/download/total/expire 字段与 profile-update-interval，定位流量余量显示错误的根因。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sip008-clash-singbox-subscription-header-spec"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "subscription-userinfo 响应头里的四个数值分别使用什么单位？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "upload、download 和 total 三个字段均以字节（Byte）为单位传输非负整数，客户端在界面渲染时会按 1024 进制换算为 MiB 或 GiB；而 expire 字段使用十位 Unix 秒级时间戳表示到期时间，若后端返回 0 或缺失该字段，主流客户端通常会将其识别为长期有效或不显示到期日。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么客户端面板显示的已用流量经常与面板网页端差了数倍？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见原因有三个：一是订阅经过了第三方转换或反代缓存，响应头被剥离或缓存了旧快照；二是部分客户端在计算进度条时同时累加 upload 与 download，而机场后端有时在下发前已经把倍率乘进 download 字段；三是 CDN 或 Nginx 开启了响应压缩或大小写规范化之外的缓存策略，导致客户端拉取到过期头信息。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "SIP008 订阅格式与传统的 Base64 节点列表有什么核心区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统 Base64 订阅只是把多条 ss:// 或 vless:// 链接拼接后编码，缺乏元数据、插件参数规范与统一版本字段；SIP008 是 Shadowsocks 社区定义的标准 JSON 在线配置交付格式，明确规定了 version、servers 数组、bytes_used、bytes_remaining 等字段，便于客户端做结构化校验而不依赖脆弱的 URI 字符串正则切割。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "profile-update-interval 响应头是如何控制客户端自动刷新周期的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "profile-update-interval 的单位是小时，例如值为 24 表示建议客户端每隔 24 小时自动重新拉取一次订阅。大多数 Clash/Mihomo 衍生客户端会读取该值作为默认定时任务的下限或初始值，但用户在本地配置里手动锁定的更新间隔通常会覆盖服务端下发的建议值。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "content-disposition 中的 filename*=UTF-8'' 语法为什么经常影响中文配置名称显示？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HTTP 响应头原则上只能安全携带 ASCII 字符，中文配置名必须遵循 RFC 5987 编码规范，通过 filename*=UTF-8'' 加上百分号编码来传递。如果机场面板只写了未编码的 filename=\"中文\"，部分严格遵循 HTTP 解析器的客户端（尤其是 iOS 与桌面端框架）就会出现乱码或直接退回到用 URL 末尾路径命名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 官方远程配置与 Clash YAML 订阅在头字段利用上有什么不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Clash 及其 Mihomo 衍生客户端高度依赖 subscription-userinfo、profile-update-interval 与 profile-web-page-url 等扩展 HTTP 响应头来驱动桌面卡片展示；而原生 sing-box 核心本身只消费 JSON 配置正文，流量与到期展示通常由 SFI、SFA、Hiddify 或 NekoBox 等外壳层去解析同样的 Clash 风格响应头。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 Subconverter 等订阅转换服务时，为什么流量统计会突然消失？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "订阅转换器本质上是客户端请求的中间代理，如果转换服务端在请求上游机场订阅时未把上游返回的 subscription-userinfo 头透传给最终用户，或者使用了不带 User-Agent 的抓取方式被上游机场 WAF 拦截，最终输出给客户端的 HTTP 响应里就会丢失流量与到期时间字段。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么客户端在请求订阅时需要伪装或携带特定的 User-Agent？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "主流机场面板（如 Xboard、V2Board、SSPanel）高度依赖请求头里的 User-Agent 来判断调用方类型：遇到 clash-verge 或 mihomo 时下发完整 YAML 策略组，遇到 sing-box 时下发 JSON 出站配置，遇到浏览器 UA 则可能直接返回 403 或跳转到前端网页。UA 不匹配不仅会导致格式解析失败，还常导致响应头缺失。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "当 total 字段明显小于 upload 加 download 时，客户端会出现什么异常？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "正常规范下剩余流量等于 total 减去 upload 再减去 download。当用户超额使用或机场重置日逻辑出现边界 bug 时，差值会变成负数。健壮的客户端会将进度条截断在 100% 并将余量钳制为 0；而个别早期的 GUI 前端未做负数保护，可能出现负值余量或进度条溢出排版错乱。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在命令行里不借助图形客户端直接验证订阅响应头是否完整？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以使用 curl 配合 -I 或 -D - 参数并显式指定目标客户端的 User-Agent 向订阅接口发起测试请求。观察输出中的 HTTP 状态码、content-type、content-disposition、subscription-userinfo 与 profile-update-interval 是否齐全，即可迅速判断问题出在机场后端、CDN 缓存还是本地客户端解析。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">订阅与配置协议</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">订阅规范 · 161</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">协议范围：SIP008 / Clash Header / sing-box</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        现代代理订阅格式与 HTTP 响应头规范拆解：SIP008 JSON、subscription-userinfo 流量解析与刷新控制
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        详细分析客户端如何读取订阅响应头里的 upload/download/total/expire 字段与 profile-update-interval，定位流量余量显示错误的根因。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么同一条订阅链接在不同客户端里看到的“剩余流量”和“名称”各不相同？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            很多用户在导入订阅链接后，常常遇到“明明套餐还剩 200GB，桌面客户端却显示已超额”、“配置文件名字变成一串乱码”或者“关闭软件后一直没有自动同步新节点”等怪现象。这些问题很少出在代理内核本身，而往往源于订阅接口返回的 HTTP 响应头与正文格式契约没有对齐。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            从早期的 Base64 节点列表、Shadowsocks 社区提出的 SIP008 JSON，到如今 Clash/Mihomo 与 sing-box 外壳通用的扩展响应头体系，理解每一项字段的单位、编码方式和优先级，是排查订阅同步故障的基础功。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 订阅交付协议的演进：从 Base64 URI 列表到 SIP008 与结构化配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            代理订阅在技术本质上是一个通过 HTTPS GET 拉取的动态文本载荷。早期的通用订阅采用纯 Base64 编码，将多条 <code>ss://</code>、<code>vmess://</code>、<code>trojan://</code> 链接按行拼接后整段 Base64 编码，再交由客户端解码拆行。这种方式没有任何版本标识，扩展字段全靠查询参数硬塞，遇到特殊字符极易解析崩坏。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了解决 URI 拼接的混乱，Shadowsocks 社区制定了 <strong>SIP008（Online Configuration Delivery）</strong>规范，直接使用 JSON 数组描述节点与流量余量；而在规则分流兴起后，Clash YAML 与 sing-box JSON 则直接把完整的规则集、策略组和 DNS 配置一并纳入订阅正文交付。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">订阅格式类型</th>
+                                        <th class="p-3 font-semibold">正文结构</th>
+                                        <th class="p-3 font-semibold">元数据（流量/到期）承载位置</th>
+                                        <th class="p-3 font-semibold">典型客户端生态</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">传统 Base64 列表</td>
+                                        <td class="p-3">Base64(多行协议 URI)</td>
+                                        <td class="p-3">依赖部分客户端识别注释节点或附加头</td>
+                                        <td class="p-3">v2rayN、Shadowrocket、v2rayNG</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">SIP008 JSON</td>
+                                        <td class="p-3">标准 JSON（<code>version</code> + <code>servers</code>）</td>
+                                        <td class="p-3">正文内置 <code>bytes_used</code> / <code>bytes_remaining</code></td>
+                                        <td class="p-3">Shadowsocks 原生系列、Outline</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Clash / Mihomo YAML</td>
+                                        <td class="p-3">YAML（<code>proxies</code> + <code>proxy-groups</code> + <code>rules</code>）</td>
+                                        <td class="p-3"><code>subscription-userinfo</code> 等 HTTP 响应头</td>
+                                        <td class="p-3">Clash Verge Rev、FlClash、Stash</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">sing-box JSON</td>
+                                        <td class="p-3">JSON（<code>outbounds</code> + <code>route</code> + <code>dns</code>）</td>
+                                        <td class="p-3">外层 GUI 解析同款 HTTP 响应头</td>
+                                        <td class="p-3">SFI/SFA、Hiddify、NekoBox</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">SIP008 标准 JSON 响应结构示例（含流量配额字段）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "version": 1,
+  "bytes_used": 32212254720,
+  "bytes_remaining": 182536110080,
+  "servers": [
+    {
+      "id": "hk-edge-01",
+      "remarks": "HK-IEPL-01",
+      "server": "hk01.example.net",
+      "server_port": 8443,
+      "password": "2022:example-secret-key",
+      "method": "2022-blake3-aes-128-gcm"
+    }
+  ]
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 subscription-userinfo 响应头逐字节拆解与计算逻辑
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Clash 及其衍生体系中，订阅正文本身不保存用户套餐信息，所有进度条与到期日全部来自 HTTP 响应头里的 <code>subscription-userinfo</code> 字段。该字段采用分号与空格分隔的键值对格式，规范形态如下：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>HTTP/2 200 OK
+content-type: text/plain; charset=utf-8
+content-disposition: attachment; filename*=UTF-8''%E8%88%AA%E7%BA%BF%E4%B8%93%E7%BA%BF
+profile-update-interval: 24
+profile-web-page-url: https://panel.example.com
+subscription-userinfo: upload=10737418240; download=53687091200; total=214748364800; expire=1798761600</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>upload（上传字节数）：</strong>单位为 Byte，记录当期计费周期内客户端上行消耗。某些只统计下行或合并计费的面板会直接下发 <code>upload=0</code>。</li>
+                            <li><strong>download（下载字节数）：</strong>单位为 Byte。需要特别注意，后端往往已经把节点倍率（例如 2x 或 0.5x）乘算进 <code>download</code>，客户端不再二次乘算。</li>
+                            <li><strong>total（总配额字节数）：</strong>单位为 Byte。主流客户端按 <code>1024^3</code>（GiB）渲染；部分前端面板网页按 <code>1000^3</code>（GB）展示，这是两者相差约 7.4% 的常见视觉误差源。</li>
+                            <li><strong>expire（到期时间戳）：</strong>十位 Unix 秒级时间戳（UTC 基准）。如果后端误发了 13 位毫秒级时间戳，未做兼容处理的客户端会把到期年份算成几万年后甚至解析异常。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 刷新控制与命名规范：profile-update-interval 与 content-disposition
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            除了流量配额外，还有三个关键响应头直接决定配置生命周期、界面跳转以及中文命名表现：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">HTTP 响应头名称</th>
+                                        <th class="p-3 font-semibold">标准值与格式</th>
+                                        <th class="p-3 font-semibold">客户端消费行为</th>
+                                        <th class="p-3 font-semibold">常见异常根因</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">profile-update-interval</td>
+                                        <td class="p-3">正整数（单位：小时，如 <code>12</code>、<code>24</code>）</td>
+                                        <td class="p-3">设定定时后台拉取订阅的默认周期</td>
+                                        <td class="p-3">错填秒数（如 86400）导致客户端数年不更新，或被本地配置覆盖</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">content-disposition</td>
+                                        <td class="p-3"><code>attachment; filename*=UTF-8''...</code></td>
+                                        <td class="p-3">解析出配置卡片标题，避免显示 Token 路径</td>
+                                        <td class="p-3">直接输出未编码中文或漏掉两个单引号导致乱码</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">profile-web-page-url</td>
+                                        <td class="p-3">完整 HTTPS 控制台地址</td>
+                                        <td class="p-3">在客户端配置卡片上提供“打开官网/续费”入口</td>
+                                        <td class="p-3">域名更换后未同步更新头字段，跳转失效页面</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-rose-300">cache-control / etag</td>
+                                        <td class="p-3">建议 <code>no-store, no-cache</code></td>
+                                        <td class="p-3">确保每次刷新都命中源站最新节点与流量</td>
+                                        <td class="p-3">CDN 误缓存响应头导致用户续费后客户端仍显示已过期</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要警惕的是，订阅 URL 本身往往直接附带高权限访问 Token。如果配置管理或分享过程不慎泄露，任何人都可以通过相同的 User-Agent 拉取你的节点清单与套餐元数据，相关风险防范可参考 <a href="airport-subscription-token-leak-audit-reset.html" class="text-cyan-400 hover:underline">机场订阅 Token 泄露审计与重置规范</a>。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 定位流量余量显示错误的五大根因与抓包验证
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当桌面端或移动端显示“剩余流量与官网不一致”或“根本没有流量条”时，不要盲目重装客户端，按照以下链路逐一核查 HTTP 原始响应即可精确定位：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>订阅转换器未开启响应头透传：</strong>使用公共或自建转换网关时（相关安全边界见 <a href="subconverter-subscription-security-yaml-injection.html" class="text-cyan-400 hover:underline">Subconverter 安全与注入分析</a>），若未打开响应头继承开关或上游链接拼接格式错误，转换网关返回的响应头里不会包含 <code>subscription-userinfo</code>。</li>
+                            <li><strong>User-Agent 分流导致拿到降级响应：</strong>部分机场后端只在识别到 Clash 系列 UA 时才注入完整流量头，请求若携带默认库 UA（如 <code>curl</code> 或 <code>Go-http-client</code>），可能只收到 Base64 文本甚至 403 拦截页。</li>
+                            <li><strong>CDN 边缘节点缓存了静态响应：</strong>若机场在 Cloudflare 或反向代理上配置了针对订阅路径的错误缓存规则，用户在官网重置流量后 1 小时内，客户端刷新的仍然是边缘节点吐出的旧响应头。</li>
+                            <li><strong>进制与统计口径差异：</strong>客户端普遍使用 1024 进制（GiB），部分前端页面按 1000 进制（GB）；另外，部分客户端会分别显示“已用 = upload + download”，而少数面板在 <code>download</code> 里只放了折算后的净流量。</li>
+                            <li><strong>反向代理剥离自定义非标响应头：</strong>某些老旧 Nginx 配置或 WAF 规则会对包含下划线或非标准名称的头做过滤，或在不恰当的 Lua 脚本里覆盖了响应头映射。</li>
+                        </ol>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">使用 curl 模拟客户端 UA 检查原始订阅响应头</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>curl -sS -D - -o /dev/null \
+  -A "clash-verge/v2.0.0" \
+  "https://sub.example.com/api/v1/client/subscribe?token=demo_token"</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程落地建议：多订阅合并与 proxy-providers 下的头信息保留
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于采用自维护规则模板的用户，通常不再直接导入机场整份配置，而是通过 Mihomo 的 <code>proxy-providers</code> 仅拉取节点集合。值得注意的是，<code>proxy-providers</code> 默认只解析节点列表用于出站调度，客户端主界面顶部往往优先展示主配置文件自身的 <code>subscription-userinfo</code>。若希望在多机场拼车时依然精准监控每家余量，可以结合客户端的订阅面板与 <a href="mihomo-proxy-providers-regex-filter-healthcheck.html" class="text-cyan-400 hover:underline">Mihomo proxy-providers 筛选与健康检查实践</a> 进行分层管理。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            同时，在自建中转或订阅分发面板时，务必确保接口明确返回 <code>cache-control: no-store</code>、严格遵守 RFC 5987 编码中文名称、并统一使用秒级 Unix 时间戳输出 <code>expire</code>，才能保证全平台客户端实现零误差解析。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 代理订阅与响应头常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：subscription-userinfo 响应头里的四个数值分别使用什么单位？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">upload、download 和 total 三个字段均以字节（Byte）为单位传输非负整数，客户端在界面渲染时会按 1024 进制换算为 MiB 或 GiB；而 expire 字段使用十位 Unix 秒级时间戳表示到期时间，若后端返回 0 或缺失该字段，主流客户端通常会将其识别为长期有效或不显示到期日。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么客户端面板显示的已用流量经常与面板网页端差了数倍？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见原因有三个：一是订阅经过了第三方转换或反代缓存，响应头被剥离或缓存了旧快照；二是部分客户端在计算进度条时同时累加 upload 与 download，而机场后端有时在下发前已经把倍率乘进 download 字段；三是 CDN 或 Nginx 开启了响应压缩或大小写规范化之外的缓存策略，导致客户端拉取到过期头信息。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：SIP008 订阅格式与传统的 Base64 节点列表有什么核心区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统 Base64 订阅只是把多条 ss:// 或 vless:// 链接拼接后编码，缺乏元数据、插件参数规范与统一版本字段；SIP008 是 Shadowsocks 社区定义的标准 JSON 在线配置交付格式，明确规定了 version、servers 数组、bytes_used、bytes_remaining 等字段，便于客户端做结构化校验而不依赖脆弱的 URI 字符串正则切割。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：profile-update-interval 响应头是如何控制客户端自动刷新周期的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">profile-update-interval 的单位是小时，例如值为 24 表示建议客户端每隔 24 小时自动重新拉取一次订阅。大多数 Clash/Mihomo 衍生客户端会读取该值作为默认定时任务的下限或初始值，但用户在本地配置里手动锁定的更新间隔通常会覆盖服务端下发的建议值。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：content-disposition 中的 filename*=UTF-8'' 语法为什么经常影响中文配置名称显示？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HTTP 响应头原则上只能安全携带 ASCII 字符，中文配置名必须遵循 RFC 5987 编码规范，通过 filename*=UTF-8'' 加上百分号编码来传递。如果机场面板只写了未编码的 filename="中文"，部分严格遵循 HTTP 解析器的客户端（尤其是 iOS 与桌面端框架）就会出现乱码或直接退回到用 URL 末尾路径命名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：sing-box 官方远程配置与 Clash YAML 订阅在头字段利用上有什么不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Clash 及其 Mihomo 衍生客户端高度依赖 subscription-userinfo、profile-update-interval 与 profile-web-page-url 等扩展 HTTP 响应头来驱动桌面卡片展示；而原生 sing-box 核心本身只消费 JSON 配置正文，流量与到期展示通常由 SFI、SFA、Hiddify 或 NekoBox 等外壳层去解析同样的 Clash 风格响应头。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：使用 Subconverter 等订阅转换服务时，为什么流量统计会突然消失？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">订阅转换器本质上是客户端请求的中间代理，如果转换服务端在请求上游机场订阅时未把上游返回的 subscription-userinfo 头透传给最终用户，或者使用了不带 User-Agent 的抓取方式被上游机场 WAF 拦截，最终输出给客户端的 HTTP 响应里就会丢失流量与到期时间字段。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么客户端在请求订阅时需要伪装或携带特定的 User-Agent？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">主流机场面板（如 Xboard、V2Board、SSPanel）高度依赖请求头里的 User-Agent 来判断调用方类型：遇到 clash-verge 或 mihomo 时下发完整 YAML 策略组，遇到 sing-box 时下发 JSON 出站配置，遇到浏览器 UA 则可能直接返回 403 或跳转到前端网页。UA 不匹配不仅会导致格式解析失败，还常导致响应头缺失。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：当 total 字段明显小于 upload 加 download 时，客户端会出现什么异常？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">正常规范下剩余流量等于 total 减去 upload 再减去 download。当用户超额使用或机场重置日逻辑出现边界 bug 时，差值会变成负数。健壮的客户端会将进度条截断在 100% 并将余量钳制为 0；而个别早期的 GUI 前端未做负数保护，可能出现负值余量或进度条溢出排版错乱。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何在命令行里不借助图形客户端直接验证订阅响应头是否完整？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以使用 curl 配合 -I 或 -D - 参数并显式指定目标客户端的 User-Agent 向订阅接口发起测试请求。观察输出中的 HTTP 状态码、content-type、content-disposition、subscription-userinfo 与 profile-update-interval 是否齐全，即可迅速判断问题出在机场后端、CDN 缓存还是本地客户端解析。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="airport-subscription-token-leak-audit-reset.html" class="text-cyan-400 hover:underline">机场订阅 Token 泄露审计与重置 &rarr;</a>
+                            <a href="subconverter-subscription-security-yaml-injection.html" class="text-cyan-400 hover:underline">Subconverter 安全与 YAML 注入防范 &rarr;</a>
+                            <a href="mihomo-proxy-providers-regex-filter-healthcheck.html" class="text-cyan-400 hover:underline">Mihomo proxy-providers 筛选与测速 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

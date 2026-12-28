@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Happy Eyeballs v2（RFC 8305）连接竞速算法深解：250ms 连接尝试延迟与单栈“假通”慢回退排查 - 航线引航</title>
+    <meta name="description" content="解析浏览器和现代客户端如何并行排列 AAAA 与 A 记录并间隔约 250ms 竞速连接，解释禁用 IPv6 网关或劣质 IPv6 隧道拖慢首屏的原因。">
+    <meta name="keywords" content="Happy Eyeballs v2,RFC 8305,250ms 连接尝试延迟,50ms DNS 延迟,双栈竞速,IPv6 假通回退,curl happy eyeballs">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/happy-eyeballs-rfc8305-250ms-dual-stack-race">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Happy Eyeballs v2（RFC 8305）连接竞速算法深解：250ms 连接尝试延迟与单栈“假通”慢回退排查 - 航线引航">
+    <meta property="og:description" content="解析浏览器和现代客户端如何并行排列 AAAA 与 A 记录并间隔约 250ms 竞速连接，解释禁用 IPv6 网关或劣质 IPv6 隧道拖慢首屏的原因。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/happy-eyeballs-rfc8305-250ms-dual-stack-race">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Happy Eyeballs v2（RFC 8305）连接竞速算法深解：250ms 连接尝试延迟与单栈“假通”慢回退排查",
+      "description": "解析浏览器和现代客户端如何并行排列 AAAA 与 A 记录并间隔约 250ms 竞速连接，解释禁用 IPv6 网关或劣质 IPv6 隧道拖慢首屏的原因。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/happy-eyeballs-rfc8305-250ms-dual-stack-race"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "RFC 8305 规定的 Happy Eyeballs v2 默认连接尝试延迟为什么是 250ms？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "250ms 的 Connection Attempt Delay 旨在平衡 IPv6 优先权与用户感知延迟。它既足够覆盖绝大多数正常跨境链路的单次 TCP 往返时间，让健康的 IPv6 有机会先于 IPv4 胜出；又不会像传统单线程 TCP 75 秒超时那样让用户干等，规范同时设定了 10ms 下限以防短时间内发包拥塞。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Happy Eyeballs v2 中的 50ms DNS 解析延迟（Resolution Delay）起什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "客户端通常会异步并发发送 AAAA 和 A 查询。如果 IPv4 的 A 应答提前返回而 AAAA 仍在路上，立即用 IPv4 建连会导致 IPv6 永远失去机会。RFC 8305 引入了 50ms 的 Resolution Delay，当 A 记录先到时短暂等待 50ms，若 AAAA 在此窗口内抵达则按 IPv6 优先发起首次尝试。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么路由器配置了错误或不通的 IPv6 网关后，打开网页会明显卡顿半拍？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当网卡存在全局 IPv6 地址但上游网关实际丢包或无出口路由时，系统无法立即收到 ICMPv6 不可达报文，Happy Eyeballs 每次新连接都必须先尝试第一顺位的 IPv6 地址并干等完整的 250ms 竞速定时器到期，才会并发拉起第二顺位的 IPv4 建连。大量并发子资源叠加后首屏会明显迟钝。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果 IPv6 能完成 TCP 三次握手但随后 TLS 握手丢包，Happy Eyeballs 能救回来吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "无法救回。RFC 8305 仅在传输层（TCP 建连阶段）运行竞速定时器：一旦 IPv6 的 SYN-ACK 在 250ms 内返回，客户端便认定 IPv6 竞速获胜并立即取消后续的 IPv4 尝试。若后续因为路径 MTU 黑洞导致大包 TLS 握手卡死，浏览器往往要等到几十秒应用超时才会失败，这就是典型的双栈假通。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Happy Eyeballs v2（RFC 8305）相比初版（RFC 6555）做出了哪些关键改进？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "初版 RFC 6555 要求等待全部 DNS 记录返回后再排序，如果 AAAA 查询被丢包会导致整体卡死；而 v2 版本实现了流式异步 DNS 解析（50ms 等待窗）、严格的异族地址交错排列算法（IPv6 与 IPv4 交替）以及精确的 250ms 阶梯式并发调度，明显改善了弱网体验。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果客户端在本地直接禁止发送 AAAA 查询或剔除 IPv6 路由，对访问海外网站有副作用吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于自身宽带仅部署了廉价且绕路的 IPv6 隧道、或者代理节点仅具备单栈 IPv4 出口的环境，禁用无效的本地 IPv6 网关或仅开启可靠节点上的双栈策略反而能消除 250ms 回退惩罚；但需注意少数纯 IPv6 学术站点或特定服务无法直连，需依赖代理远端双栈代发。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Go 语言编写的代理内核（如 sing-box 和 mihomo）内部支持 Happy Eyeballs 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "支持。Go 标准库 net.Dialer 原生内置了 RFC 6555 双栈回退机制（默认 FallbackDelay 为 300ms），而现代代理内核如 sing-box 的 prefer_ipv6 策略以及 mihomo 的并发拨号器进一步实现了接近 RFC 8305 逻辑的交错竞速，部分策略组还支持同时向多个落地节点发起竞速连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在本地开启代理客户端的 TUN 模式时，浏览器的 Happy Eyeballs 机制会如何运作？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果本地 TUN 同时接管了 IPv4 和 IPv6 路由，浏览器向本地虚拟网卡发出的第一个 IPv6 SYN 包会被代理核心瞬间回复本地代理句柄并接管，随后由远端代理服务端真正发起双栈连接。但如果代理核心未开启 IPv6 DNS 解析而只返回 A 记录，浏览器会直接退化为纯 IPv4 建连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何用 curl 命令行测试一个双栈站点的 IPv6 与 IPv4 建连竞速行为？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代版 curl 默认启用 Happy Eyeballs（默认超时阈值为 200ms）。可以通过传递 --happy-eyeballs-timeout-ms 参数自定义等待阈值（例如设为 250 对齐 RFC 8305，或设为 0 测试立即并行），再配合 -v 详细输出观察到底哪一个地址族在毫秒级率先建连成功。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "浏览器在同一个域名下同时拿到了多个 AAAA 和多个 A 记录，排列顺序有什么规则？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "客户端先依据 RFC 6724 源/目的地址选择规则各自排序地址族，然后按照交错策略组装候选列表：默认首个元素取自优先地址族（通常是原生公网 IPv6），第二个元素强制切换为另一地址族（IPv4），第三个再切回下一个 IPv6，以此交替避免连续撞上同一个故障协议栈。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">网络拓扑与协议架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">双栈竞速 · 173</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 8305 (Happy Eyeballs v2) / RFC 6724</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Happy Eyeballs v2（RFC 8305）连接竞速算法深解：250ms 连接尝试延迟与单栈“假通”慢回退排查
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解析浏览器和现代客户端如何并行排列 AAAA 与 A 记录并间隔约 250ms 竞速连接，解释禁用 IPv6 网关或劣质 IPv6 隧道拖慢首屏的原因。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">为什么家里开了 IPv6 后网页反而经常“先转半秒圈再刷出来”？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在许多双栈家庭宽带、校园网隧道或部分未正确配置 IPv6 路由的 VPS 上，用户常会遇到一种微妙的卡顿：明明测速带宽跑满，但打开某些双栈网站或代理直连分流目标时，首屏总要固定停顿 0.25 秒甚至数秒才突然弹出内容。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这种现象背后的操盘手正是现代操作系统与浏览器普遍实装的 <strong>Happy Eyeballs v2（RFC 8305）</strong> 竞速算法。理解它的异步 DNS 50ms 等待窗口、地址交错算法以及 250ms 连接尝试延迟，是排查双栈网络“假通慢回退”与优化代理核心拨号策略的关键。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 从单栈死等 75 秒到 RFC 8305：Happy Eyeballs 演进脉络
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            早期双栈主机严格按照 RFC 6724（前身 RFC 3484）默认偏好 IPv6。当客户端拿回一组 <code>AAAA</code> 与 <code>A</code> 地址后，传统 <code>connect()</code> 必须按顺序逐个尝试：若第一顺位的 IPv6 地址存在路由黑洞（既不回 SYN-ACK，也不发 ICMPv6 拒绝），内核就会在 SYN 重传退避中阻塞长达 75 秒，才轮到尝试健康的 IPv4 地址。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            2012 年的初版 Happy Eyeballs（RFC 6555）引入了并发连接竞速；而 2017 年定稿的 <strong>Happy Eyeballs v2（RFC 8305）</strong> 彻底重构了异步解析与多地址交错调度逻辑，成为如今 Chrome、Safari、Firefox、curl 与现代代理内核的基础设施标准。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>t = 0ms     并发发送 DNS 查询: AAAA? 和 A?
+t = 12ms    假设 A 先返回 (1.1.1.1) -> 触发 50ms Resolution Delay 等待窗口
+t = 28ms    AAAA 返回 (2606:4700:4700::1111) -> 组装交错序列: [IPv6, IPv4]
+t = 28ms    立即向第一候选 IPv6 发起 TCP SYN，启动 250ms Connection Attempt Delay
+t = 278ms   若 IPv6 仍未完成三次握手 -> 保留 IPv6 半开尝试，同时向第二候选 IPv4 发 SYN!
+t = 295ms   IPv4 率先握手成功 -> 选定 IPv4 进入 TLS 握手，主动 RST/关闭其余竞争套接字</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 RFC 8305 三大核心机制：50ms 解析缓冲、交错排列与 250ms 延迟阶梯
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            RFC 8305 并非简单地“同时给所有 IP 发包”，而是通过三个严格控制的参数，在保护 IPv6 优先地位、防止弱网泛洪和缩短首屏卡顿之间取得平衡：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>50ms 分辨率等待延迟（Resolution Delay）：</strong>客户端同时异步发出 <code>AAAA</code> 与 <code>A</code> 查询。若 <code>A</code> 先到，算法不会立刻用 IPv4 建连，而是启动 50ms 定时器等待 <code>AAAA</code>（如果网络确为纯 IPv4 环境或 <code>AAAA</code> 返回空记录 NODATA，则立即释放无需等待满 50ms）。</li>
+                            <li><strong>严格异族交错排列（Interleaving）：</strong>依据 RFC 6724 对各自地址族排序后，将列表交错拼接。默认 <code>First Address Family Count = 1</code>，即形成 <code>IPv6[0], IPv4[0], IPv6[1], IPv4[1]...</code> 的序列，避免某一家运营商 IPv6 整体故障时连续重试多个无效 <code>AAAA</code>。</li>
+                            <li><strong>250ms 连接尝试延迟（Connection Attempt Delay，下限 10ms）：</strong>每当上一个候选地址经过 250ms 仍未完成握手，调度器便按交错队列发起下一个候选连接，同时<strong>不取消</strong>前一个仍在等待的套接字。所有正在进行的连接谁先完成三次握手谁就胜出。RFC 8305 明确要求该定时器绝对不可低于 <strong>10ms</strong>，最大值不超过 2 秒。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 为什么劣质 IPv6 网关或隧道会拖慢全局首屏？解析“单栈假通”陷阱
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            理解了 250ms 竞速逻辑后，双栈环境常见的几种隐性拖慢机理便一目了然：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">双栈异常类型</th>
+                                        <th class="p-3 font-semibold">网络层表现特征</th>
+                                        <th class="p-3 font-semibold">Happy Eyeballs 实际耗时后果</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">孤岛 IPv6 网关黑洞</td>
+                                        <td class="p-3">光猫/路由器下发了全球单播 IPv6 地址，但上联无公网出口且不发 ICMPv6 拒绝</td>
+                                        <td class="p-3">每个新域名建连固定白等 250ms 才尝试 IPv4，多域名并发页面体感明显迟滞</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">高延迟但能通的 IPv6 隧道</td>
+                                        <td class="p-3">IPv4 走直连仅 25ms，但 IPv6 经 Teredo/HE 隧道绕行海外，TCP SYN-ACK 在 210ms 返回</td>
+                                        <td class="p-3">IPv6 赶在 250ms 到期前抢先握手胜出！后续整条数据流被迫跑在 210ms 劣质隧道上</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">MTU 黑洞导致的“假通”</td>
+                                        <td class="p-3">60 字节的 IPv6 SYN/SYN-ACK 小包 20ms 秒回，但随后的 TLS 1400 字节证书包被卡死</td>
+                                        <td class="p-3">最致命情况：TCP 建连胜出并取消了 IPv4 候选，应用层卡在 TLS 握手直至数十秒超时</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">无条件放行 250ms 窗口</td>
+                                        <td class="p-3">健康的原生双栈宽带（IPv6 RTT 18ms，IPv4 RTT 20ms）</td>
+                                        <td class="p-3">IPv6 在 18ms 即握手完成，IPv4 从未发出数据包，零多余流量且极速响应</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 常见客户端与代理内核中的 Happy Eyeballs 参数对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            不同软件对 RFC 8305 与 RFC 6555 的实现细节存在微妙差异，尤其是连接尝试延迟默认值以及对多节点竞速的支持：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">软件 / 网络栈</th>
+                                        <th class="p-3 font-semibold">竞速标准与默认延迟</th>
+                                        <th class="p-3 font-semibold">代理场景特殊行为或可调参数</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Chromium / Chrome</td>
+                                        <td class="p-3">RFC 8305 变体（约 250–300ms 延迟，并结合 QUIC/HTTP3 竞速）</td>
+                                        <td class="p-3">启用系统代理（HTTP/SOCKS5）时，竞速职责移交给代理内核远端执行</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">curl (7.59+)</td>
+                                        <td class="p-3">内置 Happy Eyeballs，默认 200ms</td>
+                                        <td class="p-3">支持 <code>--happy-eyeballs-timeout-ms &lt;ms&gt;</code> 精准微调竞速阈值</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Go stdlib (net.Dialer)</td>
+                                        <td class="p-3">RFC 6555 逻辑，默认 <code>FallbackDelay = 300ms</code></td>
+                                        <td class="p-3">支持动态二分拆分剩余超时，设为负数可彻底关闭竞速并发</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">sing-box / mihomo</td>
+                                        <td class="p-3">自定义并发 Dialer + 节点地址族策略</td>
+                                        <td class="p-3">若服务端或节点不支持 IPv6，建议显式指定 <code>prefer_ipv4</code> 或关闭无用 AAAA 解析避免 250ms 损耗</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战排障：用 curl 与 tcpdump 实测双栈回退与清理无效 IPv6 网关
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你怀疑网络存在“IPv6 假通导致每次访问都先卡 250ms”时，不需要猜想，可以用 <code>curl</code> 的参数直接实测对比单栈与竞速连接的时间差异：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. 使用 curl 验证 RFC 8305 250ms 竞速回退是否正在惩罚首屏</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 默认 Happy Eyeballs 竞速并对齐 RFC 8305 的 250ms 窗口，观察建连时间与最终选中的 IP
+curl -v --happy-eyeballs-timeout-ms 250 -w "remote=%{remote_ip} connect=%{time_connect}s\n" -o /dev/null -s https://www.cloudflare.com
+
+# 强制对比纯 IPv4 建连耗时：如果此处仅 0.030s 而上面在 IPv4 上却花了 0.280s，证明存在 250ms IPv6 黑洞惩罚！
+curl -4 -w "remote=%{remote_ip} connect=%{time_connect}s\n" -o /dev/null -s https://www.cloudflare.com</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">2. 在代理网关（如 OpenWrt / Linux）上缓解假通或调整 ICMPv6 MSS 钳制</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 若存在 TCP 能通但 TLS 证书大包卡死的 MTU 黑洞，检查并调整 IPv6 MSS 钳制
+ip6tables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+# 若家庭上联完全无可用 IPv6 出口却下发了 ULA/孤岛网关，在路由器 LAN 口关闭 RA 默认路由通告或过滤 AAAA</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Happy Eyeballs v2 与双栈竞速常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：RFC 8305 规定的 Happy Eyeballs v2 默认连接尝试延迟为什么是 250ms？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">250ms 的 Connection Attempt Delay 旨在平衡 IPv6 优先权与用户感知延迟。它既足够覆盖绝大多数正常跨境链路的单次 TCP 往返时间，让健康的 IPv6 有机会先于 IPv4 胜出；又不会像传统单线程 TCP 75 秒超时那样让用户干等，规范同时设定了 10ms 下限以防短时间内发包拥塞。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Happy Eyeballs v2 中的 50ms DNS 解析延迟（Resolution Delay）起什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">客户端通常会异步并发发送 AAAA 和 A 查询。如果 IPv4 的 A 应答提前返回而 AAAA 仍在路上，立即用 IPv4 建连会导致 IPv6 永远失去机会。RFC 8305 引入了 50ms 的 Resolution Delay，当 A 记录先到时短暂等待 50ms，若 AAAA 在此窗口内抵达则按 IPv6 优先发起首次尝试。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么路由器配置了错误或不通的 IPv6 网关后，打开网页会明显卡顿半拍？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当网卡存在全局 IPv6 地址但上游网关实际丢包或无出口路由时，系统无法立即收到 ICMPv6 不可达报文，Happy Eyeballs 每次新连接都必须先尝试第一顺位的 IPv6 地址并干等完整的 250ms 竞速定时器到期，才会并发拉起第二顺位的 IPv4 建连。大量并发子资源叠加后首屏会明显迟钝。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如果 IPv6 能完成 TCP 三次握手但随后 TLS 握手丢包，Happy Eyeballs 能救回来吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">无法救回。RFC 8305 仅在传输层（TCP 建连阶段）运行竞速定时器：一旦 IPv6 的 SYN-ACK 在 250ms 内返回，客户端便认定 IPv6 竞速获胜并立即取消后续的 IPv4 尝试。若后续因为路径 MTU 黑洞导致大包 TLS 握手卡死，浏览器往往要等到几十秒应用超时才会失败，这就是典型的双栈假通。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：Happy Eyeballs v2（RFC 8305）相比初版（RFC 6555）做出了哪些关键改进？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">初版 RFC 6555 要求等待全部 DNS 记录返回后再排序，如果 AAAA 查询被丢包会导致整体卡死；而 v2 版本实现了流式异步 DNS 解析（50ms 等待窗）、严格的异族地址交错排列算法（IPv6 与 IPv4 交替）以及精确的 250ms 阶梯式并发调度，明显改善了弱网体验。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如果客户端在本地直接禁止发送 AAAA 查询或剔除 IPv6 路由，对访问海外网站有副作用吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于自身宽带仅部署了廉价且绕路的 IPv6 隧道、或者代理节点仅具备单栈 IPv4 出口的环境，禁用无效的本地 IPv6 网关或仅开启可靠节点上的双栈策略反而能消除 250ms 回退惩罚；但需注意少数纯 IPv6 学术站点或特定服务无法直连，需依赖代理远端双栈代发。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：Go 语言编写的代理内核（如 sing-box 和 mihomo）内部支持 Happy Eyeballs 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">支持。Go 标准库 net.Dialer 原生内置了 RFC 6555 双栈回退机制（默认 FallbackDelay 为 300ms），而现代代理内核如 sing-box 的 prefer_ipv6 策略以及 mihomo 的并发拨号器进一步实现了接近 RFC 8305 逻辑的交错竞速，部分策略组还支持同时向多个落地节点发起竞速连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：在本地开启代理客户端的 TUN 模式时，浏览器的 Happy Eyeballs 机制会如何运作？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果本地 TUN 同时接管了 IPv4 和 IPv6 路由，浏览器向本地虚拟网卡发出的第一个 IPv6 SYN 包会被代理核心瞬间回复本地代理句柄并接管，随后由远端代理服务端真正发起双栈连接。但如果代理核心未开启 IPv6 DNS 解析而只返回 A 记录，浏览器会直接退化为纯 IPv4 建连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如何用 curl 命令行测试一个双栈站点的 IPv6 与 IPv4 建连竞速行为？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代版 curl 默认启用 Happy Eyeballs（默认超时阈值为 200ms）。可以通过传递 --happy-eyeballs-timeout-ms 参数自定义等待阈值（例如设为 250 对齐 RFC 8305，或设为 0 测试立即并行），再配合 -v 详细输出观察到底哪一个地址族在毫秒级率先建连成功。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：浏览器在同一个域名下同时拿到了多个 AAAA 和多个 A 记录，排列顺序有什么规则？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">客户端先依据 RFC 6724 源/目的地址选择规则各自排序地址族，然后按照交错策略组装候选列表：默认首个元素取自优先地址族（通常是原生公网 IPv6），第二个元素强制切换为另一地址族（IPv4），第三个再切回下一个 IPv6，以此交替避免连续撞上同一个故障协议栈。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="dns64-nat64-rfc6146-ipv6-only-vps-access.html" class="text-cyan-400 hover:underline">纯 IPv6 环境访问 IPv4：DNS64 与 NAT64 详解 &rarr;</a>
+                            <a href="ipv4-mapped-ipv6-dual-stack-bind-issues.html" class="text-cyan-400 hover:underline">IPv4-Mapped IPv6 双栈绑定排障 &rarr;</a>
+                            <a href="curl-timing-metrics-dns-tls-ttfb-diagnosis.html" class="text-cyan-400 hover:underline">使用 curl 逐毫秒定位建连慢因 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

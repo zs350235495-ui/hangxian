@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub Actions 自托管 Runner 国内节点加速设计：Runner Service 代理注入与 Docker Buildx 隔离网络 - 航线引航</title>
+    <meta name="description" content="解析自建 GitHub Runner 服务在拉取 actions 仓库、容器镜像与上传产物时的环境传递链路，解决构建步骤中子进程拿不到代理配置的问题。">
+    <meta name="keywords" content="GitHub Actions Self-Hosted Runner,Runner.Service 代理,.env 环境变量,Docker Buildx 代理,containerd 镜像拉取,CI/CD 代理架构">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/github-actions-self-hosted-runner-docker-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="GitHub Actions 自托管 Runner 国内节点加速设计：Runner Service 代理注入与 Docker Buildx 隔离网络 - 航线引航">
+    <meta property="og:description" content="解析自建 GitHub Runner 服务在拉取 actions 仓库、容器镜像与上传产物时的环境传递链路，解决构建步骤中子进程拿不到代理配置的问题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/github-actions-self-hosted-runner-docker-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "GitHub Actions 自托管 Runner 国内节点加速设计：Runner Service 代理注入与 Docker Buildx 隔离网络",
+      "description": "解析自建 GitHub Runner 服务在拉取 actions 仓库、容器镜像与上传产物时的环境传递链路，解决构建步骤中子进程拿不到代理配置的问题。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/github-actions-self-hosted-runner-docker-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么已经在终端执行过 export 代理变量，自托管 Runner 服务还是无法连接 GitHub？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通过 systemd 注册的自托管 Runner 以后台守护进程方式运行，它不会读取交互式 shell 的 profile 或 rc 文件。代理变量必须写入 Runner 根目录下的 .env 文件，或者配置到 systemd unit 的 Environment 字段中并执行 daemon-reload 与服务重启，主进程与 Worker 子进程才会继承代理设置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Runner 主进程、Job Step 子进程与 Docker 构建容器之间的代理变量是如何传递的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Runner Listener 负责长连接轮询任务，并将 .env 中的变量注入新派生的 Runner Worker。普通 run 步骤中的命令行工具直接继承 Worker 环境，但 Docker Buildx 容器默认运行在隔离的构建网络命名空间内，不会自动读取宿主机环境变量，必须在 buildx create 阶段显式传入构建驱动环境变量，或在构建参数中传递代理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在容器化构建中把代理写成 localhost 或 127.0.0.1 为什么必然连接失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Docker 容器和 BuildKit 构建器拥有独立的网络命名空间，其内部的环回地址指向容器自身而非宿主机代理客户端。如果代理服务运行在宿主机，应当在代理软件中允许局域网或虚拟网桥连接，并将容器内的代理地址指向宿主机 docker0 网桥地址、host.docker.internal 或宿主机真实内网 IP。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Docker Daemon 的代理配置与 Buildx 的构建期代理配置有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Docker Daemon 服务配置中的代理仅作用于 docker pull、push 和 login 等守护进程自身的镜像仓库传输操作；而 Dockerfile 执行 RUN apt、pip 或 npm 安装命令时处于构建容器沙箱内，需要依靠 BuildKit driver-opt 或 build-arg 注入代理才能打通容器内层下载。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在构建参数 build-arg 中传入代理凭证或内网代理地址存在什么安全风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "虽然 BuildKit 对预设的代理类构建参数不会写入最终镜像环境变量层，但如果用户自定义变量或 Dockerfile 脚本将环境变量打印到构建日志、写入临时配置文件，依然可能被公开仓库日志或镜像历史记录泄露。建议使用无密码的局域网受限代理端口，仅绑定到宿主机内网桥接口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何避免 Runner 在访问内网 GitLab、Nexus 或制品库时误走外网代理？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "必须在 Runner .env 与 Docker 代理配置中精确维护 no_proxy 列表，将 localhost、127.0.0.1、内网私有网段、容器内部网段以及公司私有域名后缀全部排除。同时注意部分 Node.js 或 Go 程序只识别大写或小写变量名，建议大小写成对配置以消除工具差异。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Node.js 编写的官方 Action 插件（例如 actions/checkout）如何读取代理？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "GitHub Actions 官方运行时内置了代理识别逻辑，会从进程环境变量读取 https_proxy、http_proxy 与 no_proxy，并透传给底层 Node HTTP 客户端和 Git 子进程。若代理网关使用本地自签 TLS 证书进行审计，还需通过 NODE_EXTRA_CA_CERTS 注入根证书，否则 Node 插件会校验证书失败。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在国内运行 Self-Hosted Runner 上传 Artifact 或 Cache 变慢的常见原因是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "GitHub Actions 的日志流、缓存服务和产物上传最终指向 Azure Blob Storage 等海外对象存储域名，其域名并非 github.com 主站。如果代理规则只放行了 github.com 而遗漏了 githubusercontent.com 或 blob.core.windows.net，构建阶段看似正常但最后一步上传产物会长时间超时卡死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "给宿主机部署全局 TUN 透明代理是否比环境变量注入更适合 CI 节点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在专用构建机上，基于路由表和 nftables 的网关级透明代理或 TUN 模式可以一次性接管 Go、Rust、Maven、Gradle 以及各类不支持环境变量代理的静态二进制工具，无需逐个工具调参。但需注意配置绕过 docker0 网桥回环与本地回环流量，避免容器转发流量出现路由环路。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Runner 里配置代理后 git clone 仍然卡在 SSH 22 端口握手？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常规 http_proxy 与 https_proxy 变量只对 HTTPS 协议拉取仓库生效，不会接管 git@github.com 的 SSH 22 端口会话。若子模块或依赖脚本强制使用 SSH URL，需要改用 HTTPS 地址重写规则，或者在 SSH 客户端配置中通过 ProxyCommand 调用代理工具的 CONNECT 或 SOCKS5 隧道。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">CI/CD 架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">CI/CD 架构 · 186</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心模块：actions/runner / Buildx / containerd</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        GitHub Actions 自托管 Runner 国内节点加速设计：Runner Service 代理注入与 Docker Buildx 隔离网络
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解析自建 GitHub Runner 服务在拉取 actions 仓库、容器镜像与上传产物时的环境传递链路，解决构建步骤中子进程拿不到代理配置的问题。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么交互终端能连通，Runner 自动构建却频频超时？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在国内机房或办公内网部署 GitHub Actions Self-Hosted Runner 时，工程团队最常见的困惑是：在 SSH 终端里执行 <code>curl</code> 或 <code>git clone</code> 速度飞快，但一旦由 GitHub 触发流水线，任务在拉取 Action 插件、执行 <code>docker buildx build</code> 或上传构建缓存时便会卡死超时。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            根源在于 CI/CD 运行时横跨了四层相互隔离的进程与网络边界：宿主机 systemd 服务、Runner.Listener 与 Runner.Worker 运行时、Workflow Step 子进程，以及 Docker Daemon / BuildKit 隔离容器网络。只有理顺每一层的环境变量继承与网络命名空间边界，才能实现稳定零故障的持续集成流水线。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 自托管 Runner 的四层进程模型与代理断链点
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            GitHub 官方自托管运行器（<code>actions/runner</code>）采用 Listener-Worker 分离架构。注册为系统服务后，守护进程由 <code>systemd</code> 直接拉起，整个生命周期完全脱离用户交互式 shell（如 <code>~/.bashrc</code> 或 <code>/etc/profile</code>）。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>systemd (actions.runner.&lt;org&gt;.&lt;name&gt;.service)
+  └── Runner.Listener (长轮询 GitHub API，接收 Job 派发)
+        └── Runner.Worker (读取 .env，初始化作业上下文与 Node 插件环境)
+              ├── Step 1: actions/checkout (Node.js + Git 子进程)
+              ├── Step 2: run shell (继承 Worker 环境变量)
+              └── Step 3: docker buildx build (跨入 BuildKit 隔离网络命名空间)</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在以上链路中存在三个典型断链点：第一，只配置了终端环境变量而未写入 Runner <code>.env</code>，导致 Listener 连不上 GitHub 控制面；第二，只配置了 HTTP 代理但遗漏了大小写与 <code>no_proxy</code>，导致内网制品库和部分 Go/Java 工具异常；第三，Docker 构建器运行在独立命名空间，既拿不到宿主机的 <code>127.0.0.1</code> 端口，也不会自动把宿主机环境透传进 <code>RUN</code> 指令。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 Runner Service 层代理注入：.env 与 systemd 作用域对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            <code>actions/runner</code> 在启动 <code>Runner.Listener</code> 时会主动解析安装目录下的隐藏文件 <code>.env</code>，并将其中的键值对传递给所有后续派生的 <code>Runner.Worker</code> 与步骤进程。相比之下，修改 systemd drop-in 配置文件则同时覆盖服务守护脚本本身。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">推荐配置：Runner 根目录 .env 与 systemd 环境同步注入</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># /opt/actions-runner/.env
+http_proxy=http://192.168.10.2:7890
+https_proxy=http://192.168.10.2:7890
+HTTP_PROXY=http://192.168.10.2:7890
+HTTPS_PROXY=http://192.168.10.2:7890
+no_proxy=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.internal.corp
+NO_PROXY=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.internal.corp
+NODE_EXTRA_CA_CERTS=/etc/ssl/certs/custom-proxy-ca.crt</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若需要确保 <code>runsvc.sh</code> 外层脚本与日志上传前置检查也全部走代理，建议同时通过 <code>systemctl edit actions.runner.*</code> 写入 <code>EnvironmentFile=/opt/actions-runner/.env</code>。此外，如果网关代理执行了 TLS 审计，务必设置 <code>NODE_EXTRA_CA_CERTS</code>，否则基于 Node.js 运行的官方 Action 会报出证书链不受信任错误。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 Docker Daemon 拉取层与 Buildx 构建隔离网络打通
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            容器构建阶段必须严格区分“守护进程拉取基础镜像”与“Dockerfile 执行构建指令”两个完全不同的网络平面。前者归 <code>dockerd</code>（或 <code>containerd</code>）管理，后者归 BuildKit Builder 实例管理。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">CI 运行组件</th>
+                                        <th class="p-3 font-semibold">所属网络命名空间</th>
+                                        <th class="p-3 font-semibold">代理生效配置方式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Runner Listener / Worker</td>
+                                        <td class="p-3">宿主机 Root Namespace</td>
+                                        <td class="p-3">Runner <code>.env</code> 文件与 systemd <code>EnvironmentFile</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">dockerd / containerd</td>
+                                        <td class="p-3">宿主机守护进程空间</td>
+                                        <td class="p-3"><code>/etc/systemd/system/docker.service.d/http-proxy.conf</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Buildx docker-container 驱动</td>
+                                        <td class="p-3">独立 BuildKit 容器网桥</td>
+                                        <td class="p-3"><code>--driver-opt env.https_proxy=...</code>（指向宿主机网桥 IP）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Dockerfile RUN 包管理器</td>
+                                        <td class="p-3">BuildKit 临时沙箱网络</td>
+                                        <td class="p-3"><code>docker buildx build --build-arg HTTP_PROXY=...</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            使用 <code>docker-container</code> 驱动创建多架构 Buildx 构建器时，切忌将代理地址写成 <code>127.0.0.1</code>。由于 BuildKit 自身运行在一个独立容器内，<code>127.0.0.1</code> 指向构建器容器自身而非宿主机。应当让宿主机代理客户端监听 <code>0.0.0.0</code> 或 <code>docker0</code> 网桥地址（常见为 <code>172.17.0.1</code>），并在构建器初始化时锁定网桥入口。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Docker Daemon 代理 + Buildx 隔离网络初始化示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. /etc/systemd/system/docker.service.d/http-proxy.conf
+[Service]
+Environment="HTTP_PROXY=http://127.0.0.1:7890"
+Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+Environment="NO_PROXY=localhost,127.0.0.1,172.17.0.0/16,registry.internal.corp"
+
+# 2. 创建继承宿主机网桥代理的 Buildx 实例（注意宿主机代理需启用 Allow LAN）
+docker buildx create --name ci-builder --driver docker-container \
+  --driver-opt env.http_proxy=http://172.17.0.1:7890 \
+  --driver-opt env.https_proxy=http://172.17.0.1:7890 \
+  --driver-opt "env.no_proxy=localhost,127.0.0.1,172.17.0.0/16,.internal.corp" \
+  --use</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 产物上传、Git SSH 重写与全链路域名分流矩阵
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便 Actions 能够成功拉取代码并完成编译，国内自托管节点仍常在最后一步 <code>actions/upload-artifact</code> 或 <code>actions/cache</code> 阶段触发 403 或连接超时。这是因为产物存储与日志上报分别落在了多组不同的海外云域名上，且部分 Git 子模块仍通过 SSH 22 端口拉取。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">流水线阶段</th>
+                                        <th class="p-3 font-semibold">核心通信目标域名 / 端口</th>
+                                        <th class="p-3 font-semibold">推荐代理策略与注意事项</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">任务轮询与心跳</td>
+                                        <td class="p-3"><code>api.github.com</code> / <code>*.actions.githubusercontent.com</code></td>
+                                        <td class="p-3">低抖动稳定专线代理；保持长连接不断流</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">代码与子模块拉取</td>
+                                        <td class="p-3"><code>github.com:443</code> 或 SSH <code>22</code></td>
+                                        <td class="p-3">配置 Git HTTPS 重写或 SSH <code>ProxyCommand</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Artifact / Cache 上传</td>
+                                        <td class="p-3"><code>*.blob.core.windows.net</code> / <code>results-receiver.actions.githubusercontent.com</code></td>
+                                        <td class="p-3">需匹配高带宽节点，避免上传大体积包体超限</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-200">容器镜像推送</td>
+                                        <td class="p-3"><code>ghcr.io</code> / <code>*.pkg.github.com</code> / 私有 Harbor</td>
+                                        <td class="p-3"><code>ghcr.io</code> 走海外节点；内网 Harbor 务必加入 <code>NO_PROXY</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            针对包含 <code>git@github.com:</code> 子模块的仓库，<code>https_proxy</code> 环境变量无法拦截 SSH 流量。可在 Runner 运行用户的 <code>~/.gitconfig</code> 中启用协议重写（或通过 <code>~/.ssh/config</code> 调用 <code>nc -X connect</code> 走 HTTP 代理），强制将 GitHub SSH 请求转换为受代理控制的 443 通道。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 环境变量注入与 TUN 透明代理架构的工程取舍
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当同一台 Runner 需要兼顾 Rust Cargo、Go Modules、Maven、Gradle、Python pip 与多阶段 Docker Buildx 时，依赖环境变量透传往往需要为每种工具维护独立配置文件（例如 <code>settings.xml</code> 或 <code>gradle.properties</code>）。此时，在宿主机部署基于内核态 TUN 或 nftables 的网关级透明代理，能够一次性消除应用层工具对环境变量的识别差异。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>环境变量注入方案：</strong>适合与办公宿主机混部、仅允许部分 CI 作业出境的场景，颗粒度可控，但在多层容器嵌套时维护成本较高。</li>
+                            <li><strong>专用构建机 TUN 透明网关方案：</strong>配合精确的国内直连路由表与内网私有网段放行规则，BuildKit 容器与各类语言包管理器无需任何代理参数即可透明加速；唯一需要注意是在透明代理防火墙中放行 <code>docker0</code> 与自定义 <code>br-*</code> 网桥之间的本地容器互联流量，防止内部微服务集成测试被误转发。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 自托管 Runner 代理配置常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么已经在终端执行过 export 代理变量，自托管 Runner 服务还是无法连接 GitHub？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通过 systemd 注册的自托管 Runner 以后台守护进程方式运行，它不会读取交互式 shell 的 profile 或 rc 文件。代理变量必须写入 Runner 根目录下的 .env 文件，或者配置到 systemd unit 的 Environment 字段中并执行 daemon-reload 与服务重启，主进程与 Worker 子进程才会继承代理设置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Runner 主进程、Job Step 子进程与 Docker 构建容器之间的代理变量是如何传递的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Runner Listener 负责长连接轮询任务，并将 .env 中的变量注入新派生的 Runner Worker。普通 run 步骤中的命令行工具直接继承 Worker 环境，但 Docker Buildx 容器默认运行在隔离的构建网络命名空间内，不会自动读取宿主机环境变量，必须在 buildx create 阶段显式传入构建驱动环境变量，或在构建参数中传递代理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在容器化构建中把代理写成 localhost 或 127.0.0.1 为什么必然连接失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Docker 容器和 BuildKit 构建器拥有独立的网络命名空间，其内部的环回地址指向容器自身而非宿主机代理客户端。如果代理服务运行在宿主机，应当在代理软件中允许局域网或虚拟网桥连接，并将容器内的代理地址指向宿主机 docker0 网桥地址、host.docker.internal 或宿主机真实内网 IP。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Docker Daemon 的代理配置与 Buildx 的构建期代理配置有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Docker Daemon 服务配置中的代理仅作用于 docker pull、push 和 login 等守护进程自身的镜像仓库传输操作；而 Dockerfile 执行 RUN apt、pip 或 npm 安装命令时处于构建容器沙箱内，需要依靠 BuildKit driver-opt 或 build-arg 注入代理才能打通容器内层下载。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在构建参数 build-arg 中传入代理凭证或内网代理地址存在什么安全风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">虽然 BuildKit 对预设的代理类构建参数不会写入最终镜像环境变量层，但如果用户自定义变量或 Dockerfile 脚本将环境变量打印到构建日志、写入临时配置文件，依然可能被公开仓库日志或镜像历史记录泄露。建议使用无密码的局域网受限代理端口，仅绑定到宿主机内网桥接口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何避免 Runner 在访问内网 GitLab、Nexus 或制品库时误走外网代理？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">必须在 Runner .env 与 Docker 代理配置中精确维护 no_proxy 列表，将 localhost、127.0.0.1、内网私有网段、容器内部网段以及公司私有域名后缀全部排除。同时注意部分 Node.js 或 Go 程序只识别大写或小写变量名，建议大小写成对配置以消除工具差异。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：Node.js 编写的官方 Action 插件（例如 actions/checkout）如何读取代理？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">GitHub Actions 官方运行时内置了代理识别逻辑，会从进程环境变量读取 https_proxy、http_proxy 与 no_proxy，并透传给底层 Node HTTP 客户端和 Git 子进程。若代理网关使用本地自签 TLS 证书进行审计，还需通过 NODE_EXTRA_CA_CERTS 注入根证书，否则 Node 插件会校验证书失败。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：在国内运行 Self-Hosted Runner 上传 Artifact 或 Cache 变慢的常见原因是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">GitHub Actions 的日志流、缓存服务和产物上传最终指向 Azure Blob Storage 等海外对象存储域名，其域名并非 github.com 主站。如果代理规则只放行了 github.com 而遗漏了 githubusercontent.com 或 blob.core.windows.net，构建阶段看似正常但最后一步上传产物会长时间超时卡死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：给宿主机部署全局 TUN 透明代理是否比环境变量注入更适合 CI 节点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在专用构建机上，基于路由表和 nftables 的网关级透明代理或 TUN 模式可以一次性接管 Go、Rust、Maven、Gradle 以及各类不支持环境变量代理的静态二进制工具，无需逐个工具调参。但需注意配置绕过 docker0 网桥回环与本地回环流量，避免容器转发流量出现路由环路。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么在 Runner 里配置代理后 git clone 仍然卡在 SSH 22 端口握手？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常规 http_proxy 与 https_proxy 变量只对 HTTPS 协议拉取仓库生效，不会接管 git@github.com 的 SSH 22 端口会话。若子模块或依赖脚本强制使用 SSH URL，需要改用 HTTPS 地址重写规则，或者在 SSH 客户端配置中通过 ProxyCommand 调用代理工具的 CONNECT 或 SOCKS5 隧道。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">CLI、Git SSH 与 Docker 终端代理全配置 &rarr;</a>
+                            <a href="docker-compose-macvlan-host-network-proxy-router.html" class="text-cyan-400 hover:underline">Docker 容器网桥与宿主机代理互通架构 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">企业出海网络配置与排障总览 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>
