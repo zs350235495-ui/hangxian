@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Android NekoBox 工程实战：gVisor/System TUN 模式、MTU 调优、插件扩展与自定义路由 JSON - 航线引航</title>
+    <meta name="description" content="全面剖析 NekoBox for Android（基于 sing-box 内核）的 gVisor 与 System TUN 协议栈对比、蜂窝网络 MTU 优化参数、外置插件扩展机制、自定义分流路由 JSON 注入以及移动端续航性能调优。">
+    <meta name="keywords" content="NekoBox Android,NekoBox TUN,gVisor vs System TUN,NekoBox MTU,NekoBox 插件,NekoBox 自定义路由,sing-box Android">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/nekobox-sing-box-android-tun-mtu-plugin">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Android NekoBox 工程实战：gVisor/System TUN 模式、MTU 调优、插件扩展与自定义路由 JSON - 航线引航">
+    <meta property="og:description" content="详解 NekoBox 在 Android 端如何调度 sing-box TUN 栈、选择 gVisor 与 System 栈、设置适配移动网络的分片 MTU，以及编写自定义路由 JSON 片段。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/nekobox-sing-box-android-tun-mtu-plugin">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Android NekoBox 工程实战：gVisor/System TUN 模式、MTU 调优、插件扩展与自定义路由 JSON",
+      "description": "全面剖析 NekoBox for Android（基于 sing-box 内核）的 gVisor 与 System TUN 协议栈对比、蜂窝网络 MTU 优化参数、外置插件扩展机制、自定义分流路由 JSON 注入以及移动端续航性能调优。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/nekobox-sing-box-android-tun-mtu-plugin"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "NekoBox 中的 System、gVisor 和 Mixed 三种 TUN 栈有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "System 栈使用系统原生套接字桥接 IP 包，TCP 吞吐最高且省电，但在部分老旧非 Root ROM 上可能受限；gVisor 栈在 Go 用户态完全重现了 TCP/IP 协议栈，兼容极强但不支持原生零拷贝，高带宽下载时 CPU 较高；Mixed 栈则用 System 栈处理 TCP、用 gVisor 处理 UDP，是多数设备的默认均衡选择。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Android 手机在 5G 移动网络下，NekoBox 的 TUN MTU 建议设为多少？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "默认的 9000 大包 MTU 虽能提升本地拷贝效率，但在运营商蜂窝网、PPPoE 宽带或叠加 WireGuard 外层封装时，过大的载荷易引发分片丢包或黑洞问题。移动网络下稳妥的工程经验值是将 TUN MTU 调至 1400 或 1280，若外层还有双重隧道则进一步下调至 1280。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NekoBox 为什么需要额外安装插件 APK 才能使用部分冷门协议？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "为控制主程序 APK 体积并遵守各协议栈许可证与独立更新节奏，NekoBox 采用主核加本地 IPC 插件的架构。当配置了 Mieru、NaïveProxy 或特定混淆插件时，NekoBox 会在后台拉起对应插件二进制并绑定本地随机回环端口，随后再把流量链路串联至远端。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "插件进程频繁被手机系统杀掉导致断连怎么办？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为外置插件在 Android 系统中属于独立包名的应用进程，如果只对 NekoBox 本体取消电池限制，系统仍可能把插件 APK 当作空闲后台回收。正确的做法是在系统电池管理与自启动设置中，同时将 NekoBox 主程序与所装协议插件都设为不受限制。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 NekoBox 中如何使用“自定义路由”和“自定义完整配置”功能？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "NekoBox 支持在设置中注入自定义 sing-box 路由 JSON 片段（如追加特定的 route.rules 或 rule_set 规则），也允许导入完整的 sing-box JSON 配置文件。使用完整配置文件时客户端不再替你生成默认分流和 DNS，必须在 JSON 内自行定义 tun inbound 与防环绕过逻辑。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NekoBox 启用 FakeIP 后为什么部分 App 断网或微信图片加载变慢？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "FakeIP 会为匹配到的域名返回 198.18.0.0/15 保留地址段的虚拟 IP，如果未把国内常用域名或局域网服务排除在 FakeIP 解析之外，或者客户端重启后旧的 App 连接仍缓存着失效的虚构 IP，就会产生短暂连接超时。建议确保大陆规则域名走直连 DNS，并在切换模式后清理问题 App 进程。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NekoBox 和 v2rayNG 的电量消耗通常谁更低？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在仅开启少量常用应用、使用传统 VLESS 或 Trojan 单协议时，依赖 C 语言 hev-socks5-tunnel 的 v2rayNG 往往内存与唤醒率略低。但在启用密集复杂规则分流与 Hysteria2 等协议时，NekoBox 内置 sing-box 的二进制 SRS 规则集匹配效率极高，合理配置 System TUN 后两者续航差距很小。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 NekoBox 开启严格路由（strict_route）后某些游戏或投屏无法联网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "strict_route 会向内核下发更激进的全流量接管规则与防火墙隔离，阻止未受控进程绕过隧道直连物理网卡，能够有效防范 IPv6 与本地网卡旁路泄露。但局域网多播、部分依赖直连网卡绑定端口的联机游戏会因此被拦截，遇到此类需求建议关闭严格路由或配置分应用绕过。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NekoBox 支持将 Android 手机作为局域网共享代理网关给电脑或游戏机用吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "支持。在 NekoBox 设置中开启允许局域网连接（Allow connections from LAN），客户端的混合入站（Mixed Inbound）会从 127.0.0.1 改为监听 0.0.0.0。同一 Wi-Fi 下的 Switch、PS5 或笔记本电脑只需将 HTTP/SOCKS5 代理指向手机局域网 IP 及对应端口即可共享节点。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "切换 NekoBox 的网络或 Wi-Fi/5G 漫游时怎样降低丢包恢复耗时？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "建议开启路由设置中的“网络变更时重置连接”或使用支持 0-RTT 与连接迁移的协议配置，避免旧物理网卡上残留的半开 TCP 句柄一直卡死等待系统 120 秒超时。同时在 DNS 设置里将默认域名解析策略保持为偏好 IPv4，减少无效的 IPv6 回落等待。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">Android sing-box 架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Android 架构深解 · 62</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：sing-box TUN / gVisor / Plugin IPC</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Android NekoBox 工程实战：gVisor/System TUN 模式、MTU 调优、插件扩展与自定义路由 JSON
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        作为 Android 端最成熟的 sing-box 原生客户端之一，NekoBox（含后续维护分支）赋予了用户对内核 TUN 协议栈、MTU 帧长、外置插件进程和底层 JSON 路由表近乎桌面的精细控制力。本文从实战排障角度系统拆解其各项核心参数。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">为什么极客更偏好 NekoBox 的单核直通架构？</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            与“VpnService + tun2socks + 核心进程”的双进程中转模型不同，NekoBox 将 sing-box 作为唯一数据核心，把系统返回的 TUN 文件描述符直接交给 sing-box 原生 TUN Inbound 处理。减少了一次本地回环 SOCKS5 编解码，这意味着更低的延迟抖动，以及对 WireGuard、Hysteria2、TUIC 与 FakeIP 更一致的路由语义。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 TUN 协议栈选型：System、gVisor 与 Mixed 的性能边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 NekoBox 设置的“VPN 实现”或内核 TUN 堆栈中，用户必须在 <code>System</code>、<code>gVisor</code> 和 <code>Mixed</code> 之间做出抉择。这三者直接决定了 IP 数据包如何还原为应用层 TCP/UDP 流。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">TUN 堆栈类型</th>
+                                        <th class="p-3 font-semibold">TCP 处理路径</th>
+                                        <th class="p-3 font-semibold">UDP 处理路径</th>
+                                        <th class="p-3 font-semibold">CPU / 发热与兼容性特征</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">System</td>
+                                        <td class="p-3">内核级 NAT/套接字转发</td>
+                                        <td class="p-3">内核套接字映射</td>
+                                        <td class="p-3">吞吐最高、耗电最低；部分特殊 Android ROM 或低权限环境下可能出现连接重置</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">gVisor</td>
+                                        <td class="p-3">用户态 Go TCP/IP 栈重组</td>
+                                        <td class="p-3">用户态 UDP 栈</td>
+                                        <td class="p-3">完全屏蔽宿主内核差异，稳定性极高；但在百兆以上大下载时占用大量 CPU 导致机身发热</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Mixed（推荐默认）</td>
+                                        <td class="p-3">System 高速原生转发</td>
+                                        <td class="p-3">gVisor 稳定会话栈</td>
+                                        <td class="p-3">兼顾 TCP 大流量吞吐与 UDP（QUIC/游戏/DNS）的复杂 NAT 会话兼容性</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 蜂窝网络与隧道叠加下的 MTU 调优黄金数值
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            NekoBox 等基于 sing-box 的客户端常常将桌面/原生 TUN 的默认 MTU 设为 <code>9000</code>（巨型帧），目的是在本地虚拟网卡与用户态之间减少系统调用次数。然而在手机端，特别是 4G/5G 移动基站链路、运营商 PPPoE 拨号网络（基础 MTU 1492 甚至 1480）或嵌套 WireGuard/Warp 链式出站时，过大的内部报文极易触发 PMTU 黑洞，表现为“网页能打开文字、大图和视频流始终转圈”。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>标准 Wi-Fi / 光纤场景：</strong>设为 <code>1500</code> 或保留 <code>9000</code> 配合正常 TCP MSS 协商即可满足高带宽。</li>
+                            <li><strong>5G 蜂窝网络 / 校园网 PPPoE：</strong>手动下调至 <code>1400</code> 或 <code>1420</code>，避免外层封装头叠加后超出真实物理链路承载上限。</li>
+                            <li><strong>套娃链式代理 / 嵌套 WireGuard：</strong>直接将 TUN MTU 设为 <code>1280</code>（IPv6 协议规范要求的最小无分片链路 MTU），可彻底消除 QUIC/UDP 大包被中间运营商丢弃的问题。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 插件化生态解析：Mieru、NaïveProxy 与本地 IPC 串联
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于 sing-box 原生并未直接编入主核的协议（如 NaïveProxy 依赖完整的 Chromium Cronet 网络栈，体积动辄数十 MB；以及 Mieru 等独立项目），NekoBox 设计了跨进程插件架构。主程序通过 Android 包签名校验与本地回环端口与插件 APK 协同工作。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[NekoBox 主核 sing-box] ──► (SOCKS5 127.0.0.1:随机端口) ──► [外置插件 APK (如 NaïveProxy)]
+        ▲                                                            │
+        └────────── [通过 Android VpnService.protect() 放行] ◄────────┘ (真实加密出站)</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            <strong>排障重点：</strong>一旦引入外置插件，系统电池优化白名单必须同时覆盖 NekoBox 主程序和对应的插件应用包。在 MIUI/ColorOS 等系统中，若插件被后台冻结，主核转发给本地回环端口的连接会立即返回 <code>connection refused</code>，造成看似“节点失效”的假象。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 自定义路由 JSON 注入与 sing-box 规则优先级控制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在默认图形界面无法满足复杂需求时（例如屏蔽广告跟踪域名、强制特定 API 走落地家宽节点，或接入精简版 <code>.srs</code> 二进制规则集），NekoBox 提供了“自定义路由”与“自定义配置”入口。以下是一段适用于 NekoBox 路由扩展栏的合法 sing-box 规则片段：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">NekoBox 自定义路由 JSON 示例（精确分流与防漏）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "route": {
+    "rules": [
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          "anthropic.com",
+          "claude.ai",
+          "openai.com"
+        ],
+        "outbound": "proxy"
+      },
+      {
+        "port": [443],
+        "network": ["udp"],
+        "domain_suffix": ["googlevideo.com"],
+        "action": "reject"
+      }
+    ]
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            上述配置末尾加入了对 <code>googlevideo.com</code> UDP 443 端口（YouTube QUIC）的 <code>reject</code> 策略，迫使客户端回落至常规 HTTPS TCP 通道。在部分 UDP QOS 限速严重的运营商宽带上，这招往往能让 4K 视频起播速度翻倍。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 移动续航与稳定性参数矩阵：FakeIP、嗅探与并发控制
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">NekoBox 关键设置项</th>
+                                        <th class="p-3 font-semibold">推荐工程配置</th>
+                                        <th class="p-3 font-semibold">实际收益与避坑原因</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">域名嗅探（Sniff）</td>
+                                        <td class="p-3">开启嗅探，关闭“仅覆盖目标”冲突项</td>
+                                        <td class="p-3">从 TLS SNI 与 HTTP Host 还原域名以准确匹配规则，防止直连 IP 误走代理</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">FakeIP vs Redir-Host</td>
+                                        <td class="p-3">日常手机端建议 Redir-Host（非必须不开 FakeIP）</td>
+                                        <td class="p-3">避免 Android 应用长时间挂后台或断网重启后缓存 198.18.x.x 失效 IP 引发断网</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">分应用代理 + 绕过局域网</td>
+                                        <td class="p-3">白名单勾选高频出海应用 + 开启绕过局域网</td>
+                                        <td class="p-3">切断国产消息推送进程频繁唤醒 sing-box 核心，降低待机耗电 40% 以上</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">IPv6 策略</td>
+                                        <td class="p-3">无纯净双栈节点时设为“禁用 IPv6”或“偏好 IPv4”</td>
+                                        <td class="p-3">防止 5G 网络下发的原生 IPv6 绕过代理或导致 AAAA 解析超时拖慢打开速度</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 NekoBox 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：NekoBox 中的 System、gVisor 和 Mixed 三种 TUN 栈有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">System 栈使用系统原生套接字桥接 IP 包，TCP 吞吐最高且省电，但在部分老旧非 Root ROM 上可能受限；gVisor 栈在 Go 用户态完全重现了 TCP/IP 协议栈，兼容极强但不支持原生零拷贝，高带宽下载时 CPU 较高；Mixed 栈则用 System 栈处理 TCP、用 gVisor 处理 UDP，是多数设备的默认均衡选择。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Android 手机在 5G 移动网络下，NekoBox 的 TUN MTU 建议设为多少？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">默认的 9000 大包 MTU 虽能提升本地拷贝效率，但在运营商蜂窝网、PPPoE 宽带或叠加 WireGuard 外层封装时，过大的载荷易引发分片丢包或黑洞问题。移动网络下稳妥的工程经验值是将 TUN MTU 调至 1400 或 1280，若外层还有双重隧道则进一步下调至 1280。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：NekoBox 为什么需要额外安装插件 APK 才能使用部分冷门协议？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">为控制主程序 APK 体积并遵守各协议栈许可证与独立更新节奏，NekoBox 采用主核加本地 IPC 插件的架构。当配置了 Mieru、NaïveProxy 或特定混淆插件时，NekoBox 会在后台拉起对应插件二进制并绑定本地随机回环端口，随后再把流量链路串联至远端。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：插件进程频繁被手机系统杀掉导致断连怎么办？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为外置插件在 Android 系统中属于独立包名的应用进程，如果只对 NekoBox 本体取消电池限制，系统仍可能把插件 APK 当作空闲后台回收。正确的做法是在系统电池管理与自启动设置中，同时将 NekoBox 主程序与所装协议插件都设为不受限制。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 NekoBox 中如何使用“自定义路由”和“自定义完整配置”功能？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">NekoBox 支持在设置中注入自定义 sing-box 路由 JSON 片段（如追加特定的 route.rules 或 rule_set 规则），也允许导入完整的 sing-box JSON 配置文件。使用完整配置文件时客户端不再替你生成默认分流和 DNS，必须在 JSON 内自行定义 tun inbound 与防环绕过逻辑。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：NekoBox 启用 FakeIP 后为什么部分 App 断网或微信图片加载变慢？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">FakeIP 会为匹配到的域名返回 198.18.0.0/15 保留地址段的虚拟 IP，如果未把国内常用域名或局域网服务排除在 FakeIP 解析之外，或者客户端重启后旧的 App 连接仍缓存着失效的虚构 IP，就会产生短暂连接超时。建议确保大陆规则域名走直连 DNS，并在切换模式后清理问题 App 进程。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：NekoBox 和 v2rayNG 的电量消耗通常谁更低？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在仅开启少量常用应用、使用传统 VLESS 或 Trojan 单协议时，依赖 C 语言 hev-socks5-tunnel 的 v2rayNG 往往内存与唤醒率略低。但在启用密集复杂规则分流与 Hysteria2 等协议时，NekoBox 内置 sing-box 的二进制 SRS 规则集匹配效率极高，合理配置 System TUN 后两者续航差距很小。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：为什么在 NekoBox 开启严格路由（strict_route）后某些游戏或投屏无法联网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">strict_route 会向内核下发更激进的全流量接管规则与防火墙隔离，阻止未受控进程绕过隧道直连物理网卡，能够有效防范 IPv6 与本地网卡旁路泄露。但局域网多播、部分依赖直连网卡绑定端口的联机游戏会因此被拦截，遇到此类需求建议关闭严格路由或配置分应用绕过。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：NekoBox 支持将 Android 手机作为局域网共享代理网关给电脑或游戏机用吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">支持。在 NekoBox 设置中开启允许局域网连接（Allow connections from LAN），客户端的混合入站（Mixed Inbound）会从 127.0.0.1 改为监听 0.0.0.0。同一 Wi-Fi 下的 Switch、PS5 或笔记本电脑只需将 HTTP/SOCKS5 代理指向手机局域网 IP 及对应端口即可共享节点。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：切换 NekoBox 的网络或 Wi-Fi/5G 漫游时怎样降低丢包恢复耗时？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">建议开启路由设置中的“网络变更时重置连接”或使用支持 0-RTT 与连接迁移的协议配置，避免旧物理网卡上残留的半开 TCP 句柄一直卡死等待系统 120 秒超时。同时在 DNS 设置里将默认域名解析策略保持为偏好 IPv4，减少无效的 IPv6 回落等待。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="v2rayng-android-per-app-proxy-vpnservice-battery.html" class="text-cyan-400 hover:underline">Android v2rayNG 分应用与 Doze 保活 &rarr;</a>
+                            <a href="mtu-mss-clamping-pppoe-double-tunnel-fix.html" class="text-cyan-400 hover:underline">MTU 与 TCP MSS 钳制工程全解 &rarr;</a>
+                            <a href="hiddify-sing-box-cross-platform-warp-guide.html" class="text-cyan-400 hover:underline">Hiddify 跨平台 sing-box 配置解析 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

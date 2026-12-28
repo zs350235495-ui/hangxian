@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PS5 / Switch / Xbox 与 Steam 分流：下载 CDN 直连满速与联机 NAT1 分离 - 航线引航</title>
+    <meta name="description" content="详解 PlayStation 5、Nintendo Switch、Xbox 与 Steam 联机加速及游戏下载分流方案，拆解下载 CDN 直连满速剥离、OpenWrt 旁路由 NAT1（NAT A）Full-Cone 打通与 Fake-IP 避坑。">
+    <meta name="keywords" content="PS5 代理 NAT2,Switch NAT A 设置,Steam 下载直连,游戏主机旁路由分流,Full Cone NAT 代理,Xbox 联机分流,OpenWrt 主机加速">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/steam-playstation-nintendo-switch-proxy-nat-setup">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="PS5 / Switch / Xbox 与 Steam 分流：下载 CDN 直连满速与联机 NAT1 分离 - 航线引航">
+    <meta property="og:description" content="解决主机联机 NAT 严格与下载偷跑代理流量的痛点，提供下载 CDN 剥离与 Full-Cone 联机规则模板。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/steam-playstation-nintendo-switch-proxy-nat-setup">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "PS5 / Switch / Xbox 与 Steam 分流：下载 CDN 直连满速与联机 NAT1 分离",
+      "description": "详解 PlayStation 5、Nintendo Switch、Xbox 与 Steam 联机加速及游戏下载分流方案，拆解下载 CDN 直连满速剥离、OpenWrt 旁路由 NAT1（NAT A）Full-Cone 打通与 Fake-IP 避坑。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/steam-playstation-nintendo-switch-proxy-nat-setup"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么开了主机代理后，Switch 测出来的 NAT 类型还是 D 或 F，联机匹配失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Nintendo Switch 等主机高度依赖 P2P 联机，要求网络满足 Full-Cone NAT（端口完全锥形映射）。如果代理核心本身未开启 Full-Cone UDP 转发、服务端内核防火墙做了对称 NAT 改写，或者在 Fake-IP 模式下主机的 STUN/ICE 探测收到了虚假内网 IP 反馈，都会直接退化为 NAT D 或 F。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PS5 测速显示的 NAT 类型 1、2、3 分别代表什么含义？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "NAT 1 表示主机直接拥有公网 IP（如桥接拨号直连）；NAT 2 表示主机位于路由器之后但端口映射与打洞正常，是绝大多数家庭宽带和代理网关下的理想可达状态；NAT 3 表示端口受限或处于对称 NAT 后，会导致无法当房主且难以加入好友小队。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何避免 Steam 或 PS5 下载 100GB 游戏安装包时把代理月流量跑光？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "只需在规则集顶部将各大主机与平台的分发 CDN 域名（如 steamcontent.com、dl.playstation.net、atum.hac.lp1.d4c.nintendo.net、assets1.xboxlive.com）显式设为 DIRECT 直连，而仅将登录商店页面与联机匹配域名走 PROXY，即可同时实现宽带满速下载与低耗流联机。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "游戏主机为什么特别容易和代理软件的 Fake-IP DNS 模式发生冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分游戏主机和反作弊引擎（如 EAC 或任天堂 NPLN）在请求某些域名后会对解析结果做本地缓存或直连 IP 校验，甚至用 P2P 方式把局域网内分配的 198.18.0.x Fake-IP 广播给队友或验证服务器，引发超时报错。为主机网关配置 redir-host 模式或将游戏域名加入 Fake-IP 排除名单最稳妥。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "通过旁路由（OpenWrt）给 PS5 或 Switch 加速时，只改静态 IP 和网关够吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "修改主机的默认网关和 DNS 指向旁路由 IP 是最快捷的接入方式。但要拿到理想 NAT 等级，旁路由上的透明代理工具（如 Mihomo/sing-box）必须启用 TPROXY 或完整 UDP TUN 转发，且主路由的 UPnP 或端口转发规则不能错误拦截旁路由发出的回程流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么国内运营商宽带已经支持 Steam 满速下载，商店页面和社区却打不开？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Steam 的游戏文件下载（steamcontent.com）广泛部署在国内各地 CDN 缓存节点，直连可轻松跑满千兆宽带；但社区（steamcommunity.com）与部分商店静态资源在公网存在干扰。因此正确的做法是社区商店走代理，下载域名精准放行直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "代理节点的协议选择对主机的联机 NAT 类型和丢包率有什么影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Shadowsocks-2022、Trojan 以及开启了原生态 UDP 映射的 VLESS、TUIC v5 与 Hysteria2 均能良好实现 Full-Cone NAT 转发；而仅支持单向或无状态维护的旧版转发工具、以及部分未启用 UDP 中继的节点会让游戏主机卡在 Strict NAT。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xbox 主机测试网络时提示“Teredo 无法获取 IP 地址”该如何处理？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Xbox 使用 Teredo（UDP 3544）协议实现跨 IPv4 NAT 的 IPv6 联机隧道。若路由器防火墙拦截了 Teredo，或代理核心阻断了 UDP 3544 与 win1710.ipv6.microsoft.com 等解析，就会出现 Teredo 报错。需在规则中明确放行 Xbox Live 相关域名走支持 UDP 的通道或直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果一台 VPS 落地机同时开启了 BBR，对主机联机 UDP 延迟有帮助吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "TCP BBR 拥塞控制仅作用于基于 TCP 的传输（如 Trojan 或 VLESS-TCP 的外层隧道），它能降低外层缓冲膨胀并减少丢包；但对于直接走原生 UDP 的联机（如 TUIC/Hysteria2 或 WireGuard），延迟主要取决于物理路由路径质量与中转是否拥塞。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "同一局域网内有两台 Switch 同时联网打喷射战士（Splatoon），代理网关怎么配置才不互相踢掉？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "多台同型主机同时在同一个出口 IP 下联机，要求旁路由透明代理与远端落地服务器均具备严谨的基于源端口哈希的 Full-Cone（EIM/EIF）映射表。在 sing-box 或 Mihomo 中保持默认标准 NAT 映射即可实现多设备并发源端口复用，避免撞端口掉线。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">游戏主机与联机优化</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">游戏网络工程 · 05</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">覆盖平台：PS5 / Switch / Xbox / Steam</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        PS5 / Switch / Xbox 与 Steam 分流：下载 CDN 直连满速与联机 NAT1 分离
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        把主机网关指到旁路由后，下个 100GB 游戏瞬间耗光节点月流量？或者测网速显示 NAT D / NAT 3 根本进不去联机房？核心解法在于将大文件下载 CDN 剥离直连，并针对联机 UDP 通道打通 Full-Cone NAT。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- Chapter 1 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 为什么主机联机总卡在 NAT 3 / NAT D：Full-Cone 与对称映射解析
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            各大主机平台（PlayStation 的 NAT 1/2/3、Nintendo Switch 的 NAT A/B/C/D/F、Xbox 的 Open/Moderate/Strict）在连接测试阶段，都会向其认证服务器发送多个连续 UDP 探测包，以此判定你所处网关的映射行为：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>NAT A / Open（Full-Cone 完全锥形）：</strong>内网主机同一源端口向外部任意目标发包时，公网映射端口保持恒定，且允许任何外部同伴通过该公网端口向内回传数据包。这是 P2P 联机当房主、语音零障碍的黄金标准（经路由器代理通常显示为 NAT B / NAT 2，但在功能上完全等价于可互相穿透）。</li>
+                            <li><strong>NAT D / Strict / NAT 3（Symmetric 对称型）：</strong>只要目标服务器 IP 或端口改变，网关就重新分配一个随机公网端口，外部陌生同伴无法主动穿入。结果就是马里奥赛车掉线、怪猎无法建房、使命召唤匹配池缩水。</li>
+                        </ul>
+                        <p class="text-slate-300 leading-relaxed">
+                            关于锥形 NAT 的底层四元组映射机制，建议先精读 <a href="udp-nat-cone-mapping-gaming-webrtc-proxy.html" class="text-cyan-400 hover:underline">UDP Cone NAT 与游戏代理映射全解</a>。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 2 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 避免偷跑流量的关键：四大平台下载 CDN 域名精准剥离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            今天一款 3A 大作动辄 80GB 到 150GB。Steam、PlayStation、Xbox 与 Nintendo 在亚洲及中国大陆周边部署了极其充沛的商业 CDN（如网宿、蓝汛、Akamai 边缘节点、Cloudflare 与腾讯云合作节点），直连下载完全能够跑满家庭宽带。若不加区分让下载域名走代理，不仅速度被节点上限卡死，还会一夜耗光包月配额。
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">游戏平台</th>
+                                        <th class="p-3 font-semibold">游戏安装包下载 CDN（强烈建议 DIRECT）</th>
+                                        <th class="p-3 font-semibold">商店、登录与联机大厅（建议稳态代理）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Steam (PC / Deck)</td>
+                                        <td class="p-3 font-mono text-xs text-emerald-300">steamcontent.com / dl.steam.clngaa.com / xz.pphimalayanrt.com</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">steamcommunity.com / store.steampowered.com</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">PlayStation (PS4 / PS5)</td>
+                                        <td class="p-3 font-mono text-xs text-emerald-300">gst.prod.dl.playstation.net / gs2.ww.prod.dl.playstation.net</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">playstation.net / sonyentertainmentnetwork.com</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Nintendo Switch</td>
+                                        <td class="p-3 font-mono text-xs text-emerald-300">atum.hac.lp1.d4c.nintendo.net / ecs.hac.lp1.eshop.nintendo.net (按需)</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">nintendo.net / npns.srv.nintendo.net / nintendo.com</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Xbox (Series X|S)</td>
+                                        <td class="p-3 font-mono text-xs text-emerald-300">assets1.xboxlive.com / dlassets.xboxlive.com / xvcf1.xboxlive.com</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">xboxlive.com / live.com (含 Teredo UDP 3544)</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 3 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 联机通道独立化：为什么 Fake-IP 容易坑死主机和反作弊？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在路由器上全局开启 <code>Fake-IP</code> 后，发现电脑网页飞快，Switch 和 PS5 却频繁断联甚至报错。这是因为：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>主机本地 DNS 缓存与校验冲突：</strong>主机的系统固件及游戏内嵌 SDK（如任天堂 NPLN、Epic Online Services）有时会将解析得到的 IP 地址（即 <code>198.18.0.x</code>）直接嵌入应用层握手包发往远端配对服务器，导致远端无法理解这个保留内网段。</li>
+                            <li><strong>解决办法：</strong>如果你使用 Clash Meta（Mihomo）做旁路由网关，建议将游戏域名与主机域名全部列入 <code>fake-ip-filter</code>；或者在多机家庭直接针对主机静态 IP 启用 <code>redir-host</code> 或单独的 <code>sing-box</code> 真实 DNS 解析链路。</li>
+                        </ul>
+                    </section>
+
+                    <!-- Chapter 4 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 旁路由 / 软路由打通主机 NAT1（Full-Cone）的硬件与架构清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            要把局域网里的 PS5 或 Switch 接入代理网关且保留高阶 NAT 级别，必须确保<strong>“主机 &rarr; 旁路由透明代理 &rarr; 跨境专线 &rarr; 落地节点”</strong>整条链路上的每一个环节都不退化为对称型 NAT：
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">链路环节</th>
+                                        <th class="p-3 font-semibold">常见阻断根因</th>
+                                        <th class="p-3 font-semibold">打通 Full-Cone 工程配置</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">局域网接入与转发</td>
+                                        <td class="p-3">仅配置了 HTTP 代理（完全无法代理游戏 UDP）</td>
+                                        <td class="p-3 text-emerald-300">主机网络手动设置 Gateway 与 DNS 指向旁路由 IP，启用 TPROXY 或 TUN</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">OpenWrt 旁路由防火墙</td>
+                                        <td class="p-3">nftables fw4 未开启 Full-Cone 且 MASQUERADE 乱改源端口</td>
+                                        <td class="p-3 text-emerald-300">确保代理核心直接走 TPROXY 原包接管，避免不必要的二次端口随机重映射</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">代理传输协议与落地</td>
+                                        <td class="p-3">服务端未启用 UDP 转发，或落地机防火墙封锁高位回包</td>
+                                        <td class="p-3 text-emerald-300">选用 SS-2022 / Trojan / TUIC / Hysteria2 并确保服务端保持 EIM 锥形映射</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            关于旁路由的单臂拓扑防环路与 OpenWrt TPROXY/nftables 配置细节，可查阅 <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">旁路由单臂网关 ARP 与 DHCP 指南</a> 与 <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt Mihomo TPROXY vs TUN 对比</a>。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 5 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战配置文件：CDN 满速直连 + 游戏联机单独出站 + Fake-IP 排除
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            以下给出适用于 OpenWrt Mihomo 旁路由的分流与 Fake-IP 排除配置模板（注意按源设备 IP 可将主机与办公电脑解耦，实现主机走专用游戏低延迟线）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">Mihomo 主机分流、下载 CDN 直连与 Fake-IP 排除完整规则片段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "+.nintendo.net"
+    - "+.nintendo.com"
+    - "+.playstation.net"
+    - "+.playstation.com"
+    - "+.xboxlive.com"
+    - "+.steamcontent.com"
+    - "time.windows.com"
+
+proxy-groups:
+  # 专供游戏联机的低抖动专线组（必须开启 UDP，禁用自动乱跳节点）
+  - name: Game-LowLatency-UDP
+    type: select
+    proxies:
+      - JP-IEPL-Game-01
+      - HK-IPLC-Game-02
+
+rules:
+  # 1. 下载 CDN 强制走 DIRECT 跑满本地宽带且不消耗代理流量
+  - DOMAIN-SUFFIX,steamcontent.com,DIRECT
+  - DOMAIN-SUFFIX,dl.steam.clngaa.com,DIRECT
+  - DOMAIN-SUFFIX,dl.playstation.net,DIRECT
+  - DOMAIN-SUFFIX,assets1.xboxlive.com,DIRECT
+  - DOMAIN-SUFFIX,dlassets.xboxlive.com,DIRECT
+  - DOMAIN,atum.hac.lp1.d4c.nintendo.net,DIRECT
+
+  # 2. 按局域网静态 IP 将游戏主机除下载外的全部联机流量导至 Game 组
+  - SRC-IP-CIDR,192.168.1.51/32,Game-LowLatency-UDP
+  - SRC-IP-CIDR,192.168.1.52/32,Game-LowLatency-UDP
+
+  # 3. Steam 社区与商店页走常规代理
+  - DOMAIN-SUFFIX,steamcommunity.com,Game-LowLatency-UDP</code></pre>
+                            <p class="text-xs font-semibold text-cyan-300 pt-2">在 Linux / OpenWrt 终端验证本地内核 Full-Cone UDP 映射模块与转发状态</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 检查 nftables 是否启用了全锥形 nat 或 TPROXY 规则链
+nft list ruleset | grep -E "tproxy|fullcone|masquerade"
+
+# 核对路由表策略编号是否将主机 UDP 流量正确送入透明代理表
+ip rule show ; ip route show table 100</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果路由表和 TPROXY 配置正确，PS5 测速即可稳定显示 <strong>NAT 类型 2</strong>（Switch 显示 <strong>NAT A 或 B</strong>），同时点击下载 80GB 游戏时在代理客户端仪表盘内观察到流量直接走 <code>DIRECT</code>，不占用任何代理配额。关于 nftables fw4 透明劫持的深层原理，可参阅 <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">nftables fw4 透明代理劫持全攻略</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 游戏主机分流与 NAT 优化常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么开了主机代理后，Switch 测出来的 NAT 类型还是 D 或 F，联机匹配失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Nintendo Switch 等主机高度依赖 P2P 联机，要求网络满足 Full-Cone NAT（端口完全锥形映射）。如果代理核心本身未开启 Full-Cone UDP 转发、服务端内核防火墙做了对称 NAT 改写，或者在 Fake-IP 模式下主机的 STUN/ICE 探测收到了虚假内网 IP 反馈，都会直接退化为 NAT D 或 F。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：PS5 测速显示的 NAT 类型 1、2、3 分别代表什么含义？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">NAT 1 表示主机直接拥有公网 IP（如桥接拨号直连）；NAT 2 表示主机位于路由器之后但端口映射与打洞正常，是绝大多数家庭宽带和代理网关下的理想可达状态；NAT 3 表示端口受限或处于对称 NAT 后，会导致无法当房主且难以加入好友小队。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如何避免 Steam 或 PS5 下载 100GB 游戏安装包时把代理月流量跑光？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">只需在规则集顶部将各大主机与平台的分发 CDN 域名（如 steamcontent.com、dl.playstation.net、atum.hac.lp1.d4c.nintendo.net、assets1.xboxlive.com）显式设为 DIRECT 直连，而仅将登录商店页面与联机匹配域名走 PROXY，即可同时实现宽带满速下载与低耗流联机。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：游戏主机为什么特别容易和代理软件的 Fake-IP DNS 模式发生冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分游戏主机和反作弊引擎（如 EAC 或任天堂 NPLN）在请求某些域名后会对解析结果做本地缓存或直连 IP 校验，甚至用 P2P 方式把局域网内分配的 198.18.0.x Fake-IP 广播给队友或验证服务器，引发超时报错。为主机网关配置 redir-host 模式或将游戏域名加入 Fake-IP 排除名单最稳妥。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：通过旁路由（OpenWrt）给 PS5 或 Switch 加速时，只改静态 IP 和网关够吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">修改主机的默认网关和 DNS 指向旁路由 IP 是最快捷的接入方式。但要拿到理想 NAT 等级，旁路由上的透明代理工具（如 Mihomo/sing-box）必须启用 TPROXY 或完整 UDP TUN 转发，且主路由的 UPnP 或端口转发规则不能错误拦截旁路由发出的回程流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么国内运营商宽带已经支持 Steam 满速下载，商店页面和社区却打不开？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Steam 的游戏文件下载（steamcontent.com）广泛部署在国内各地 CDN 缓存节点，直连可轻松跑满千兆宽带；但社区（steamcommunity.com）与部分商店静态资源在公网存在干扰。因此正确的做法是社区商店走代理，下载域名精准放行直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：代理节点的协议选择对主机的联机 NAT 类型和丢包率有什么影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Shadowsocks-2022、Trojan 以及开启了原生态 UDP 映射的 VLESS、TUIC v5 与 Hysteria2 均能良好实现 Full-Cone NAT 转发；而仅支持单向或无状态维护的旧版转发工具、以及部分未启用 UDP 中继的节点会让游戏主机卡在 Strict NAT。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Xbox 主机测试网络时提示“Teredo 无法获取 IP 地址”该如何处理？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Xbox 使用 Teredo（UDP 3544）协议实现跨 IPv4 NAT 的 IPv6 联机隧道。若路由器防火墙拦截了 Teredo，或代理核心阻断了 UDP 3544 与 win1710.ipv6.microsoft.com 等解析，就会出现 Teredo 报错。需在规则中明确放行 Xbox Live 相关域名走支持 UDP 的通道或直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如果一台 VPS 落地机同时开启了 BBR，对主机联机 UDP 延迟有帮助吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">TCP BBR 拥塞控制仅作用于基于 TCP 的传输（如 Trojan 或 VLESS-TCP 的外层隧道），它能降低外层缓冲膨胀并减少丢包；但对于直接走原生 UDP 的联机（如 TUIC/Hysteria2 或 WireGuard），延迟主要取决于物理路由路径质量与中转是否拥塞。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：同一局域网内有两台 Switch 同时联网打喷射战士（Splatoon），代理网关怎么配置才不互相踢掉？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">多台同型主机同时在同一个出口 IP 下联机，要求旁路由透明代理与远端落地服务器均具备严谨的基于源端口哈希的 Full-Cone（EIM/EIF）映射表。在 sing-box 或 Mihomo 中保持默认标准 NAT 映射即可实现多设备并发源端口复用，避免撞端口掉线。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="udp-nat-cone-mapping-gaming-webrtc-proxy.html" class="text-cyan-400 hover:underline">UDP Cone NAT 映射原理深解 &rarr;</a>
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt Mihomo TPROXY vs TUN &rarr;</a>
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">旁路由单臂网关与 ARP 防环 &rarr;</a>
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-emerald-400 hover:underline">nftables fw4 透明代理规则 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

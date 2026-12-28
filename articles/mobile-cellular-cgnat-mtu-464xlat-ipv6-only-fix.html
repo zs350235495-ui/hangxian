@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>5G 纯 IPv6 骨干 464XLAT / NAT64 下 CLAT 开销、IPv4 字面量失效与 Happy Eyeballs - 航线引航</title>
+    <meta name="description" content="剖析 5G 移动蜂窝 IPv6-only 骨干网络下 464XLAT（CLAT/PLAT）与 NAT64 的底层转换机理，定位 MTU 缩水导致数据包黑洞、IPv4 字面量直连报错及代理 TUN 网卡的兼容调优方案。">
+    <meta name="keywords" content="5G 464XLAT,NAT64 DNS64,CLAT MTU 1280,IPv4 字面量失效,Happy Eyeballs 代理,蜂窝网络 IPv6 only,WireGuard MTU 蜂窝卡顿">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/mobile-cellular-cgnat-mtu-464xlat-ipv6-only-fix">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="5G 纯 IPv6 骨干 464XLAT / NAT64 下 CLAT 开销、IPv4 字面量失效与 Happy Eyeballs - 航线引航">
+    <meta property="og:description" content="深度解析 5G 蜂窝纯 IPv6 环境中的 464XLAT 翻译开销、MTU 碎片与代理客户端路由兼容调优。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/mobile-cellular-cgnat-mtu-464xlat-ipv6-only-fix">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "5G 纯 IPv6 骨干 464XLAT / NAT64 下 CLAT 开销、IPv4 字面量失效与 Happy Eyeballs",
+      "description": "剖析 5G 移动蜂窝 IPv6-only 骨干网络下 464XLAT（CLAT/PLAT）与 NAT64 的底层转换机理，定位 MTU 缩水导致数据包黑洞、IPv4 字面量直连报错及代理 TUN 网卡的兼容调优方案。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/mobile-cellular-cgnat-mtu-464xlat-ipv6-only-fix"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "什么是 464XLAT？为什么 5G 蜂窝网开始普遍抛弃原生 IPv4？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "随着公网 IPv4 地址枯竭与 CGNAT 维护成本飙升，全球运营商（如 T-Mobile、中国三大运营商部分 5G APN）在移动核心网只下发纯 IPv6 地址，并用 464XLAT（RFC 6877）兼容旧版 IPv4 应用：手机端由 CLAT 将本机 IPv4 包无状态转为 IPv6，经运营商核心网传输至 PLAT（NAT64 网关）再还原为公网 IPv4。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 Wi-Fi 下很正常的代理节点，一到 5G 流量就经常打不开大图片或 SSL 握手卡死？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是典型的路径 MTU 黑洞现象。IPv6 报头固定 40 字节，比 IPv4 多出 20 字节；经 CLAT 翻译后再叠加 WireGuard、Hysteria2 或 TUN 隧道外层开销，原本默认的 1420 或 1500 字节 MTU 会超过蜂窝无线承载实际可用上限。当中间节点丢弃 ICMPv6 Packet Too Big 报文时，大包就会静默消失。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么我的代理节点配置里直接填了纯 IPv4 数字地址，在部分海外 5G 纯 IPv6 网络下连接失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "若代理服务器填的是纯 IPv4 字面量（而非域名），在未激活 CLAT 的纯 NAT64+DNS64 网络（如某些特定蜂窝 APN 或仅依赖系统 DNS64 合成的沙盒环境）中，客户端无法通过 DNS64 自动获得 64:ff9b:: 合成前缀；只有改用域名配置，或者调用系统 getaddrinfo 触发 DNS64/CLAT，才能正常建连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 与 Android 在处理 464XLAT 和 NAT64 时机制有什么不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 从早期版本起就内置完整的 CLAT 守护进程（clatd），会为 App 虚拟出 192.0.0.4 等本机 IPv4 地址；而 Apple iOS 长期以来主推 DNS64+NAT64（在系统层为网络 API 合成 IPv6 地址），直至较新版本才在部分场景补充 CLAT 支持，因此 iOS 代理客户端更依赖通过域名而非 IPv4 字面量发起连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启手机端代理 TUN 模式时，内部虚拟网卡应该分配 IPv6 地址还是仅 IPv4？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果蜂窝下存在代理流量或目标支持双栈，TUN 网卡的路由配置应当审慎处理：对无需走 IPv6 的节点，仅给 TUN 分配 IPv4 内网地址（如 172.19.0.1/30）并阻止系统走原生 ::/0 漏网最省心；但若底层代理服务器本身仅支持 IPv6 接入，则必须正确放行其物理出口经由基带直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Happy Eyeballs（RFC 8305）在 464XLAT 环境下会如何影响代理选路速度？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Happy Eyeballs 算法会让客户端同时并发尝试 IPv6 与 IPv4 连接，并在极短延迟差（约 250ms）内优先胜出的一方。在 464XLAT 网络下，原生 IPv6 路径无需经过 CLAT 和 PLAT 两级状态翻译，连接延迟通常更低，因此本地 App 会本能抢跑直连 IPv6，若代理 TUN 没接管 IPv6 就会发生分流绕过。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 5G 蜂窝下使用 WireGuard 连接自建服务器，把 MTU 改成 1280 就立刻顺畅了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "IPv6 协议规范强制要求全球互联路径的最低 MTU 不低于 1280 字节。在 5G 移动网下，经过基站 GTP-U 封装、464XLAT 的 20 字节地址翻译差额，再加上 WireGuard 自身的 60 到 80 字节外层报头（当跑在 IPv6 上时），真实安全净荷往往低于 1360 字节。将 WireGuard MTU 下调至 1280 可彻底避开无线链路分片。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果代理客户端配置文件里直接写了远端落地服务器的 IPv4 地址，在手机热点共享时会有问题吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "有较大隐患。手机开启个人热点时，连接到热点的笔记本电脑在部分纯 IPv6 蜂窝运营商下只能通过 NAT64/DNS64 上网。如果笔记本运行了仅按 IPv4 地址直连代理的旧配置，可能因缺少本地 CLAT 模块而导致代理完全握手失败。最稳妥的习惯是所有节点 server 均使用域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NAT64 的知名保留前缀 64:ff9b::/96 是如何把 IPv4 地址嵌入 IPv6 的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "RFC 6052 定义将 32 位 IPv4 地址直接拼接到 96 位前缀 64:ff9b:: 之后。例如公网 IPv4 地址 192.0.2.33（十六进制 c000:0221）经过 DNS64 合成后的地址即为 64:ff9b::192.0.2.33（等价于 64:ff9b::c000:0221），运营商 NAT64 网关收到发往该前缀的包后自动剥离头部转出到 IPv4 公网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在日常排查 5G 手机网络卡顿时，怎样确认当前运营商是否启用了 464XLAT？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在手机关闭 Wi-Fi 仅用 5G 流量状态下，通过网络工具或 adb shell ifconfig 查看网卡：若看到类似 v4-rmnet_data0 且分配了 192.0.0.4 地址（RFC 7335 专用 CLAT 地址），或通过终端查询默认路由发现公网出口走 IPv6 仅保留本地合成通道，即可确认正运行在 464XLAT 架构下。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">5G 核心网与 MTU 调优</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">蜂窝传输排错 · 09</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">标准规范：RFC 6877 / 464XLAT / NAT64 / MTU</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        5G 纯 IPv6 骨干 464XLAT / NAT64 下 CLAT 开销、IPv4 字面量失效与 Happy Eyeballs
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么家里的 Wi-Fi 一切顺滑，切换成 5G 蜂窝数据后，WireGuard 经常只有几 KB 速度甚至 TLS 握手超时？核心元凶是移动运营商 IPv6-only 骨干网上叠加 464XLAT 导致的 20 字节 MTU 隐形缩水与 IPv4 字面量拦截。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- Chapter 1 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 移动网络去 IPv4 化：为什么 5G 基站不再给你发原生 IPv4？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            随着移动终端设备数量突破百亿级，公网 IPv4 枯竭与海量 CGNAT（运营商级 NAT）会话表维护已让传统双栈接入不堪重负。如今全球大批主流移动运营商（包括北美 T-Mobile、欧洲及国内部分省份 5G SA 核心网配置）已开始向终端下发<strong>纯 IPv6 PDP 上下文</strong>。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            但是大量老旧应用、银行 SDK 和代理服务器本身仍然只监听 IPv4。为了做到核心网只跑 IPv6，同时让老应用无感知运行，业界普遍部署了两种过渡技术：<strong>NAT64 + DNS64</strong> 与 <strong>464XLAT</strong>。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 2 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 464XLAT 双层翻译架构：终端 CLAT 与运营商 PLAT 的分工
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            遵循 RFC 6877 标准的 464XLAT，名字中的“4-6-4”形象概括了数据包从手机到公网的两次变身：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[手机老旧 App (只发 IPv4 包)]
+   │  源 IP: 192.0.0.4  ──►  目的 IP: 198.51.100.20 (仅 IPv4)
+   ▼
+[手机本地 CLAT 守护进程 (无状态 4-to-6 翻译)]
+   │  源 IP: 2409:89xx::1  ──►  目的 IP: 64:ff9b::198.51.100.20
+   ▼  (穿透 5G 纯 IPv6 无线核心网，增加 20 字节 IPv6 报头开销！)
+[运营商 PLAT / NAT64 网关 (有状态 6-to-4 翻译)]
+   │  剥离 64:ff9b:: 前缀，分配公网 CGNAT IPv4
+   ▼
+[IPv4 目标服务器 (198.51.100.20)]</code></pre>
+                        </div>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">移动过渡模式</th>
+                                        <th class="p-3 font-semibold">核心组件</th>
+                                        <th class="p-3 font-semibold">对 IPv4 字面量（IP Literal）的支持</th>
+                                        <th class="p-3 font-semibold">典型平台实现</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">传统 Dual-Stack 双栈</td>
+                                        <td class="p-3">CGNAT + 公网 IPv6</td>
+                                        <td class="p-3 text-emerald-300">原生支持</td>
+                                        <td class="p-3">早期 4G/5G 常见，逐步收缩 IPv4 配额</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">纯 NAT64 + DNS64</td>
+                                        <td class="p-3">运营商 DNS64 合成 64:ff9b::</td>
+                                        <td class="p-3 text-rose-300">不支持直连数字 IPv4（除非系统重写）</td>
+                                        <td class="p-3">部分海外纯 v6 网络与 iOS 早期策略</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">464XLAT (CLAT + PLAT)</td>
+                                        <td class="p-3">终端 192.0.0.4 虚口 + 运营商 NAT64</td>
+                                        <td class="p-3 text-emerald-300">完美兼容（代价是额外 20B 头部开销）</td>
+                                        <td class="p-3">Android clatd 与现代 iOS 蜂窝网络栈</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 3 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 隐形杀手：CLAT 的 20 字节 MTU 税与 IPv4 字面量失效
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在 5G 流量下遇到诡异故障：能 ping 通、小文本接口秒回，可一到 TLS ServerHello 证书下发或加载大图就彻底卡死。这里藏着两个致命物理限制：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>20 字节的报头扩张（MTU Shrinkage）：</strong>IPv4 基础头部是 20 字节，而 IPv6 基础头部是 40 字节。当你通过 CLAT 发送一个满载的 1420 字节 WireGuard UDP 包时，经过 CLAT 无状态转换变成 IPv6 报文后体积立即膨胀到 1440 字节；再叠加运营商基站 GTP-U 隧道开销，一旦超出蜂窝承载限制且路径中 ICMPv6 <code>Packet Too Big</code> 报文被丢弃，就会形成典型的“MTU 黑洞”。详见 <a href="mtu-mss-clamping-pppoe-double-tunnel-fix.html" class="text-cyan-400 hover:underline">MTU 与 MSS 钳制调优全解</a>。</li>
+                            <li><strong>IPv4 字面量硬编码故障：</strong>不少机场节点或自建配置直接在 <code>server</code> 字段写入数字 IP（如 <code>1.2.3.4</code>）。在无本地 CLAT 的纯 DNS64/NAT64 环境或未接管底层 socket 合成的框架里，硬编码 IPv4 绕过了 DNS64 合成流程，直接抛出 <code>Network is unreachable</code>。</li>
+                        </ul>
+                    </section>
+
+                    <!-- Chapter 4 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 TUN 虚拟网卡叠加与 Happy Eyeballs 竞速陷阱
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 5G 蜂窝双栈/464XLAT 环境下运行代理软件（sing-box、Mihomo、Shadowrocket、WireGuard），还会与 RFC 8305 <strong>Happy Eyeballs（快乐眼球）</strong>产生微妙的竞速冲突：
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            由于运营商 IPv6 路径直连无状态、无需走 PLAT NAT64 排队，目标域名的 AAAA 握手往往比 IPv4 快上几十毫秒。如果代理客户端的 TUN 网卡只配置了 IPv4 接管（未开启 <code>inet6_address</code>），或者规则漏了 IPv6 分流，系统应用会通过本地基带 IPv6 抢跑直连，不仅造成分流失效与 IP 泄露，在跨境场景还会触发地区风控冲突。关于如何彻底封堵双栈泄露，请对照 <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 双栈代理泄露修复手册</a>。
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">5G 网络卡顿症状</th>
+                                        <th class="p-3 font-semibold">核心技术根因</th>
+                                        <th class="p-3 font-semibold">推荐工程修复动作</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">能连上但 TLS 证书阶段卡死 / 大文件 0KB</td>
+                                        <td class="p-3">464XLAT + 代理隧道叠加突破蜂窝 MTU 上限</td>
+                                        <td class="p-3 text-emerald-300">将 WireGuard / TUN 接口 MTU 下调至 <code>1280</code>（极限稳态）或 <code>1360</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">切换 5G 后数字 IP 节点瞬间失联</td>
+                                        <td class="p-3">纯 NAT64 环境下硬编码 IPv4 字面量无法路由</td>
+                                        <td class="p-3 text-emerald-300">全部落地节点改用域名配置，由客户端调用系统解析触发合成</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">5G 下部分海外网站显示本机国内 IPv6</td>
+                                        <td class="p-3">Happy Eyeballs 优先直连原生 AAAA 逃逸</td>
+                                        <td class="p-3 text-emerald-300">在 TUN 中同时托管 IPv6 段，或对海外域名屏蔽/代理 AAAA 查询</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 5 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战调优配置：1280 MTU 标定、sing-box TUN 设置与蜂窝诊断
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了同时兼顾 5G 464XLAT 与家庭 Wi-Fi 的稳定切换，建议对移动端 WireGuard 与 sing-box TUN 采取保守而可靠的 1280–1360 MTU 上限，并确保节点地址全部域名化。以下提供标准化配置与 Android ADB 诊断指令：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">1. WireGuard 与 sing-box 兼容 464XLAT 的 TUN MTU 安全值配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># WireGuard 客户端配置（防 464XLAT 20B 膨胀 + GTP-U 封装黑洞）
+[Interface]
+PrivateKey = &lt;CLIENT_KEY&gt;
+Address = 10.10.0.2/32, fd00:10::2/128
+MTU = 1280
+
+# sing-box TUN 入站配置（接管双栈防止 Happy Eyeballs 泄露，并钳制 MTU）
+{
+  "type": "tun",
+  "tag": "tun-in",
+  "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+  "mtu": 1280,
+  "auto_route": true,
+  "stack": "system"
+}</code></pre>
+                            <p class="text-xs font-semibold text-cyan-300 pt-2">2. 在 Android / Termux 或 ADB 核查蜂窝 464XLAT 虚拟接口与合成路由</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 检查是否存在 v4- 命名的 CLAT 接口及 192.0.0.4 地址
+adb shell ip addr show | grep -E "v4-|192\.0\.0\."
+
+# 测试当前蜂窝网络的实际无分片路径 MTU 极限
+ping -6 -M do -s 1232 2400:3200::1</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若你在 5G 网络下使用 Shadowrocket 或 WireGuard 混淆协议，建议结合 <a href="wireguard-vs-amneziawg-obfuscation-guide.html" class="text-cyan-400 hover:underline">WireGuard 与 AmneziaWG 混淆及 MTU 计算</a> 以及 <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket 按需场景与蜂窝 DNS 优化</a> 一起调优，可彻底消灭蜂窝切换时的无声卡顿。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 5G 464XLAT 与蜂窝 MTU 常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：什么是 464XLAT？为什么 5G 蜂窝网开始普遍抛弃原生 IPv4？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">随着公网 IPv4 地址枯竭与 CGNAT 维护成本飙升，全球运营商（如 T-Mobile、中国三大运营商部分 5G APN）在移动核心网只下发纯 IPv6 地址，并用 464XLAT（RFC 6877）兼容旧版 IPv4 应用：手机端由 CLAT 将本机 IPv4 包无状态转为 IPv6，经运营商核心网传输至 PLAT（NAT64 网关）再还原为公网 IPv4。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么在 Wi-Fi 下很正常的代理节点，一到 5G 流量就经常打不开大图片或 SSL 握手卡死？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是典型的路径 MTU 黑洞现象。IPv6 报头固定 40 字节，比 IPv4 多出 20 字节；经 CLAT 翻译后再叠加 WireGuard、Hysteria2 或 TUN 隧道外层开销，原本默认的 1420 或 1500 字节 MTU 会超过蜂窝无线承载实际可用上限。当中间节点丢弃 ICMPv6 Packet Too Big 报文时，大包就会静默消失。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么我的代理节点配置里直接填了纯 IPv4 数字地址，在部分海外 5G 纯 IPv6 网络下连接失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">若代理服务器填的是纯 IPv4 字面量（而非域名），在未激活 CLAT 的纯 NAT64+DNS64 网络（如某些特定蜂窝 APN 或仅依赖系统 DNS64 合成的沙盒环境）中，客户端无法通过 DNS64 自动获得 64:ff9b:: 合成前缀；只有改用域名配置，或者调用系统 getaddrinfo 触发 DNS64/CLAT，才能正常建连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：iOS 与 Android 在处理 464XLAT 和 NAT64 时机制有什么不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 从早期版本起就内置完整的 CLAT 守护进程（clatd），会为 App 虚拟出 192.0.0.4 等本机 IPv4 地址；而 Apple iOS 长期以来主推 DNS64+NAT64（在系统层为网络 API 合成 IPv6 地址），直至较新版本才在部分场景补充 CLAT 支持，因此 iOS 代理客户端更依赖通过域名而非 IPv4 字面量发起连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：开启手机端代理 TUN 模式时，内部虚拟网卡应该分配 IPv6 地址还是仅 IPv4？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果蜂窝下存在代理流量或目标支持双栈，TUN 网卡的路由配置应当审慎处理：对无需走 IPv6 的节点，仅给 TUN 分配 IPv4 内网地址（如 172.19.0.1/30）并阻止系统走原生 ::/0 漏网最省心；但若底层代理服务器本身仅支持 IPv6 接入，则必须正确放行其物理出口经由基带直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：Happy Eyeballs（RFC 8305）在 464XLAT 环境下会如何影响代理选路速度？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Happy Eyeballs 算法会让客户端同时并发尝试 IPv6 与 IPv4 连接，并在极短延迟差（约 250ms）内优先胜出的一方。在 464XLAT 网络下，原生 IPv6 路径无需经过 CLAT 和 PLAT 两级状态翻译，连接延迟通常更低，因此本地 App 会本能抢跑直连 IPv6，若代理 TUN 没接管 IPv6 就会发生分流绕过。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么在 5G 蜂窝下使用 WireGuard 连接自建服务器，把 MTU 改成 1280 就立刻顺畅了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">IPv6 协议规范强制要求全球互联路径的最低 MTU 不低于 1280 字节。在 5G 移动网下，经过基站 GTP-U 封装、464XLAT 的 20 字节地址翻译差额，再加上 WireGuard 自身的 60 到 80 字节外层报头（当跑在 IPv6 上时），真实安全净荷往往低于 1360 字节。将 WireGuard MTU 下调至 1280 可彻底避开无线链路分片。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果代理客户端配置文件里直接写了远端落地服务器的 IPv4 地址，在手机热点共享时会有问题吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">有较大隐患。手机开启个人热点时，连接到热点的笔记本电脑在部分纯 IPv6 蜂窝运营商下只能通过 NAT64/DNS64 上网。如果笔记本运行了仅按 IPv4 地址直连代理的旧配置，可能因缺少本地 CLAT 模块而导致代理完全握手失败。最稳妥的习惯是所有节点 server 均使用域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：NAT64 的知名保留前缀 64:ff9b::/96 是如何把 IPv4 地址嵌入 IPv6 的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">RFC 6052 定义将 32 位 IPv4 地址直接拼接到 96 位前缀 64:ff9b:: 之后。例如公网 IPv4 地址 192.0.2.33（十六进制 c000:0221）经过 DNS64 合成后的地址即为 64:ff9b::192.0.2.33（等价于 64:ff9b::c000:0221），运营商 NAT64 网关收到发往该前缀的包后自动剥离头部转出到 IPv4 公网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在日常排查 5G 手机网络卡顿时，怎样确认当前运营商是否启用了 464XLAT？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在手机关闭 Wi-Fi 仅用 5G 流量状态下，通过网络工具或 adb shell ifconfig 查看网卡：若看到类似 v4-rmnet_data0 且分配了 192.0.0.4 地址（RFC 7335 专用 CLAT 地址），或通过终端查询默认路由发现公网出口走 IPv6 仅保留本地合成通道，即可确认正运行在 464XLAT 架构下。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mtu-mss-clamping-pppoe-double-tunnel-fix.html" class="text-cyan-400 hover:underline">MTU 与 MSS 钳制双层隧道调优 &rarr;</a>
+                            <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 双栈代理泄露修复手册 &rarr;</a>
+                            <a href="wireguard-vs-amneziawg-obfuscation-guide.html" class="text-cyan-400 hover:underline">WireGuard 与 AmneziaWG 隧道配置 &rarr;</a>
+                            <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-emerald-400 hover:underline">Shadowrocket 蜂窝按需连接规则 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

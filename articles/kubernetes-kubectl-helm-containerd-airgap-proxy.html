@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>K8s 运维代理：containerd.service systemd 代理、kubectl 绕过集群 CIDR 与 Helm 配置 - 航线引航</title>
+    <meta name="description" content="详解 Kubernetes 集群节点代理配置规范：包含 containerd.service systemd drop-in 环境变量注入、kubectl 与 kubelet 的 NO_PROXY 集群 CIDR 避坑表、Helm OCI Registry 代理及 Airgap 排错。">
+    <meta name="keywords" content="Kubernetes 代理设置,containerd.service systemd,kubectl NO_PROXY,Pod CIDR Service CIDR,Helm 代理配置,K8s 离线拉取镜像,crictl 代理排错">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/kubernetes-kubectl-helm-containerd-airgap-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="K8s 运维代理：containerd.service systemd 代理、kubectl 绕过集群 CIDR 与 Helm 配置 - 航线引航">
+    <meta property="og:description" content="实战拆解 K8s 生产环境节点拉取海外镜像与运维工具代理隔离策略，避免 kube-apiserver 与 Pod 网段被代理劫持。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/kubernetes-kubectl-helm-containerd-airgap-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "K8s 运维代理：containerd.service systemd 代理、kubectl 绕过集群 CIDR 与 Helm 配置",
+      "description": "详解 Kubernetes 集群节点代理配置规范：包含 containerd.service systemd drop-in 环境变量注入、kubectl 与 kubelet 的 NO_PROXY 集群 CIDR 避坑表、Helm OCI Registry 代理及 Airgap 排错。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/kubernetes-kubectl-helm-containerd-airgap-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么在终端里 export 了 HTTP_PROXY，kubectl pull 或 K8s Pod 拉镜像还是超时？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Kubernetes 节点拉取容器镜像的动作是由后台 systemd 守护进程 containerd 独立执行的，它并不继承当前运维人员登录 Shell 里的环境变量。必须通过 systemd drop-in 配置文件（如 http-proxy.conf）专门向 containerd.service 注入代理参数并执行 daemon-reload 重启。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么绝对不能忘记在 NO_PROXY 中加入 Pod CIDR 和 Service CIDR？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "kubelet、kube-proxy、kubectl 以及控制面组件之间会通过集群内部虚拟网段（如 10.244.0.0/16 与 10.96.0.0/12）以及节点内网 IP 直接通信。如果这些内部地址段没有加入 NO_PROXY，请求会被发往外部 HTTP 代理服务器，引发 503 Service Unavailable 甚至导致整个集群健康探针雪崩。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "containerd 的代理配置会影响已经在节点上跑起来的业务 Pod 内部流量吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不会。containerd.service 的 systemd 环境变量仅控制 containerd 自身在宿主机层面与外部 Registry（如 registry.k8s.io 或 ghcr.io）通信拉取镜像层，不会自动注入到每个容器内部进程中。容器内如需走代理，需单独在 Deployment env 或网关侧配置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么修改了 containerd 的 http-proxy.conf 后，拉取内网 Harbor 私有仓库反而失败了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是因为未将内网 Harbor 仓库域名、私有 IP 段或 .cluster.local 后缀纳入 containerd 的 NO_PROXY 列表，导致 containerd 试图通过外部公网代理去访问仅内网可达的私有仓库地址。在 NO_PROXY 中补充私有仓库域名和网段即可恢复。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Go 语言编写的 kubectl 和 containerd 对 NO_PROXY 中的 CIDR 和通配符支持有什么要求？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代 Go 标准库（golang.org/x/net 的 httpproxy 包）原生支持 IP 网段（CIDR，如 10.96.0.0/12）、域名后缀（如 .svc 与 .cluster.local，支持前置点匹配子域）以及单个 IP 地址，但不支持星号通配符（例如 *.example.com 应写为 .example.com）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在服务器节点开启透明代理（TUN）模式跑 Kubernetes 会有什么致命风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "K8s 节点运行着极其复杂的 CNI 插件（Calico、Cilium、Flannel）以及基于 iptables/eBPF 的 kube-proxy 转发链。盲目在宿主机全局开启 TUN 虚拟网卡很容易抢占 Pod 路由表、破坏 CNI veth 网卡回包路径甚至引发 DNS 环路。生产 K8s 宿主机强烈建议只使用显式 HTTP 代理环境变量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "kubectl 可以通过单独的 kubeconfig 字段走代理，而不用污染全局 Shell 环境吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以。在 kubeconfig 文件的 clusters[].cluster 节点下，Kubernetes 原生支持 proxy-url 字段（例如 proxy-url: socks5://127.0.0.1:1080 或 http://127.0.0.1:7890），只对操作该特定远程集群的 API Server 流量生效，完全不影响操作本地其他集群或其它 CLI 工具。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Helm 拉取 Chart 或推送 OCI 制品时，除了标准环境变量还需注意什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Helm v3 完全遵循标准的 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY 环境变量。但如果遇到企业内网代理替换了中间证书，在执行 helm repo add 或 helm pull 时需要配合 --ca-file 传入企业根证书，否则会因 TLS 证书链校验失败而中止。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "重启 containerd.service 应用代理配置时，会导致宿主机上正在运行的容器全部中断吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在标准配置的 containerd + containerd-shim 架构下，容器的生命周期由独立的 containerd-shim 进程托管，执行 systemctl restart containerd 通常不会杀死正在运行的容器。但生产集群仍建议在业务低峰期逐节点 cordon 排水后滚动变更，以防旧版本驱动残留状态异常。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在完全断网（Airgap）的离线 K8s 集群中，如何替代节点外网代理拉取镜像？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "真正的 Airgap 物理隔离环境不应长期依赖临时跳板代理，标准解法是在一台可联网的中转机上利用 skopeo、regctl 或 helm pull 将镜像与 Chart 打包同步至内网 Harbor，并配合 containerd 的 hosts.toml 配置 mirror 重定向实现集群内全量离线闭环。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">云原生与集群代理运维</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">云原生运维 · 08</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">组件聚焦：containerd / kubectl / Helm / NO_PROXY</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        K8s 运维代理：containerd.service systemd 代理、kubectl 绕过集群 CIDR 与 Helm 配置
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        在集群节点上配置了 Shell 代理后，<code>curl</code> 畅通无阻，为什么 Pod 依然拉不下海外镜像，或者配完代理整个集群的 kube-apiserver 和内网服务全挂了？关键在于守住进程边界与集群 CIDR 豁免清单。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- Chapter 1 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Kubernetes 节点代理边界：为什么不能无脑开宿主机全局 TUN？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            生产或测试 K8s 节点（Worker / Control-Plane）内部运行着复杂的 CNI 虚拟网桥（Cilium eBPF、Calico BGP 或 Flannel VXLAN）以及海量的 iptables/IPVS 服务转发规则。若直接在宿主机启动面向桌面的透明 TUN 虚拟网卡，极易与 CNI 的默认路由表或 conntrack 冲突，导致跨节点 Pod 通信瞬间瘫痪。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            在云原生运维实践中，最安全可控的方式是<strong>应用层显式代理 + 精准 <code>NO_PROXY</code> 隔离</strong>，各组件的代理读取来源完全独立：
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">K8s 核心组件</th>
+                                        <th class="p-3 font-semibold">代理参数读取位置</th>
+                                        <th class="p-3 font-semibold">是否建议配置外网代理</th>
+                                        <th class="p-3 font-semibold">核心注意事项</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">containerd.service</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">/etc/systemd/system/containerd.service.d/</td>
+                                        <td class="p-3 text-emerald-300">是（需拉取公网镜像时）</td>
+                                        <td class="p-3">必须放行内网 Harbor 与节点 IP 到 NO_PROXY</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">kubectl CLI</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">Shell 环境或 kubeconfig proxy-url</td>
+                                        <td class="p-3 text-amber-300">仅连接远程集群时按需开启</td>
+                                        <td class="p-3">必须绕过本地 API Server 与 Pod/Service CIDR</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">helm CLI</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">Shell 环境 (HTTPS_PROXY) + --ca-file</td>
+                                        <td class="p-3 text-emerald-300">是（拉取外部 Chart / OCI 时）</td>
+                                        <td class="p-3">访问集群内部 Secret 查询同样需绕过集群网段</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">kubelet / kube-apiserver</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">/etc/systemd/system/kubelet.service.d/</td>
+                                        <td class="p-3 text-rose-300">极少需要；通常应完全隔离或严控 NO_PROXY</td>
+                                        <td class="p-3">apiserver 若未绕过 Pod/Node 网段会导致 Webhook 必挂</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 2 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 <code>containerd.service</code> systemd Drop-in 注入与热加载规范
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            <code>containerd</code> 是由 systemd 托管的系统级守护进程，它永远不会去读你个人账号的 <code>~/.bashrc</code>。请勿直接修改 <code>/lib/systemd/system/containerd.service</code> 原文件（包管理器升级时会被覆盖），而应按照标准规范在 <code>.d</code> 扩展目录建立 Drop-in 覆盖文件：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">1. 创建 /etc/systemd/system/containerd.service.d/http-proxy.conf</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>sudo mkdir -p /etc/systemd/system/containerd.service.d
+cat &lt;&lt;'EOF' | sudo tee /etc/systemd/system/containerd.service.d/http-proxy.conf
+[Service]
+Environment="HTTP_PROXY=http://10.0.0.10:7890"
+Environment="HTTPS_PROXY=http://10.0.0.10:7890"
+Environment="NO_PROXY=127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local,harbor.internal"
+EOF</code></pre>
+                            <p class="text-xs font-semibold text-cyan-300 pt-2">2. 重新加载 systemd 配置并验证 containerd 生效环境变量与拉取能力</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>sudo systemctl daemon-reload
+sudo systemctl restart containerd
+sudo systemctl show --property=Environment containerd
+
+# 使用 crictl 实测通过代理拉取 registry.k8s.io 镜像
+sudo crictl pull registry.k8s.io/pause:3.10</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 3 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 <code>kubectl</code> 与 <code>NO_PROXY</code> 雷区：Pod CIDR、Service CIDR 与通配符语法
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            运维中最经典的翻车现场是：配置了 <code>HTTPS_PROXY</code> 后，执行 <code>kubectl get pods</code> 直接返回 <code>503 Service Unavailable</code> 或超时；或者执行 <code>kubectl logs</code>、<code>kubectl port-forward</code> 全部报错。原因在于 Go 标准库会将向 API Server（例如 <code>10.96.0.1</code> 或内网控制面 <code>192.168.10.5</code>）发出的 HTTPS 请求也塞进外网代理。
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">必须纳入 NO_PROXY 的条目</th>
+                                        <th class="p-3 font-semibold">典型值示例</th>
+                                        <th class="p-3 font-semibold">遗漏后的直接故障表现</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">本地回环地址</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">127.0.0.1, localhost, ::1</td>
+                                        <td class="p-3">本地组件调用 kube-apiserver 127.0.0.1:6443 走代理报错</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Service CIDR</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">10.96.0.0/12 (或自建网段)</td>
+                                        <td class="p-3">集群内部 ClusterIP 探测、Webhook 与 Service 通信中断</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Pod CIDR</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">10.244.0.0/16</td>
+                                        <td class="p-3">APIServer 聚合层或 Metrics Server 无法连入 Pod IP</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Node 宿主机与云元数据段</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">192.168.0.0/16, 169.254.169.254</td>
+                                        <td class="p-3">节点间 kubelet 通信失败、云厂商 IAM 角色元数据获取超时</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">集群内部域名后缀</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">.svc, .cluster.local, .local</td>
+                                        <td class="p-3">CoreDNS 内部解析名被送到外部代理引发 DNS NXDOMAIN</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果你的开发笔记本需要同时管理本地测试集群（直连）与远端海外测试集群（需走 SOCKS5/HTTP 代理跳板），最优雅的解法不是反复修改环境变量，而是在 <code>~/.kube/config</code> 中仅针对那个远程集群配置 <code>proxy-url</code>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>clusters:
+- cluster:
+    certificate-authority-data: LS0tLS1CRUdJTi...
+    server: https://k8s-remote-api.example.com:6443
+    proxy-url: socks5://127.0.0.1:1080
+  name: remote-prod-cluster</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 4 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 Helm Chart、OCI Registry 与 Airgap 离线镜像同步实战
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            <code>helm</code> 二进制同样采用 Go 标准网络库，默认遵守当前 Shell 的 <code>HTTPS_PROXY</code> 与 <code>NO_PROXY</code>。当你执行 <code>helm install</code> 时，Helm 同时需要做两件事：向公网仓库或 OCI Registry（如 <code>oci://ghcr.io/...</code>）拉取 Chart 压缩包，以及向集群 kube-apiserver 写入 Release Secret。只要做好上文的 <code>NO_PROXY</code> 隔离，两者即可互不干扰。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">Helm 单次命令代理拉取 Chart 与 Airgap 环境用 skopeo 离线搬运镜像示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 临时仅对 helm pull 注入代理（不污染后续集群指令）
+env HTTPS_PROXY=http://127.0.0.1:7890 helm pull oci://registry-1.docker.io/bitnamicharts/nginx --version 18.2.0
+
+# 2. 在物理断网（Airgap）准备阶段，使用 skopeo 通过代理将远端多架构镜像打包为本地归档
+env HTTPS_PROXY=http://127.0.0.1:7890 skopeo copy --all \
+  docker://registry.k8s.io/coredns/coredns:v1.11.3 \
+  docker-archive:coredns-v1.11.3.tar</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            而在真正的物理离线集群内部署时，可在工作节点通过 containerd 的 <code>config_path = "/etc/containerd/certs.d"</code> 配置本地私有仓库 mirror 映射，让集群以完全无外网状态透明拉取内网 Harbor 镜像。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 5 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 排障速查：x509 报错、crictl 测试与端口连通性定位
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当集群配置好代理后仍然出现 <code>ImagePullBackOff</code>，可通过以下三步命令迅速定位究竟是代理本身不通、NO_PROXY 漏配，还是企业防火墙 TLS 证书未同步到节点系统信任库：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-cyan-300">K8s 节点代理链路三步排查命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 步骤 1：验证节点到代理网关端口的 TCP 连通性
+nc -zv 10.0.0.10 7890
+
+# 步骤 2：查看 containerd 近期真实报错（区分超时、407 鉴权失败与 x509 证书错）
+sudo journalctl -u containerd -n 50 --no-pager | grep -iE "proxy|tls|x509|pull"
+
+# 步骤 3：排查 kubelet 与 apiserver 是否误把集群内网流量送给了外部代理
+kubectl -v=8 get nodes 2&gt;&amp;1 | grep -i proxy</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若需要同时打通研发工作站上的 Git、SSH 与 Docker 代理配置，建议参考 <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">终端与 Docker 代理全栈配置</a>，以及 Linux 网关下的流量拆分方案 <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">sing-box Linux 网关路由最佳实践</a>。若涉及跨云工作站或跳板机维护集群，也可阅读 <a href="2026-airport-ladder-cloud-workspace-guide.html" class="text-cyan-400 hover:underline">云上工作区代理优化指南</a> 与 <a href="ssh-bastion-shadowsocks-wireguard-dev-remote.html" class="text-emerald-400 hover:underline">SSH 跳板机远程运维架构</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Kubernetes 代理运维常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么在终端里 export 了 HTTP_PROXY，kubectl pull 或 K8s Pod 拉镜像还是超时？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Kubernetes 节点拉取容器镜像的动作是由后台 systemd 守护进程 containerd 独立执行的，它并不继承当前运维人员登录 Shell 里的环境变量。必须通过 systemd drop-in 配置文件（如 http-proxy.conf）专门向 containerd.service 注入代理参数并执行 daemon-reload 重启。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么绝对不能忘记在 NO_PROXY 中加入 Pod CIDR 和 Service CIDR？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">kubelet、kube-proxy、kubectl 以及控制面组件之间会通过集群内部虚拟网段（如 10.244.0.0/16 与 10.96.0.0/12）以及节点内网 IP 直接通信。如果这些内部地址段没有加入 NO_PROXY，请求会被发往外部 HTTP 代理服务器，引发 503 Service Unavailable 甚至导致整个集群健康探针雪崩。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：containerd 的代理配置会影响已经在节点上跑起来的业务 Pod 内部流量吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不会。containerd.service 的 systemd 环境变量仅控制 containerd 自身在宿主机层面与外部 Registry（如 registry.k8s.io 或 ghcr.io）通信拉取镜像层，不会自动注入到每个容器内部进程中。容器内如需走代理，需单独在 Deployment env 或网关侧配置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么修改了 containerd 的 http-proxy.conf 后，拉取内网 Harbor 私有仓库反而失败了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是因为未将内网 Harbor 仓库域名、私有 IP 段或 .cluster.local 后缀纳入 containerd 的 NO_PROXY 列表，导致 containerd 试图通过外部公网代理去访问仅内网可达的私有仓库地址。在 NO_PROXY 中补充私有仓库域名和网段即可恢复。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：Go 语言编写的 kubectl 和 containerd 对 NO_PROXY 中的 CIDR 和通配符支持有什么要求？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代 Go 标准库（golang.org/x/net 的 httpproxy 包）原生支持 IP 网段（CIDR，如 10.96.0.0/12）、域名后缀（如 .svc 与 .cluster.local，支持前置点匹配子域）以及单个 IP 地址，但不支持星号通配符（例如 *.example.com 应写为 .example.com）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在服务器节点开启透明代理（TUN）模式跑 Kubernetes 会有什么致命风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">K8s 节点运行着极其复杂的 CNI 插件（Calico、Cilium、Flannel）以及基于 iptables/eBPF 的 kube-proxy 转发链。盲目在宿主机全局开启 TUN 虚拟网卡很容易抢占 Pod 路由表、破坏 CNI veth 网卡回包路径甚至引发 DNS 环路。生产 K8s 宿主机强烈建议只使用显式 HTTP 代理环境变量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：kubectl 可以通过单独的 kubeconfig 字段走代理，而不用污染全局 Shell 环境吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以。在 kubeconfig 文件的 clusters[].cluster 节点下，Kubernetes 原生支持 proxy-url 字段（例如 proxy-url: socks5://127.0.0.1:1080 或 http://127.0.0.1:7890），只对操作该特定远程集群的 API Server 流量生效，完全不影响操作本地其他集群或其它 CLI 工具。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Helm 拉取 Chart 或推送 OCI 制品时，除了标准环境变量还需注意什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Helm v3 完全遵循标准的 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY 环境变量。但如果遇到企业内网代理替换了中间证书，在执行 helm repo add 或 helm pull 时需要配合 --ca-file 传入企业根证书，否则会因 TLS 证书链校验失败而中止。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：重启 containerd.service 应用代理配置时，会导致宿主机上正在运行的容器全部中断吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在标准配置的 containerd + containerd-shim 架构下，容器的生命周期由独立的 containerd-shim 进程托管，执行 systemctl restart containerd 通常不会杀死正在运行的容器。但生产集群仍建议在业务低峰期逐节点 cordon 排水后滚动变更，以防旧版本驱动残留状态异常。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在完全断网（Airgap）的离线 K8s 集群中，如何替代节点外网代理拉取镜像？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">真正的 Airgap 物理隔离环境不应长期依赖临时跳板代理，标准解法是在一台可联网的中转机上利用 skopeo、regctl 或 helm pull 将镜像与 Chart 打包同步至内网 Harbor，并配合 containerd 的 hosts.toml 配置 mirror 重定向实现集群内全量离线闭环。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">CLI、Git 与 Docker 代理全解 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">sing-box Linux 网关与路由隔离 &rarr;</a>
+                            <a href="ssh-bastion-shadowsocks-wireguard-dev-remote.html" class="text-cyan-400 hover:underline">SSH 跳板机与远程运维链路 &rarr;</a>
+                            <a href="2026-airport-ladder-cloud-workspace-guide.html" class="text-emerald-400 hover:underline">云上工作区网络加速指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

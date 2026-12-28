@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OpenWrt 透明代理三大生态工程对比：PassWall vs OpenClash vs 官方 HomeProxy（fw4/内存/核心调度） - 航线引航</title>
+    <meta name="description" content="全面对比 OpenWrt 路由器的三大主流代理插件：PassWall（含 PassWall2）、OpenClash 与 OpenWrt 官方团队维护的 HomeProxy，从 nftables (fw4) 透明劫持、物理内存消耗、多核调度及弱性能硬路由适配维度给出选型结论。">
+    <meta name="keywords" content="OpenWrt PassWall vs OpenClash,OpenWrt HomeProxy,fw4 nftables 透明代理,软路由代理插件内存对比,OpenWrt 透明网关,Mihomo sing-box 路由">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/openwrt-passwall-vs-openclash-vs-homeproxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="OpenWrt 透明代理三大生态工程对比：PassWall vs OpenClash vs 官方 HomeProxy（fw4/内存/核心调度） - 航线引航">
+    <meta property="og:description" content="深度对比 PassWall、OpenClash 与 HomeProxy 在 OpenWrt 23.05/24.10 fw4 环境下的架构差异、内存水位与硬件选型建议。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/openwrt-passwall-vs-openclash-vs-homeproxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "OpenWrt 透明代理三大生态工程对比：PassWall vs OpenClash vs 官方 HomeProxy（fw4/内存/核心调度）",
+      "description": "全面对比 OpenWrt 路由器的三大主流代理插件：PassWall（含 PassWall2）、OpenClash 与 OpenWrt 官方团队维护的 HomeProxy，从 nftables (fw4) 透明劫持、物理内存消耗、多核调度及弱性能硬路由适配维度给出选型结论。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/openwrt-passwall-vs-openclash-vs-homeproxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "OpenWrt 官方架构下的 HomeProxy 和传统第三方插件 OpenClash、PassWall 有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HomeProxy 是由 OpenWrt 社区核心开发团队（ImmortalWrt 团队）基于全新 LuCI 客户端 JavaScript 框架与 sing-box 唯一引擎构建的现代化插件，原生以 fw4 nftables 与 UCI 体系无缝集成，不依赖旧版 iptables 兼容层和繁重的脚本补丁。而 PassWall 与 OpenClash 历史包袱更重，分别围绕多核心拼接与 Clash YAML 生态演化而来。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在只有 256MB 或 512MB 内存的硬路由上，这三者该优先选哪一个？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "256 MB 以下极低内存的硬路由非常容易因为 Go 运行时或巨型规则集引发 OOM 死机。相对而言，使用二进制 SRS 规则集和单核心模型的 HomeProxy（精简配置）与轻量单协议模式的 PassWall 内存更省；而 OpenClash 在加载全量 Geodata 与多份 Clash 订阅后，单核内存常常突破 180 MB，必须 512 MB 以上甚至 1 GB 内存才稳妥。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PassWall 1 代和 PassWall 2 在分流核心与使用体验上有何差异？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "经典 PassWall 1 代采用 ipset 或 nftset 配合 chinadns-ng、dns2socks 等外部组件实现透明分流，结构直观且能混用 Xray、sing-box 与独立插件；PassWall 2 则放弃了外部 ipset/nftset 方案，强绑定由 Xray-core 或 sing-box 内部规则接管全部 DNS 与分流，更适合对精细路由策略与节点分流要求较高的用户。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 OpenClash、PassWall 和 HomeProxy 不能在同一个 OpenWrt 系统里同时开启？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "三者都会向系统的 fw4 防火墙（nftables）注入 PREROUTING 与 OUTPUT 透明劫持规则，并抢占本地 DNS（如 dnsmasq 53 端口重定向或 5335/7874 监听口）以及 TPROXY/TUN 接口路由表。同时运行多套透明代理会引起 DNS 劫持冲突和流量互打死循环，必须在安装新套件前彻底停用或卸载旧插件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "OpenWrt 23.05 / 24.10 全面转向 nftables (fw4) 后，对这三款插件有什么影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "旧版本依赖 iptables-mod-tproxy 与 ipset 集合。转向纯 fw4 (nftables) 后，HomeProxy 原生用 nftables set 与原生规则文件对接最干净；PassWall 与 OpenClash 现代版本均已适配 fw4 原生规则，但如果刷了精简固件缺少 kmod-nft-tproxy 或 kmod-nft-socket 内核模块，TPROXY 模式会无法启动。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果机场直接下发现成的 Clash YAML 订阅链接，使用哪款插件省心度最高？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "毫无争议是 OpenClash（或者采用 Mihomo 内核的 Nikki/MihomoTProxy）。OpenClash 原生针对机场托管 Clash YAML 规则体系设计，不用自己手写或转码任何规则策略，直接粘贴订阅地址即可拥有完整的自动测速组、故障转移、流媒体独立分组与 Yacd/Metacubexd 面板。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何用命令排查 OpenWrt 开启透明代理后，fw4 规则和内存占用是否健康？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通过 SSH 登录路由器后，可执行 nft list ruleset 查看当前 nftables 表里代理插件创建的透明劫持链和集合是否正常加载；用 free -m 与 top 核查 sing-box、xray 或 clash 进程的 RSS 常驻内存，以及可用空闲内存是否低于安全阈值（建议预留 30% 余量）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "HomeProxy、OpenClash 和 PassWall 开启 TUN 模式与 TPROXY 模式在路由器上选哪个？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Linux 路由器转发局域网下级设备的流量时，优先使用原生 TPROXY（TCP 与 UDP 同栈走内核 socket 零拷贝直转），性能开销远低于创建虚拟 TUN 网卡再在用户态解封包；只有当路由器内核缺失 TPROXY 模块，或者需要接管路由器本机复杂容器流量时才作为备选开启 TUN。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PassWall 运行时为什么经常需要额外搭配 dnsmasq、chinadns-ng 等组件？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PassWall 1 代的设计哲学是将 DNS 分流（chinadns-ng）和防火墙 IP 集合（nftset）解耦在内核之外协作，代理核心仅负责纯加密隧道转发。这种设计的好处是国内域名解析结果写入国内绕行集合后，后续 TCP/UDP 数据包直接在内核 fw4 层绕过，根本不进入 Xray 或 sing-box 用户态，CPU 极省。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "升级 OpenWrt 系统固件时，为什么强烈建议把代理插件的配置先做外部备份？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "大版本跨代升级（例如从基于 iptables 的 21.02 跨到纯 fw4 的 23.05/24.10）时，旧插件的配置文件及关联核心二进制可能与新架构不兼容，甚至因为保留配置导致升级后防火墙规则失效断网。不保留配置全新刷机后再重装对应新版的插件包并恢复导出的节点订阅最稳妥。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">OpenWrt 透明网关对比</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">软路由架构对比 · 68</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：OpenWrt 24.10 / fw4 nftables / TPROXY / sing-box</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        OpenWrt 透明代理三大生态工程对比：PassWall vs OpenClash vs 官方 HomeProxy（fw4/内存/核心调度）
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        随着 OpenWrt 23.05/24.10 全面淘汰 <code>iptables</code> 迈入纯 <code>fw4 (nftables)</code> 时代，加上官方原生支持的 HomeProxy 异军突起，路由器透明代理生态已经重新洗牌。本文从底层数据面、内存水位、DNS 劫持与硬件匹配度进行工程级横向评测。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">选型一句话决策树</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            购买成品机场 Clash YAML 订阅且路由器内存充裕（>= 512 MB），直接上 <strong>OpenClash</strong> 最省心；追求自建多协议节点组合、需要把国内流量压在 <code>nftables</code> 内核层直绕省 CPU，选 <strong>PassWall</strong>；追求与新版 OpenWrt/ImmortalWrt 原生体系 100% 契合、极低碎片脚本依赖以及纯正 <code>sing-box</code> 规则调度，选官方 <strong>HomeProxy</strong>。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 核心架构与生态基因全景对照表
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">对比维度</th>
+                                        <th class="p-3 font-semibold">PassWall（1 代 / 2 代）</th>
+                                        <th class="p-3 font-semibold">OpenClash</th>
+                                        <th class="p-3 font-semibold">官方 HomeProxy</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">底层核心引擎</td>
+                                        <td class="p-3">可混搭 Xray-core / sing-box / Hysteria / Trojan 等多个独立二进制</td>
+                                        <td class="p-3">单一 Mihomo (Clash.Meta) 核心（历史兼容原版 Clash）</td>
+                                        <td class="p-3">唯一深度绑定 <code>sing-box</code> 通用全栈内核</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">fw4 (nftables) 契合度</td>
+                                        <td class="p-3">现代版已原生生成 nftables 规则与 <code>nftset</code></td>
+                                        <td class="p-3">Shell 脚本庞大，通过转换脚本兼容 fw4 与 FakeIP 劫持</td>
+                                        <td class="p-3">由 OpenWrt 核心维护者以标准 <code>ucode</code> / <code>nftables</code> 规范原生编写</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">前端框架技术栈</td>
+                                        <td class="p-3">传统 Lua CBI（部分新分支逐步重构）</td>
+                                        <td class="p-3">Lua + 外挂 Web 控制台（Yacd / Metacubexd）</td>
+                                        <td class="p-3">纯现代客户端 JavaScript LuCI2 框架，页面响应丝滑无卡顿</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">常驻物理内存占用</td>
+                                        <td class="p-3">约 45–90 MB（视核心与规则体量而定）</td>
+                                        <td class="p-3">约 110–240 MB+（全量 Geodata 下内存易飙升）</td>
+                                        <td class="p-3">约 35–75 MB（配合二进制 <code>.srs</code> 规则集极其轻盈）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 fw4 (nftables) 数据面路径差异：内核级旁路 vs 用户态全接管
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            OpenWrt 路由器与手机最大的区别在于：它往往运行在算力孱弱的 ARM Cortex-A53 或 MIPS 芯片上，却要吞吐全屋多台电脑与 NAS 的并发流量。数据是否必须经过代理核心的用户态，决定了路由器的 CPU 生死线。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>PassWall 1 代的内核分流优势：</strong>PassWall 经典模式依靠 <code>chinadns-ng</code> + <code>dnsmasq</code> 将已解析的中国 IP 实时填充进内核 <code>nftset</code>（<code>passwall_chnroute</code>）。后续同一批数据包在 Linux 内核 Netfilter 钩子上直接命中绕行规则放行，完全不触发 <code>TPROXY</code> 或 <code>REDIRECT</code>，因此在百兆/千兆下载国内视频或测速时，代理进程 CPU 占用几乎为零。</li>
+                            <li><strong>OpenClash FakeIP 模式：</strong>在 FakeIP 模式下，局域网设备访问海外域名拿到的是 <code>198.18.0.0/16</code> 假 IP，所有未知或海外连接进入 Mihomo；而国内 IP 段则由 <code>nftables</code> 规则配合 <code>chnroute</code> 集合在内核中绕开，但在开启规则全接管或红主机模式时核心内存依然较高。</li>
+                            <li><strong>HomeProxy 的统一 TUN / TPROXY 调度：</strong>HomeProxy 默认依托 <code>sing-box</code> 极高效的 <code>rule_set</code> 匹配树，并可在 UCI 配置中直接设定 <code>nftables</code> 排除中国大陆 IPv4/IPv6 CIDR 集合与指定 MAC 地址设备，兼顾现代洁癖架构与可控负载。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 内存红线与弱鸡硬路由（128MB / 256MB / 512MB）生存指南
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">路由器硬件规格</th>
+                                        <th class="p-3 font-semibold">推荐插件与配置策略</th>
+                                        <th class="p-3 font-semibold">严禁踩踏的爆内存雷区</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">128MB / 256MB 内存硬路由（如入门 MT7621）</td>
+                                        <td class="p-3">仅装精简版 HomeProxy（只用 SRS）或 PassWall 精简单核模式</td>
+                                        <td class="p-3">切勿安装 OpenClash 并开启 Geosite 全量规则库，极易 OOM 内核重启</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">512MB 内存路由器（如 Redmi AX6000 / MT7986）</td>
+                                        <td class="p-3">HomeProxy / PassWall 均流畅；OpenClash 需开启仅加载精选规则及限制 <code>GOGC</code></td>
+                                        <td class="p-3">避免同时开启 Docker、AdGuard Home 与全量 Clash 规则并发跑 PT 下载</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">1GB–4GB+ 软路由（N100 / R4S / R5S）</td>
+                                        <td class="p-3">三大生态任选，OpenClash 搭配 AdGuard Home 或 HomeProxy 均游刃有余</td>
+                                        <td class="p-3">注意关闭多余的重叠 DNS 缓存层，防止排查路径过长</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 多核调度、负载均衡与混合协议支持能力比较
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            不同插件面对“同时购买两家机场 + 自己有一台落地 VPS”的复杂拓扑时，调度机制差异非常显著：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>OpenClash（策略组天花板）：</strong>借助 Mihomo 的 <code>url-test</code>、<code>fallback</code>、<code>load-balance</code> 以及跨策略组嵌套、<code>dialer-proxy</code> 前置链路，能够全自动按延迟切换、按服务分类（AI、Netflix、Disney+ 各自走不同出口），无需手工敲入复杂路由 JSON。</li>
+                            <li><strong>PassWall（多进程分流与节点组）：</strong>PassWall 支持“主节点 + 分流节点”架构，甚至能为“国内分流、流媒体分流、AI 域名”指派彼此独立运行在不同端口的子核进程（例如用 Xray 跑 Reality 节点，同时用另一套 Hysteria2 核心跑视频），缺点是多进程模式下内存是累加的。</li>
+                            <li><strong>HomeProxy（sing-box 原生路由规则树）：</strong>HomeProxy 原生继承了 sing-box 的 <code>urltest</code> / <code>selector</code> 出站组和基于规则集的精密路由树，通过 LuCI 界面直接配置，但在导入第三方复杂 Clash 机场订阅时通常需要先用第三方转换器或依赖分支扩展转换。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 OpenWrt fw4 透明代理实时诊断 CLI 工具箱
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            不管前端图形界面怎么点，最终落地在 OpenWrt 操作系统里的只有三件事：<code>nftables</code> 表规则、<code>ip rule</code> 策略路由，以及内核中代理守护进程的端口与内存状态。通过 SSH 执行以下命令即可瞬间看穿故障根因：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">OpenWrt 23.05 / 24.10 fw4 透明代理巡检命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 核查 TPROXY 所需内核模块是否完整加载
+lsmod | grep -E "nft_tproxy|nft_socket|tun"
+
+# 2. 查看当前 nftables 所有表名及规则（定位 PassWall/OpenClash/HomeProxy 劫持链）
+nft list tables
+nft list table inet fw4 | head -n 60
+
+# 3. 验证 TPROXY 标记对应的策略路由表（fwmark -> table 100 等）
+ip rule show
+ip route show table all | grep -E "local default|dev lo"
+
+# 4. 实时检测代理进程 RSS 物理内存消耗与可用内存余量
+free -m
+ps w | grep -E "sing-box|xray|clash|mihomo|chinadns"</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 OpenWrt 代理插件常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：OpenWrt 官方架构下的 HomeProxy 和传统第三方插件 OpenClash、PassWall 有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HomeProxy 是由 OpenWrt 社区核心开发团队（ImmortalWrt 团队）基于全新 LuCI 客户端 JavaScript 框架与 sing-box 唯一引擎构建的现代化插件，原生以 fw4 nftables 与 UCI 体系无缝集成，不依赖旧版 iptables 兼容层和繁重的脚本补丁。而 PassWall 与 OpenClash 历史包袱更重，分别围绕多核心拼接与 Clash YAML 生态演化而来。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在只有 256MB 或 512MB 内存的硬路由上，这三者该优先选哪一个？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">256 MB 以下极低内存的硬路由非常容易因为 Go 运行时或巨型规则集引发 OOM 死机。相对而言，使用二进制 SRS 规则集和单核心模型的 HomeProxy（精简配置）与轻量单协议模式的 PassWall 内存更省；而 OpenClash 在加载全量 Geodata 与多份 Clash 订阅后，单核内存常常突破 180 MB，必须 512 MB 以上甚至 1 GB 内存才稳妥。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：PassWall 1 代和 PassWall 2 在分流核心与使用体验上有何差异？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">经典 PassWall 1 代采用 ipset 或 nftset 配合 chinadns-ng、dns2socks 等外部组件实现透明分流，结构直观且能混用 Xray、sing-box 与独立插件；PassWall 2 则放弃了外部 ipset/nftset 方案，强绑定由 Xray-core 或 sing-box 内部规则接管全部 DNS 与分流，更适合对精细路由策略与节点分流要求较高的用户。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么 OpenClash、PassWall 和 HomeProxy 不能在同一个 OpenWrt 系统里同时开启？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">三者都会向系统的 fw4 防火墙（nftables）注入 PREROUTING 与 OUTPUT 透明劫持规则，并抢占本地 DNS（如 dnsmasq 53 端口重定向或 5335/7874 监听口）以及 TPROXY/TUN 接口路由表。同时运行多套透明代理会引起 DNS 劫持冲突和流量互打死循环，必须在安装新套件前彻底停用或卸载旧插件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：OpenWrt 23.05 / 24.10 全面转向 nftables (fw4) 后，对这三款插件有什么影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">旧版本依赖 iptables-mod-tproxy 与 ipset 集合。转向纯 fw4 (nftables) 后，HomeProxy 原生用 nftables set 与原生规则文件对接最干净；PassWall 与 OpenClash 现代版本均已适配 fw4 原生规则，但如果刷了精简固件缺少 kmod-nft-tproxy 或 kmod-nft-socket 内核模块，TPROXY 模式会无法启动。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如果机场直接下发现成的 Clash YAML 订阅链接，使用哪款插件省心度最高？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">毫无争议是 OpenClash（或者采用 Mihomo 内核的 Nikki/MihomoTProxy）。OpenClash 原生针对机场托管 Clash YAML 规则体系设计，不用自己手写或转码任何规则策略，直接粘贴订阅地址即可拥有完整的自动测速组、故障转移、流媒体独立分组与 Yacd/Metacubexd 面板。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何用命令排查 OpenWrt 开启透明代理后，fw4 规则和内存占用是否健康？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通过 SSH 登录路由器后，可执行 nft list ruleset 查看当前 nftables 表里代理插件创建的透明劫持链和集合是否正常加载；用 free -m 与 top 核查 sing-box、xray 或 clash 进程的 RSS 常驻内存，以及可用空闲内存是否低于安全阈值（建议预留 30% 余量）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：HomeProxy、OpenClash 和 PassWall 开启 TUN 模式与 TPROXY 模式在路由器上选哪个？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Linux 路由器转发局域网下级设备的流量时，优先使用原生 TPROXY（TCP 与 UDP 同栈走内核 socket 零拷贝直转），性能开销远低于创建虚拟 TUN 网卡再在用户态解封包；只有当路由器内核缺失 TPROXY 模块，或者需要接管路由器本机复杂容器流量时才作为备选开启 TUN。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：PassWall 运行时为什么经常需要额外搭配 dnsmasq、chinadns-ng 等组件？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PassWall 1 代的设计哲学是将 DNS 分流（chinadns-ng）和防火墙 IP 集合（nftset）解耦在内核之外协作，代理核心仅负责纯加密隧道转发。这种设计的好处是国内域名解析结果写入国内绕行集合后，后续 TCP/UDP 数据包直接在内核 fw4 层绕过，根本不进入 Xray 或 sing-box 用户态，CPU 极省。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：升级 OpenWrt 系统固件时，为什么强烈建议把代理插件的配置先做外部备份？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">大版本跨代升级（例如从基于 iptables 的 21.02 跨到纯 fw4 的 23.05/24.10）时，旧插件的配置文件及关联核心二进制可能与新架构不兼容，甚至因为保留配置导致升级后防火墙规则失效断网。不保留配置全新刷机后再重装对应新版的插件包并恢复导出的节点订阅最稳妥。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY vs TUN 性能实测 &rarr;</a>
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">nftables (fw4) 透明劫持原理深解 &rarr;</a>
+                            <a href="embedded-router-cpu-aes-chacha20-throughput.html" class="text-cyan-400 hover:underline">硬路由 CPU AES/ChaCha20 吞吐评测 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

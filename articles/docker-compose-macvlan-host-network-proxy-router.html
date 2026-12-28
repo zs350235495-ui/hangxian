@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Docker Compose 部署旁路由容器：host、macvlan 独立 L2 与 bridge 在 Mihomo / sing-box / MosDNS 中的架构取舍 - 航线引航</title>
+    <meta name="description" content="系统对比 Docker host、macvlan 与 bridge 三种网络驱动在家庭/实验室透明网关与旁路由部署 Mihomo、sing-box、MosDNS 时的性能、TPROXY/TUN 兼容性、macvlan 宿主机隔离通信死锁与 macvlan-shim 破解方案。">
+    <meta name="keywords" content="Docker macvlan 旁路由,host vs macvlan vs bridge,Docker Mihomo sing-box,MosDNS Docker,macvlan 宿主机无法互通,macvlan shim,TUN TPROXY 容器">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/docker-compose-macvlan-host-network-proxy-router">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Docker Compose 部署旁路由容器：host、macvlan 独立 L2 与 bridge 在 Mihomo / sing-box / MosDNS 中的架构取舍 - 航线引航">
+    <meta property="og:description" content="解析为何 bridge 模式无法直接做局域网透明网关、macvlan 独立 IP 旁路由配置全集以及破解 macvlan 容器无法访问宿主机通信僵局的工程方案。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/docker-compose-macvlan-host-network-proxy-router">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Docker Compose 部署旁路由容器：host、macvlan 独立 L2 与 bridge 在 Mihomo / sing-box / MosDNS 中的架构取舍",
+      "description": "系统对比 Docker host、macvlan 与 bridge 三种网络驱动在家庭/实验室透明网关与旁路由部署 Mihomo、sing-box、MosDNS 时的性能、TPROXY/TUN 兼容性、macvlan 宿主机隔离通信死锁与 macvlan-shim 破解方案。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/docker-compose-macvlan-host-network-proxy-router"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么普通 Docker bridge 网络模式不适合用来部署透明网关或旁路由？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Docker bridge 模式自带一层内部 NAT 地址转换，外网与局域网设备看不到容器内部的独立 IP，必须通过宿主机端口映射访问，因此局域网设备无法把默认网关和 DNS 直接指向容器 IP 来实现全自动透明接管；此外在 bridge 下配置 TPROXY 和 TUN 路由环回还会产生严重的源 IP 丢失问题。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "创建 macvlan 旁路由后，为什么其他手机电脑都能正常上网，偏偏宿主机自己连不上容器？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是 Linux 内核 macvlan 驱动的原生安全隔离机制：处于安全与防环路目的，内核严格禁止宿主机的物理父网卡直接与挂在其上的子 macvlan 虚拟接口进行二层通信。破解方法是宿主机额外新建一个虚拟 macvlan 子接口（macvlan-shim），分配同网段独立小 IP 并把去往容器 IP 的静态路由引流到该 shim 接口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Docker 中用 host 模式和 macvlan 模式部署 Mihomo 或 sing-box，哪一种性能损耗更低？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "host 网络模式没有任何虚拟网桥或二层子接口封装开销，容器直接共享宿主机网络命名空间，在千兆以上纯转发吞吐与 CPU 效率上最优；而 macvlan 在多出极微弱的 L2 分发处理外几乎接近硬件线速，且能赋予容器独立的局域网 IP 和干净的隔离路由表。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "容器内运行 Mihomo 或 sing-box 的 TUN 模式，必须赋予哪些权限和设备挂载？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "由于默认容器极度受限无法创建虚拟网卡与修改路由表，必须在 docker-compose 中配置 cap_add: NET_ADMIN、挂载设备 /dev/net/tun:/dev/net/tun，并确认宿主机内核加载了 tun 模块且在开启 IPv6 时解除禁用 disable_ipv6=0 限制。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果在同一台 NAS（如群晖或 Unraid）上既有业务容器又有代理容器，为什么优先用 macvlan？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在群晖等 NAS 宿主机上，53 端口 DNS、80/443 Web 端口或系统自身管理服务往往已经占用了大量端口且防火墙机制复杂。使用 host 模式部署旁路由很容易引发端口冲突或让代理接管路由破坏 NAS 自身固件套件网络，而 macvlan 给旁路由分配独立局域网 IP 彻底隔离风险。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 WiFi 无线网卡上创建 Docker macvlan 网络往往无法收到局域网数据包？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "标准 802.11 WiFi 接入点与网卡驱动通常严格限制一个客户端关联只能携带单个硬件 MAC 地址，会丢弃带着不同虚拟 MAC 地址发出的 macvlan 帧。因此 macvlan 几乎只能稳定运行在有线以太网口，若只有无线接入请改用 ipvlan L2/L3 模式或 host 模式。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macvlan 容器和同局域网里的物理路由器分配的 IP 发生冲突怎么办？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Docker 内置的 IPAM 地址分配器完全不知道主路由 DHCP 已经分出去哪些地址。在执行 docker network create 创建 macvlan 时，务必同时指定比 subnet 更窄的 --ip-range 参数（例如主路由 DHCP 池为 .100-.200，则把 Docker ip-range 划到 .240/29），并给旁路由容器写死静态 ipv4_address。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在容器内跑 TPROXY 透明代理与跑 TUN 模式透明代理，哪种更适合 Docker 部署？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "TUN 模式在 Docker 内实现门槛低得多，代理核心自己管理虚拟网卡抓包无需外挂繁琐的 iptables/nftables TPROXY 规则和策略路由表；而 TPROXY 虽能在纯转发时减少用户态拷贝开销，但需要宿主机或容器内完整配置 ip rule 和 mangle 表，一旦容器重启极其容易遗留脏路由规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "将 MosDNS 与 Mihomo 编排在同一个 Compose 文件里如何实现低延迟稳定联动？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最推荐的方案是两者共享一个网络空间（例如让 MosDNS 使用 network_mode: service:mihomo 或同置于一个独立 macvlan/host 下通过 127.0.0.1 高速环回通信），避免走宿主机外层网关兜圈；同时调整 startup 依赖顺序与端口隔离（MosDNS 监听 53 对外，Mihomo 内部 DNS 退居 1053）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果容器跑在 macvlan 独立 IP 上且需要接收外界公网入站连接，宿主机防火墙 UFW 管得住吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "管不住！因为 macvlan 在宿主机物理网卡进入驱动层之后就直接被分流到了容器独立的内核网络命名空间内，完全不经过宿主机的 INPUT 和 FORWARD 过滤链。如果将 macvlan 容器暴露在公网或桥接到了公网口，必须在容器内部独立配置防火墙规则。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">容器化网络与旁路由</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">网关与容器编排 · 80</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心拓扑：Docker host / macvlan L2 / bridge / MosDNS</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Docker Compose 部署旁路由容器：host、macvlan 独立 L2 与 bridge 在 Mihomo / sing-box / MosDNS 中的架构取舍
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        把 Mihomo、sing-box 与 MosDNS 塞进 Docker 替代传统 OpenWrt 虚拟机，听起来轻盈优雅，但为什么一换上 bridge 模式旁路由就无法接管局域网流量？为什么换了 macvlan 后宿主机 NAS 自己反而彻底失联？本文为你拆透 Docker 网络隔离底层。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">网络驱动选不对，后续配置全白费</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            普通 Web 容器（比如博客、博客后台数据库）只需走 Docker 默认的 <code>bridge</code> 网桥加端口映射 <code>-p 80:80</code> 即可。然而代理网关（Mihomo / sing-box）与本地 DNS 分流中枢（MosDNS / AdGuard Home）需要处理<strong>三层默认网关指向、二层 ARP 广播响应、TPROXY/TUN 虚拟网卡包劫持</strong>以及毫秒级无 NAT 延迟的 DNS 解析，不同 Docker 网络模型的表现天差地别。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 核心能力横向矩阵：host vs macvlan vs bridge
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">评估维度</th>
+                                        <th class="p-3 font-semibold">host 模式</th>
+                                        <th class="p-3 font-semibold">macvlan 独立 L2 模式</th>
+                                        <th class="p-3 font-semibold">bridge 桥接模式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">网络栈隔离性</td>
+                                        <td class="p-3 text-rose-300">无隔离（直接共享宿主机全部端口与路由表）</td>
+                                        <td class="p-3 text-emerald-300">彻底隔离（拥有独立 MAC 地址、独立 LAN IP 与独立路由表）</td>
+                                        <td class="p-3">强隔离（但位于私有内部网桥 NAT 之后）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">作为局域网旁路由网关</td>
+                                        <td class="p-3 text-emerald-300">支持（设备将网关指向宿主机 IP，需留意与宿主机业务抢端口）</td>
+                                        <td class="p-3 text-emerald-300">最佳体验（像一台真实物理单臂旁路由，局域网网关直指容器 IP）</td>
+                                        <td class="p-3 text-rose-300">不支持（无法直接充当三层下一跳，只能开 SOCKS/HTTP 端口）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">NAS/53 端口冲突风险</td>
+                                        <td class="p-3 text-rose-300">极高（宿主机 systemd-resolved / dnsmasq 常已占死 53 端口）</td>
+                                        <td class="p-3 text-emerald-300">零冲突（独立 IP 上随便独占 53、80、443、7890）</td>
+                                        <td class="p-3">若宿主机已占 53，一样无法映射 <code>53:53/udp</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">宿主机访问容器限制</td>
+                                        <td class="p-3 text-emerald-300">直接 127.0.0.1 无障碍互通</td>
+                                        <td class="p-3 text-amber-300">默认隔离（必须配宿主机 macvlan-shim 接口才能打通）</td>
+                                        <td class="p-3">可通过宿主机映射端口或容器网桥 IP 访问</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">转发性能与延迟</td>
+                                        <td class="p-3 text-emerald-300">最高（零虚拟网卡转换开销）</td>
+                                        <td class="p-3 text-emerald-300">极高（接近物理网卡线速，无 NAT 转换）</td>
+                                        <td class="p-3 text-amber-300">存在 docker-proxy 与 veth + conntrack NAT 损耗</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 黄金组合：macvlan 独立 L2 旁路由 + MosDNS 同栈联动编排
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于在软路由 Debian 宿主机、群晖 NAS、PVE LXC 或普通 Linux 家庭服务器上部署旁路由的玩家，<strong>macvlan + TUN 模式 + 共享网络命名空间</strong>是干净度与稳定度最高的终极解：我们让主旁路由容器（如 <code>sing-box</code> 或 <code>mihomo</code>）接入分配好独立静态 IP 的 macvlan 网络（比如 <code>192.168.10.2</code>），而把负责国内/国外精确 DNS 预处理分流的 <code>mosdns</code> 容器通过 <code>network_mode: "service:singbox"</code> 直接注入进同一套网络命名空间！
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            这样做有两大绝佳红利：第一，MosDNS 与代理核心之间直接走容器内部高速环回 <code>127.0.0.1</code> 互访，毫秒级响应且不经过外部交换机；第二，整个“DNS + 代理网关”对外呈现为一个清晰的局域网实体节点 <code>192.168.10.2</code>，不干扰宿主机 NAS 自身的任何端口与路由！
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">创建防 IP 冲突的 macvlan 网络并配置 docker-compose.yml（含 TUN 权限）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 提前规划好主路由 DHCP 范围（假设主路由 192.168.10.1，DHCP 分配 .100-.200）
+# 使用 --ip-range 划定互不干扰的高位窄段 .240/29 (包含 .241-.246)，并关闭内置广播冲突风险
+docker network create -d macvlan \
+  --subnet=192.168.10.0/24 \
+  --gateway=192.168.10.1 \
+  --ip-range=192.168.10.240/29 \
+  -o parent=eth0 \
+  lan_macvlan
+
+# 2. docker-compose.yml（sing-box / Mihomo 作为网关主容器，MosDNS 共享同一 L2 网络栈）
+services:
+  proxy-gw:
+    image: ghcr.io/sagernet/sing-box:latest
+    container_name: proxy-gw
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.disable_ipv6=0
+    volumes:
+      - ./singbox:/etc/sing-box
+    command: run -c /etc/sing-box/config.json
+    networks:
+      lan_macvlan:
+        ipv4_address: 192.168.10.241
+
+  mosdns:
+    image: irinesistiana/mosdns:latest
+    container_name: mosdns
+    restart: unless-stopped
+    # 关键：直接挂载在 proxy-gw 网络栈内，对外以 192.168.10.241:53 提供服务，内部 127.0.0.1 互通
+    network_mode: "service:proxy-gw"
+    depends_on:
+      - proxy-gw
+    volumes:
+      - ./mosdns:/etc/mosdns
+
+networks:
+  lan_macvlan:
+    external: true</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 破局宿主机通信死锁：配置 macvlan-shim 虚拟桥接路由
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            上线 macvlan 后最常见的一幕是：家里手机、电视、PC 把网关和 DNS 设为 <code>192.168.10.241</code> 后丝滑科学上网，唯独那台<strong>跑着 Docker 的宿主机（NAS / Debian）自己无法 curl 或 ping 通 <code>192.168.10.241</code></strong>，宿主机上其他 Docker 容器想通过这个旁路由出国或查 DNS 也全部超时！
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            原因在于 Linux 内核禁止父网卡（<code>eth0</code>）直接和挂在它下面的 macvlan 子设备对话。破解之道极其标准：在宿主机上面同样手工建立一个同级的虚拟 macvlan 网卡（俗称 <code>macvlan-shim</code>），给它分配一个相邻保留小 IP（如 <code>192.168.10.242/32</code>），并配置一条定向静态路由指明去往 <code>192.168.10.241/32</code> 走这条虚拟通路即可：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">宿主机配置 macvlan-shim 打破隔离死锁（可写入 systemd 或开机脚本）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 在宿主机创建并激活名为 macvlan-shim 的虚拟子网卡，绑定在物理父网卡 eth0 上
+ip link add macvlan-shim link eth0 type macvlan mode bridge
+ip addr add 192.168.10.242/32 dev macvlan-shim
+ip link set macvlan-shim up
+
+# 2. 注入精准主机路由：让宿主机访问旁路由 (.241) 时不再走 eth0，而是走同级 macvlan-shim
+ip route add 192.168.10.241/32 dev macvlan-shim
+
+# 3. 立即测试宿主机与容器互访（应当秒通）
+ping -c 3 192.168.10.241</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果宿主机自身也需要让该旁路由接管流量（注意千万别把宿主机默认网关直接全切到容器而引发容器内出站流量在宿主机上回环，只将宿主机的 DNS 或环境变量 HTTP_PROXY 指向 <code>192.168.10.241</code> 即可），配合这个 shim 接口就能做到全网无盲区覆盖。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 什么时候反而应该坚守 host 模式或 bridge 模式？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            macvlan 并非万能药，在下面两类高频场景下，应当毫不犹豫切回 <code>host</code> 或 <code>bridge</code> 模式：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">部署拓扑场景</th>
+                                        <th class="p-3 font-semibold">推荐网络驱动</th>
+                                        <th class="p-3 font-semibold">核心决策理由</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">公网 VPS 部署单节点代理服务端</td>
+                                        <td class="p-3 font-mono text-emerald-300">network_mode: host</td>
+                                        <td class="p-3">云商多半禁止多 MAC 地址绑定（不支持 macvlan），host 零性能损耗且完美保留真实入站源 IP，配合 UFW/nftables 防火墙可控</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">仅给同机其他容器提供代理出口</td>
+                                        <td class="p-3 font-mono text-cyan-300">bridge (内部自定义网桥)</td>
+                                        <td class="p-3">无需向外部局域网暴露任何网关端口，业务容器通过服务名直接请求代理容器的 SOCKS5/HTTP 端口即可</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">宿主机为纯 WiFi 无线连接</td>
+                                        <td class="p-3 font-mono text-amber-300">host 或 ipvlan L2</td>
+                                        <td class="p-3">绝大多数无线路由器 AP 会拦截非终端原 MAC 的 macvlan 数据帧，此时需切换 host 模式或 ipvlan（共享父 MAC）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 容器内常见踩坑清单：混杂模式、TUN 权限与 IPv6 劫持
+                        </h2>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>1. 物理网卡/虚拟机需允许混杂模式（Promiscuous Mode）：</strong>如果你是在 ESXi、PVE 或 VMware 虚拟机里再套一层 Docker 跑 macvlan，务必在宿主机虚拟交换机端口组允许“混杂模式”及“伪造传输（Forged Transmits）”，否则底层虚拟交换机根本不会把发给新 MAC 地址的流量放行进虚拟机。</li>
+                            <li><strong>2. host 模式下切勿盲目在容器中开启 <code>auto_route</code>：</strong>当使用 <code>network_mode: host</code> 跑 Mihomo 或 sing-box TUN 模式时，如果配置了全局 <code>auto_route: true</code> 却没有排好 <code>route_exclude_address</code> 或 <code>bypass</code> 接口，容器修改宿主机主路由表后极易把 SSH 管理会话或容器自身出站连接一起拖进 TUN 死循环！用 <code>host</code> 跑 TUN 必须提前备好局域网管理网段放行规则。</li>
+                            <li><strong>3. 宿主机被 <code>systemd-resolved</code> 占用 53 端口：</strong>在 Ubuntu 等宿主机若坚持用 <code>host</code> 模式部署 MosDNS 抢占 53 端口，需先编辑 <code>/etc/systemd/resolved.conf</code> 关闭 <code>DNSStubListener=no</code>，或者干脆回归 macvlan 给 MosDNS 独立 IP，省去一切宿主机组件改造。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Docker 旁路由网络选型常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么普通 Docker bridge 网络模式不适合用来部署透明网关或旁路由？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Docker bridge 模式自带一层内部 NAT 地址转换，外网与局域网设备看不到容器内部的独立 IP，必须通过宿主机端口映射访问，因此局域网设备无法把默认网关和 DNS 直接指向容器 IP 来实现全自动透明接管；此外在 bridge 下配置 TPROXY 和 TUN 路由环回还会产生严重的源 IP 丢失问题。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：创建 macvlan 旁路由后，为什么其他手机电脑都能正常上网，偏偏宿主机自己连不上容器？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是 Linux 内核 macvlan 驱动的原生安全隔离机制：处于安全与防环路目的，内核严格禁止宿主机的物理父网卡直接与挂在其上的子 macvlan 虚拟接口进行二层通信。破解方法是宿主机额外新建一个虚拟 macvlan 子接口（macvlan-shim），分配同网段独立小 IP 并把去往容器 IP 的静态路由引流到该 shim 接口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：Docker 中用 host 模式和 macvlan 模式部署 Mihomo 或 sing-box，哪一种性能损耗更低？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">host 网络模式没有任何虚拟网桥或二层子接口封装开销，容器直接共享宿主机网络命名空间，在千兆以上纯转发吞吐与 CPU 效率上最优；而 macvlan 在多出极微弱的 L2 分发处理外几乎接近硬件线速，且能赋予容器独立的局域网 IP 和干净的隔离路由表。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：容器内运行 Mihomo 或 sing-box 的 TUN 模式，必须赋予哪些权限和设备挂载？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">由于默认容器极度受限无法创建虚拟网卡与修改路由表，必须在 docker-compose 中配置 cap_add: NET_ADMIN、挂载设备 /dev/net/tun:/dev/net/tun，并确认宿主机内核加载了 tun 模块且在开启 IPv6 时解除禁用 disable_ipv6=0 限制。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如果在同一台 NAS（如群晖或 Unraid）上既有业务容器又有代理容器，为什么优先用 macvlan？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在群晖等 NAS 宿主机上，53 端口 DNS、80/443 Web 端口或系统自身管理服务往往已经占用了大量端口且防火墙机制复杂。使用 host 模式部署旁路由很容易引发端口冲突或让代理接管路由破坏 NAS 自身固件套件网络，而 macvlan 给旁路由分配独立局域网 IP 彻底隔离风险。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么在 WiFi 无线网卡上创建 Docker macvlan 网络往往无法收到局域网数据包？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">标准 802.11 WiFi 接入点与网卡驱动通常严格限制一个客户端关联只能携带单个硬件 MAC 地址，会丢弃带着不同虚拟 MAC 地址发出的 macvlan 帧。因此 macvlan 几乎只能稳定运行在有线以太网口，若只有无线接入请改用 ipvlan L2/L3 模式或 host 模式。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：macvlan 容器和同局域网里的物理路由器分配的 IP 发生冲突怎么办？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Docker 内置的 IPAM 地址分配器完全不知道主路由 DHCP 已经分出去哪些地址。在执行 docker network create 创建 macvlan 时，务必同时指定比 subnet 更窄的 --ip-range 参数（例如主路由 DHCP 池为 .100-.200，则把 Docker ip-range 划到 .240/29），并给旁路由容器写死静态 ipv4_address。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：在容器内跑 TPROXY 透明代理与跑 TUN 模式透明代理，哪种更适合 Docker 部署？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">TUN 模式在 Docker 内实现门槛低得多，代理核心自己管理虚拟网卡抓包无需外挂繁琐的 iptables/nftables TPROXY 规则和策略路由表；而 TPROXY 虽能在纯转发时减少用户态拷贝开销，但需要宿主机或容器内完整配置 ip rule 和 mangle 表，一旦容器重启极其容易遗留脏路由规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：将 MosDNS 与 Mihomo 编排在同一个 Compose 文件里如何实现低延迟稳定联动？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最推荐的方案是两者共享一个网络空间（例如让 MosDNS 使用 network_mode: service:mihomo 或同置于一个独立 macvlan/host 下通过 127.0.0.1 高速环回通信），避免走宿主机外层网关兜圈；同时调整 startup 依赖顺序与端口隔离（MosDNS 监听 53 对外，Mihomo 内部 DNS 退居 1053）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如果容器跑在 macvlan 独立 IP 上且需要接收外界公网入站连接，宿主机防火墙 UFW 管得住吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">管不住！因为 macvlan 在宿主机物理网卡进入驱动层之后就直接被分流到了容器独立的内核网络命名空间内，完全不经过宿主机的 INPUT 和 FORWARD 过滤链。如果将 macvlan 容器暴露在公网或桥接到了公网口，必须在容器内部独立配置防火墙规则。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">旁路由单臂网关 ARP、DHCP 与防环路深度原理 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">sing-box Linux 网关 TUN 模式与 IPv6 双栈配置详解 &rarr;</a>
+                            <a href="mosdns-dns-cache-china-ip-ecs-pipeline.html" class="text-cyan-400 hover:underline">MosDNS 高性能 DNS 缓存、分流与 ECS 流水线架构 &rarr;</a>
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-emerald-400 hover:underline">OpenWrt 下 Mihomo TPROXY 与 TUN 透明代理实测对比 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

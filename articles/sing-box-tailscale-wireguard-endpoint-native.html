@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sing-box v1.11+ endpoints 双向端点架构解析：原生 WireGuard 与 Tailscale 组网重构指南 - 航线引航</title>
+    <meta name="description" content="全面剖析 sing-box v1.11+ 引入顶层 endpoints 节点将 WireGuard 与 Tailscale 从单向 outbounds 重构为双向组网接口的设计哲学、MagicDNS 集成及避免 TUN 路由冲突配置模板。">
+    <meta name="keywords" content="sing-box endpoints,sing-box tailscale,sing-box wireguard,tsnet MagicDNS,WireGuard 双向路由,sing-box 迁移">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sing-box-tailscale-wireguard-endpoint-native">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="sing-box v1.11+ endpoints 双向端点架构解析：原生 WireGuard 与 Tailscale 组网重构指南 - 航线引航">
+    <meta property="og:description" content="拆解 sing-box v1.11+ 为何废弃传统 wireguard outbound 改用顶层 endpoints，以及如何零冲突原生集成 Tailscale 与 MagicDNS。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sing-box-tailscale-wireguard-endpoint-native">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "sing-box v1.11+ endpoints 双向端点架构解析：原生 WireGuard 与 Tailscale 组网重构指南",
+      "description": "全面剖析 sing-box v1.11+ 引入顶层 endpoints 节点将 WireGuard 与 Tailscale 从单向 outbounds 重构为双向组网接口的设计哲学、MagicDNS 集成及避免 TUN 路由冲突配置模板。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sing-box-tailscale-wireguard-endpoint-native"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "sing-box v1.11 为什么要废弃旧的 wireguard outbound，改用顶层 endpoints 配置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在代理抽象模型中，outbound 只能作为单向流量出口，无法优雅地接收来自对等节点主动连入本地子网或本机端口的反向流量。而 WireGuard 与 Tailscale 本质上属于对称的双向三层虚拟网络接口。引入顶层 endpoints 后，同一个 tag 既能在 route.rules 里作为 outbound 转发内网或公网流量，也能作为 inbound 接收远端对等点主动发起的连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "直接在 sing-box 中内置 type: tailscale 端点与同时运行官方 tailscaled 客户端有何优势？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "同时在系统里运行官方 tailscaled 与 sing-box TUN 模式极易引发虚拟网卡优先级抢夺、DNS 100.100.100.100 被覆盖以及路由环路问题。使用 sing-box 原生基于 tsnet 的 tailscale endpoint 后，Tailscale 完全运行在 sing-box 的用户态网络栈内，不仅彻底消除了双 TUN 冲突，还能直接通过 detour 字段让控制面和 DERP 中继走代理节点出海。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 sing-box 原生 Tailscale 端点模式下正常解析 *.ts.net MagicDNS 域名？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sing-box 在 dns.servers 中配套提供了专用的 type: tailscale DNS 服务器类型（需在 endpoint 字段绑定对应的 tailscale endpoint tag）。在 dns.rules 中将域名后缀 .ts.net 路由到该 tailscale DNS 服务器，即可无需硬编码 100.100.100.100，在用户态直接向内嵌 tsnet 查询组网设备域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "旧版 wireguard outbound 迁移到新 endpoints 时有哪些字段发生了结构变化？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "主要变化有三处：第一，配置块从 outbounds 数组移至顶层 endpoints 数组；第二，原先顶层的 local_address 字段更名为 address；第三，服务端对端连接参数统一收拢到 peers 数组对象内（支持配置多个 peer、各自独立的 allowed_ips、endpoint 与 persistent_keepalive_interval），从而天然兼容多节点星型或网状组网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 sing-box WireGuard endpoint 中开启 system: true 需要满足什么前提？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "system: true 会让 sing-box 尝试在操作系统内核直接创建原生 WireGuard 接口（如 Linux 内核 wireguard 模块）以获得接近零拷贝的线速吞吐。这要求运行环境必须为支持原生 WireGuard 内核接口的 Linux 并且拥有 CAP_NET_ADMIN 权限，同时注意内核级接口与部分用户态 detour 链式套娃可能存在限制，普通容器或跨平台场景保留默认的 userspace gVisor 栈更稳妥。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "能否让 Tailscale endpoint 的流量走 VLESS Reality 代理出站，避免直连 DERP 卡顿？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以。在 endpoints 的 tailscale 对象中支持指定 detour 字段指向另一个代理 outbound（如 reality-out）。这样当本地网络直连 Tailscale 控制服务器或海外 DERP 中继节点严重丢包时，控制信令与 DERP 中继传输都能平滑穿过你的高速专线，同时注意避免把局域网直连或本机出口误套进死循环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果远端 WireGuard 节点主动访问我本地的局域网设备（192.168.1.x），route.rules 该怎么写？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "由于 endpoint 具备双向入出能力，只需在 route.rules 中添加一条入站匹配规则，将 inbound 字段设为 WireGuard endpoint 的 tag，将 ip_cidr 匹配为本地局域网段，然后将动作 action 设为 route 且 outbound 指向 direct，即可实现远端成员通过 sing-box 访问家里 NAS 或内网服务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "配置 Tailscale endpoint 的 state_directory 时需要注意什么安全与持久化问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "state_directory 指向保存 Tailscale 节点私钥和设备身份状态的目录（若未填则可能使用临时路径或内存态）。在生产环境或 Docker 容器部署中，务必将其挂载或指定到可读写且持久化的目录，否则每次重启 sing-box 都会在 Tailscale 控制台注册出一台全新的离线冗余设备并消耗 auth_key 配额。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 Tailscale endpoint 模式下同时向内网广播出口节点（Exit Node）或子网路由？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 sing-box 的 tailscale endpoint 配置中直接支持 advertise_exit_node: true 以及 advertise_routes 数组（例如填入 192.168.10.0/24）。设置并在 Tailscale 后台批准后，外部手机端即可把这台运行 sing-box 的家庭软路由或海外 VPS 当作全流量出口节点使用，而所有进出路由依然受 sing-box 分流规则统一管控。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果客户端仍使用 sing-box v1.10 或更早版本，写入 endpoints 配置会发生什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "v1.10 及更早版本的 sing-box 配置解析器并不认识顶层 endpoints 字段与新型 tailscale DNS 类型，启动时会直接报未知字段解析错误（unknown field endpoints）并拒绝启动。在升级配置前务必先运行 sing-box version 确认核心版本达到 v1.11.0 以上（建议 v1.12+ 搭配新路由 action 体系）。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">核心双向组网架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">sing-box 架构 · 60</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心特性：endpoints / WireGuard / Tailscale tsnet / MagicDNS</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        sing-box v1.11+ endpoints 双向端点架构解析：原生 WireGuard 与 Tailscale 组网重构指南
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        过去同时使用出海代理与 Tailscale / WireGuard 内网穿透时，双 TUN 虚拟网卡打架、MagicDNS 失效与路由环路堪称运维噩梦。sing-box v1.11+ 正式提出顶层 endpoints 概念，彻底把 WireGuard 与 Tailscale 重构为原生双向接口。本文拆解其背后的架构逻辑、新旧配置迁移对照与零冲突实战模板。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：从“单向出站补丁”升级为“双向 Mesh 对等端点”</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在早期的 <a href="tailscale-derp-overlay-coexist-proxy-routing.html" class="text-cyan-400 hover:underline">Tailscale 与代理核心共存方案</a> 中，用户不得不让操作系统同时跑着两个独立的 TUN 驱动：一边是代理软件抢默认路由，另一边是 <code>tailscaled</code> 试图接管 <code>100.64.0.0/10</code> 和 <code>100.100.100.100</code>。一旦代理内核接管了全部 UDP 流量，Tailscale 的直连打洞（STUN）和 DERP 中继就容易陷入死锁。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            自 sing-box v1.11 起，架构团队大刀阔斧地将旧版 <code>wireguard</code> outbound 标记为弃用，并引入与 <code>inbounds</code>、<code>outbounds</code> 并列的全新顶层数组 <strong>endpoints</strong>，原生收编 <code>wireguard</code> 与 <code>tailscale</code>（基于官方 <code>tsnet</code> 用户态协议栈），实现“单核统一路由、双向流量互通、MagicDNS 原生接管”。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 为什么 WireGuard 与 Tailscale 必须从 outbounds 剥离？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            传统代理协议（Trojan、VLESS、Shadowsocks）在客户端与服务端之间有严格的“发起方/接收方”主从边界：客户端永远只从 <code>inbounds</code> 吃进流量、从 <code>outbounds</code> 吐出流量。但 VPN/组网协议是<strong>完全对称的三层对等网络（Peer-to-Peer）</strong>：你既要从笔记本通过 WireGuard 访问远程服务器的数据库（出站方向），远程办公室的服务器也可能需要反过来通过同一个 WireGuard 接口访问你笔记本里的本地测试服务（入站方向）。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>旧版 v1.10 单向模型:
+  [Inbound TUN] --&gt; Router --&gt; [Outbound WireGuard] (仅支持单向主动拨出, 无法接收远端连入)
+
+新版 v1.11+ 双向 Endpoint 模型:
+  [Inbound TUN]   ---&gt; |                  | ---&gt; [Outbound Reality / Direct]
+                       |  sing-box Router |
+  [Endpoint WG/TS] &lt;--&gt;|  (统一规则引擎)   | &lt;--&gt; [DNS: MagicDNS / DoH3]
+     ^
+     |--- 既可作为 outbound 拨号至远端 100.x / 10.x 网段
+     |--- 也可作为 inbound 接收远端 Peer 访问本机或广播子网</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 新旧版配置体系迁移与双模式对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            升级至 sing-box v1.11+（尤其是 v1.12+ 全面启用新版路由动作与 DNS 规则后），原有 <code>wireguard</code> 配置不仅迁移到了顶层 <code>endpoints</code>，其多对等节点语法也变得更加规整：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">配置维度</th>
+                                        <th class="p-3 font-semibold">旧版 v1.10 outbound（已弃用）</th>
+                                        <th class="p-3 font-semibold">新版 v1.11+ endpoints（标准）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">顶层挂载位置</td>
+                                        <td class="p-3"><code>outbounds</code> 数组内</td>
+                                        <td class="p-3 text-emerald-300">独立顶层 <code>endpoints</code> 数组内</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">本地接口地址字段</td>
+                                        <td class="p-3"><code>local_address</code></td>
+                                        <td class="p-3 text-emerald-300">统一简化为 <code>address</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">多对端拓扑（Peers）</td>
+                                        <td class="p-3">早期仅支持单对端扁平字段，多对端支持受限</td>
+                                        <td class="p-3 text-emerald-300">规范化 <code>peers</code> 数组，每个 peer 独立定义公钥、端点 IP 与 <code>allowed_ips</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">入站反向路由能力</td>
+                                        <td class="p-3 text-rose-300">无入站概念，无法在规则里写 <code>inbound: [wg]</code></td>
+                                        <td class="p-3 text-emerald-300">双向兼容：<code>inbound</code> 与 <code>outbound</code> 均直接引用同一 <code>tag</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 原生 Tailscale Endpoint vs 系统独立 tailscaled 架构对照
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于既需要用 sing-box 科学上网/分流（如 <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">Linux 透明网关 TUN 部署</a>），又想用 Tailscale 远程回家的开发者而言，原生内嵌 <code>tsnet</code> 端点解决了过去最大的痛点：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">对比指标</th>
+                                        <th class="p-3 font-semibold">原生 Tailscale Endpoint（sing-box）</th>
+                                        <th class="p-3 font-semibold">外置官方 tailscaled + sing-box</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">TUN 虚拟网卡冲突</td>
+                                        <td class="p-3 text-emerald-300">零冲突（全部跑在 sing-box 内部虚拟协议栈）</td>
+                                        <td class="p-3 text-rose-300">高风险（需手工写策略路由排除 <code>tailscale0</code> 与防回环）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">DERP / 控制面走代理</td>
+                                        <td class="p-3 text-emerald-300">原生支持 <code>detour</code> 绑定海外高速节点</td>
+                                        <td class="p-3">难以精细剥离或需额外配置系统代理环境变量</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">MagicDNS（<code>*.ts.net</code>）</td>
+                                        <td class="p-3 text-emerald-300">内置专用 <code>type: tailscale</code> DNS 模块</td>
+                                        <td class="p-3">依赖 <code>100.100.100.100</code>，易被 Fake-IP 拦截</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">极限内网拷贝性能</td>
+                                        <td class="p-3">用户态 gVisor 栈，百兆至千兆级足够日常运维</td>
+                                        <td class="p-3 text-emerald-300">极高（支持内核零拷贝、Taildrop 传文件与 SSH 审计）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 生产级双向配置实战：Tailscale + MagicDNS 与 WireGuard
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            下面给出符合 sing-box v1.12+ 规范的完整片段，展示如何在一个配置中同时启用原生 <code>tailscale</code> 端点（含 MagicDNS 解析与内网双向互通）以及新版 <code>wireguard</code> 双向端点（可搭配 <a href="wireguard-vs-amneziawg-obfuscation-guide.html" class="text-cyan-400 hover:underline">WireGuard 与 AmneziaWG 抗干扰要点</a>）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. sing-box endpoints + Tailscale MagicDNS 双向集成配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "dns": {
+    "servers": [
+      {
+        "tag": "ts-dns",
+        "type": "tailscale",
+        "endpoint": "ts-ep",
+        "accept_default_resolvers": false
+      },
+      {
+        "tag": "remote-dns",
+        "type": "https",
+        "server": "1.1.1.1",
+        "detour": "proxy-out"
+      }
+    ],
+    "rules": [
+      { "domain_suffix": [".ts.net"], "server": "ts-dns" }
+    ]
+  },
+  "endpoints": [
+    {
+      "type": "tailscale",
+      "tag": "ts-ep",
+      "state_directory": "/var/lib/sing-box/tailscale",
+      "auth_key": "tskey-auth-xxxxxxxxxxxx",
+      "hostname": "homelab-gateway",
+      "advertise_routes": ["192.168.10.0/24"],
+      "advertise_exit_node": true,
+      "detour": "direct-out"
+    },
+    {
+      "type": "wireguard",
+      "tag": "wg-ep",
+      "listen_port": 51820,
+      "address": ["10.66.0.1/24"],
+      "private_key": "YOUR_WG_PRIVATE_KEY",
+      "mtu": 1400,
+      "peers": [
+        {
+          "address": "peer.example.com",
+          "port": 51820,
+          "public_key": "PEER_PUBLIC_KEY",
+          "allowed_ips": ["10.66.0.0/24", "192.168.50.0/24"],
+          "persistent_keepalive_interval": 25
+        }
+      ]
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">2. route.rules 双向出入站路由规则示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>"route": {
+  "rules": [
+    { "action": "sniff" },
+    { "protocol": "dns", "action": "hijack-dns" },
+    {
+      "ip_cidr": ["100.64.0.0/10"],
+      "outbound": "ts-ep"
+    },
+    {
+      "ip_cidr": ["10.66.0.0/24", "192.168.50.0/24"],
+      "outbound": "wg-ep"
+    },
+    {
+      "inbound": ["ts-ep", "wg-ep"],
+      "ip_cidr": ["192.168.10.0/24"],
+      "outbound": "direct-out"
+    },
+    {
+      "inbound": ["ts-ep"],
+      "outbound": "proxy-out"
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            留意上面最后两条路由规则的精妙之处：来自远程手机 Tailscale（<code>inbound: ["ts-ep"]</code>）的流量，如果是访问家里内网 NAS（<code>192.168.10.0/24</code>），就直连放行；如果是把家里软路由当作 Exit Node 访问海外网页，则直接经由 <code>proxy-out</code>（VLESS Reality / Hy2）加密出海，一次组网同时搞定内网穿透与异地安全上网！
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程避坑：detour 环路、MTU 与状态目录持久化
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在生产环境部署 <code>endpoints</code> 时，最容易出现的故障集中在这三点：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>警惕 WireGuard 套 Proxy 的 MTU 碎片黑洞：</strong>如果你给 <code>wireguard</code> endpoint 配置了 <code>detour</code> 经由另一层代理出站，外层代理封包头加上 WireGuard 固定开销会进一步压缩有效负载空间。务必把 WireGuard 的 <code>mtu</code> 从默认 1420 下调至 <code>1280</code>–<code>1360</code>，避免大包卡死或 TLS 握手停滞（详参 <a href="mtu-mss-clamping-pppoe-double-tunnel-fix.html" class="text-cyan-400 hover:underline">双层隧道 MTU 调优指南</a>）。</li>
+                            <li><strong><code>state_directory</code> 权限与持久化：</strong>Docker 或 systemd 服务下运行 <code>tailscale</code> endpoint 时，必须确保 <code>state_directory</code> 所在宿主机目录存在且对运行用户可写。如果把状态存放在每次重启销毁的临时目录，每次重启都会消耗一次性 <code>auth_key</code> 并不断在控制台产生僵尸设备。</li>
+                            <li><strong>防止 <code>detour</code> 指向包含自己的路由环路：</strong>若 <code>tailscale</code> endpoint 设置了 <code>detour: "proxy-out"</code>，而 <code>proxy-out</code> 的服务器域名解析却依赖了 Tailscale 或错误的本地循环路由，会导致启动卡死。请保证代理节点域名使用直连独立 DNS 解析（参考 <a href="dns-over-quic-dot-doh-doq-h3-latency-guide.html" class="text-cyan-400 hover:underline">加密 DNS 与防环路引导解析</a>）。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 sing-box endpoints 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：sing-box v1.11 为什么要废弃旧的 wireguard outbound，改用顶层 endpoints 配置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在代理抽象模型中，outbound 只能作为单向流量出口，无法优雅地接收来自对等节点主动连入本地子网或本机端口的反向流量。而 WireGuard 与 Tailscale 本质上属于对称的双向三层虚拟网络接口。引入顶层 endpoints 后，同一个 tag 既能在 route.rules 里作为 outbound 转发内网或公网流量，也能作为 inbound 接收远端对等点主动发起的连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：直接在 sing-box 中内置 type: tailscale 端点与同时运行官方 tailscaled 客户端有何优势？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">同时在系统里运行官方 tailscaled 与 sing-box TUN 模式极易引发虚拟网卡优先级抢夺、DNS 100.100.100.100 被覆盖以及路由环路问题。使用 sing-box 原生基于 tsnet 的 tailscale endpoint 后，Tailscale 完全运行在 sing-box 的用户态网络栈内，不仅彻底消除了双 TUN 冲突，还能直接通过 detour 字段让控制面和 DERP 中继走代理节点出海。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如何在 sing-box 原生 Tailscale 端点模式下正常解析 *.ts.net MagicDNS 域名？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">sing-box 在 dns.servers 中配套提供了专用的 type: tailscale DNS 服务器类型（需在 endpoint 字段绑定对应的 tailscale endpoint tag）。在 dns.rules 中将域名后缀 .ts.net 路由到该 tailscale DNS 服务器，即可无需硬编码 100.100.100.100，在用户态直接向内嵌 tsnet 查询组网设备域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：旧版 wireguard outbound 迁移到新 endpoints 时有哪些字段发生了结构变化？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">主要变化有三处：第一，配置块从 outbounds 数组移至顶层 endpoints 数组；第二，原先顶层的 local_address 字段更名为 address；第三，服务端对端连接参数统一收拢到 peers 数组对象内（支持配置多个 peer、各自独立的 allowed_ips、endpoint 与 persistent_keepalive_interval），从而天然兼容多节点星型或网状组网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 sing-box WireGuard endpoint 中开启 system: true 需要满足什么前提？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">system: true 会让 sing-box 尝试在操作系统内核直接创建原生 WireGuard 接口（如 Linux 内核 wireguard 模块）以获得接近零拷贝的线速吞吐。这要求运行环境必须为支持原生 WireGuard 内核接口的 Linux 并且拥有 CAP_NET_ADMIN 权限，同时注意内核级接口与部分用户态 detour 链式套娃可能存在限制，普通容器或跨平台场景保留默认的 userspace gVisor 栈更稳妥。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：能否让 Tailscale endpoint 的流量走 VLESS Reality 代理出站，避免直连 DERP 卡顿？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以。在 endpoints 的 tailscale 对象中支持指定 detour 字段指向另一个代理 outbound（如 reality-out）。这样当本地网络直连 Tailscale 控制服务器或海外 DERP 中继节点严重丢包时，控制信令与 DERP 中继传输都能平滑穿过你的高速专线，同时注意避免把局域网直连或本机出口误套进死循环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如果远端 WireGuard 节点主动访问我本地的局域网设备（192.168.1.x），route.rules 该怎么写？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">由于 endpoint 具备双向入出能力，只需在 route.rules 中添加一条入站匹配规则，将 inbound 字段设为 WireGuard endpoint 的 tag，将 ip_cidr 匹配为本地局域网段，然后将动作 action 设为 route 且 outbound 指向 direct，即可实现远端成员通过 sing-box 访问家里 NAS 或内网服务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：配置 Tailscale endpoint 的 state_directory 时需要注意什么安全与持久化问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">state_directory 指向保存 Tailscale 节点私钥和设备身份状态的目录（若未填则可能使用临时路径或内存态）。在生产环境或 Docker 容器部署中，务必将其挂载或指定到可读写且持久化的目录，否则每次重启 sing-box 都会在 Tailscale 控制台注册出一台全新的离线冗余设备并消耗 auth_key 配额。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如何在 Tailscale endpoint 模式下同时向内网广播出口节点（Exit Node）或子网路由？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 sing-box 的 tailscale endpoint 配置中直接支持 advertise_exit_node: true 以及 advertise_routes 数组（例如填入 192.168.10.0/24）。设置并在 Tailscale 后台批准后，外部手机端即可把这台运行 sing-box 的家庭软路由或海外 VPS 当作全流量出口节点使用，而所有进出路由依然受 sing-box 分流规则统一管控。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如果客户端仍使用 sing-box v1.10 或更早版本，写入 endpoints 配置会发生什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">v1.10 及更早版本的 sing-box 配置解析器并不认识顶层 endpoints 字段与新型 tailscale DNS 类型，启动时会直接报未知字段解析错误（unknown field endpoints）并拒绝启动。在升级配置前务必先运行 sing-box version 确认核心版本达到 v1.11.0 以上（建议 v1.12+ 搭配新路由 action 体系）。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="tailscale-derp-overlay-coexist-proxy-routing.html" class="text-cyan-400 hover:underline">Tailscale 与代理核心共存路由避坑 &rarr;</a>
+                            <a href="wireguard-vs-amneziawg-obfuscation-guide.html" class="text-cyan-400 hover:underline">WireGuard 与 AmneziaWG 混淆机制对比 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">sing-box Linux 网关与 TUN 双栈实战 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海工具链稳定性排查手册 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Surge Mac/iOS 网络调试架构深度剖析：VIF 增强模式、Module 覆写生命周期、Subnet 规则与 Header 重写 - 航线引航</title>
+    <meta name="description" content="系统解析 Surge for Mac 与 iOS 的 VIF (Virtual Interface) 增强接管机制、Surge Ponte 跨网互联、Module (.sgmodule) 模块覆盖与参数传递生命周期、SUBNET 网络环境感知分流以及 MITM HTTP Header 重写实战。">
+    <meta name="keywords" content="Surge VIF 增强模式,Surge Module 生命周期,Surge Subnet 规则,Surge MITM Header 重写,Surge Mac iOS,iOS 网络调试">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/surge-macos-ios-module-mitm-vif-architecture">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Surge Mac/iOS 网络调试架构深度剖析：VIF 增强模式、Module 覆写生命周期、Subnet 规则与 Header 重写 - 航线引航">
+    <meta property="og:description" content="深入解读 Surge 的 VIF 虚拟网卡接管、Module 合并生命周期、SUBNET 与 SSID 场景路由以及 MITM 证书信任边界。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/surge-macos-ios-module-mitm-vif-architecture">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Surge Mac/iOS 网络调试架构深度剖析：VIF 增强模式、Module 覆写生命周期、Subnet 规则与 Header 重写",
+      "description": "系统解析 Surge for Mac 与 iOS 的 VIF (Virtual Interface) 增强接管机制、Surge Ponte 跨网互联、Module (.sgmodule) 模块覆盖与参数传递生命周期、SUBNET 网络环境感知分流以及 MITM HTTP Header 重写实战。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/surge-macos-ios-module-mitm-vif-architecture"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Surge Mac 的“系统代理”和“增强模式（VIF）”在原理上有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "系统代理仅修改 macOS 网络设置中的 HTTP/SOCKS 端口，只对尊重系统设置的浏览器和常规桌面软件有效；而增强模式（Enhanced Mode）利用特权 Helper 创建虚拟网卡 VIF 并启用内置虚拟 DNS（198.18.0.0/16），能够在三层 IP 层面直接接管终端命令行工具、Docker、虚拟机及不遵循系统代理的所有软件流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge Module（.sgmodule）与普通主配置文件是什么关系？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Module 相当于可插拔的配置补丁，独立于主订阅配置文件保存。Surge 在加载最终运行时配置时，会按顺序把所有已启用的 Module 中的 Rule、Host、URL Rewrite、Header Rewrite、MITM hostname 与 Script 段落叠加融合到主配置中，因此订阅更新时不会覆盖用户的个性化模块。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 Surge 中避免多模块覆盖同一字段或规则顺序错乱？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Module 在配置合并时默认将新插入的 Rule 置于主配置 Rule 顶部之前，多个已启用模块之间则按照模块管理列表的启用/排列顺序叠加。关键全局配置如 skip-proxy 或 always-real-ip 建议使用增量追加语法 %APPEND% 而不是直接覆写，否则后加载的模块会抹掉主配置中原本的排除列表。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge 的 SUBNET 规则在公司、家里和手机热点之间切换时能做什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "SUBNET 规则能够精确识别当前 Wi-Fi SSID、BSSID、路由器 MAC 或所处子网网关条件。例如在公司 Wi-Fi 下自动匹配内部 OA、GitLab 域名直连，或者在接入家庭子网时关闭特定节点的绕行而直接访问 NAS，甚至配合 Subnet 表达式自动切换不同的出站策略。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 Surge MITM（中间人解密）时，为什么不能在 hostname 里盲目写通配符星号？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "第一，对银行、支付、iCloud 等启用了 SSL Pinning（证书固定）的应用执行 MITM 解密，会直接导致应用校验内置公钥失败而断网；第二，对大流量视频 CDN 域名执行中间人拆包与重新加签会显著拉高 CPU 耗电与延迟。MITM hostname 应严格遵循最小化原则，仅填写需要重写的具体 API 域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge 的 Header Rewrite 和 URL Rewrite 有什么适用分工？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "URL Rewrite 工作在请求 URL 层，常用于 302/307 重定向跳转（如强制将旧域名跳转至新版）或直接 reject 屏蔽广告接口；Header Rewrite 则专门针对 HTTP 请求头和响应头字段进行精准增删改（如删除特定隐私追踪标头、修改 User-Agent 伪装客户端版本或重写跨域 CORS 头），不触发外部脚本引擎，性能开销极低。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Surge Mac 上开启 VIF 增强模式后，局域网设备怎么把 Mac 当作网关使用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "只要在 Surge Mac 中打开增强模式与允许网关（Gateway Mode），同一局域网下的手机、电视或游戏机将默认网关和 DNS 手动设为该 Mac 的局域网 IP 后，即可通过 Mac 的虚拟网卡完成全局分流与规则接管，且无需在路由器上刷固件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 端安装 Surge MITM 根证书后，为什么必须在“证书信任设置”里手动打开开关？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是苹果自 iOS 10.3 起强制的安全隔离规范：用户通过描述文件安装自签 CA 根证书后，系统仅将其归类为“已安装但未受完全信任”。必须前往系统设置中的通用、关于本机、证书信任设置界面，手动启用该 CA 证书的完全信任开关，Safari 和各 App 才会认可 Surge 签发的动态服务器证书。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge 的 198.18.0.0/16 虚拟 IP 机制和 Clash 的 FakeIP 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "两者原理同源，都是利用 RFC 2544 基准测试保留网段在本地 DNS 阶段分配虚拟映射 IP，避免阻塞等待远端 DNS 解析完成再做域名路由判断。Surge 在 VIF 增强模式下配合 always-real-ip 参数，可以精细控制哪些局域网服务或 STUN/游戏域名必须下发真实 IP 而非虚拟地址。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge 订阅更新和脚本调试时，如何防止自身发起的请求引发回环或死锁？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Surge 的 Script（http-request / event）内使用 $httpClient 发起异步网络请求时，请求默认会直接匹配当前的分流规则。如果脚本监听的范围与它自己发出的请求 URL 恰好重合，就可能反复触发脚本自身。编写脚本时应当避开把同一宿主接口同时作为监听与探测目标，或者在 URL 正则上做明确区分。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">Apple 生态与网络调试</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Apple 架构深解 · 65</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Surge VIF / .sgmodule / SUBNET / MITM</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Surge Mac/iOS 网络调试架构深度剖析：VIF 增强模式、Module 覆写生命周期、Subnet 规则与 Header 重写
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        Surge 从来不仅是一个代理客户端，更是一套覆盖 Mac、iOS 与 tvOS 的全栈式 HTTP/HTTPS 抓包与网络规则工程工具。本文聚焦于其高阶架构支柱：VIF 增强虚拟网卡、Module 模块化合并周期、SUBNET 环境感知与零脚本开销的 Header 重写体系。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">工程定位：为什么开发与安全研究者偏爱 Surge？</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            与仅做节点转发的常规软件不同，Surge 将底层 <code>utun</code> 三层包重组、TLS MITM 证书动态签发、请求详情可视化时间轴以及“主配置 + Module”非侵入式扩展融为一体。即使机场托管配置每周覆盖更新，个人沉淀的网络安全策略、广告过滤、API 重写与内网穿透配置也能保持持久独立。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Surge VIF（Virtual Interface）增强模式与双路径接管
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 macOS 平台上，仅开启“设为系统代理（System Proxy）”只能覆盖遵循 macOS <code>scutil --proxy</code> 配置的 Safari、Chrome 与部分原生 App；像终端里的 <code>curl</code>、<code>git</code>、Go 工具链、Python 脚本以及 Docker Desktop 等完全无视系统代理。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">流量入口层级</th>
+                                        <th class="p-3 font-semibold">系统代理模式（HTTP/SOCKS5）</th>
+                                        <th class="p-3 font-semibold">VIF 增强模式（Virtual Interface）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">工作协议栈层</td>
+                                        <td class="p-3">七层/五层本地监听端口（默认 6152/6153）</td>
+                                        <td class="p-3">三层 IP 虚拟网卡（<code>utunX</code>）+ 内置 DNS（<code>198.18.0.2</code>）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">命令行与 UDP 支持</td>
+                                        <td class="p-3">终端 CLI 需手动 export 环境变量；HTTP 代理无法直接接管裸 UDP</td>
+                                        <td class="p-3">全盘透明接管 ICMP/UDP/TCP；支持将 Mac 直接设为局域网 Gateway</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">排除机制关键词</td>
+                                        <td class="p-3"><code>skip-proxy</code>（下发给系统绕过名单）</td>
+                                        <td class="p-3"><code>tun-excluded-routes</code>（三层 CIDR 排除）+ <code>always-real-ip</code>（跳过虚拟 IP）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            启用 VIF 增强模式后，Surge 会向系统 DNS 注入 <code>198.18.0.2</code> 并下发 <code>198.18.0.0/16</code> 假 IP。若遇到企业 VPN（如 Cisco AnyConnect、Tailscale）或国内网银控件因收到保留地址而拒绝握手，必须在 <code>[General]</code> 中将该域名加入 <code>always-real-ip</code>，或将对应网段填入 <code>tun-excluded-routes</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 Module（.sgmodule）生命周期与增量合并语法 <code>%APPEND%</code>
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多新手直接去修改托管配置，导致每次机场刷新订阅时，自己手写的自定义规则、去广告与重写配置全部被洗白。Surge 通过 <strong>Module（模块）生命周期</strong>彻底解决了配置解耦：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>加载与参数渲染阶段：</strong>读取主配置文件后，按模块列表顺序解析启用的 <code>.sgmodule</code>，并将 <code>#!arguments=key:val</code> 中的用户参数替换进 <code>{{{key}}}</code> 占位符。</li>
+                            <li><strong>规则前插与参数增量合并：</strong>模块中的 <code>[Rule]</code> 默认会<strong>插入到主配置规则的最前端</strong>（保证模块优先级高于机场兜底规则）；而在 <code>[General]</code> 与 <code>[MITM]</code> 中，则必须使用 <code>%APPEND%</code> 或 <code>%INSERT%</code> 指令防止覆盖主配置原本的字段。</li>
+                        </ol>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">生产级 Surge Module（.sgmodule）编写规范示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>#!name=开发环境与私有规则补丁
+#!desc=演示 %APPEND% 增量合并、Header 重写与防破坏覆盖
+#!arguments=corp_dns:10.0.0.53
+#!arguments-desc=corp_dns: 企业内部私有 DNS 服务器地址
+
+[General]
+# 使用 %APPEND% 追加而非清空主配置原本的 always-real-ip 与 skip-proxy
+always-real-ip = %APPEND% *.corp.internal, *.local
+dns-server = %APPEND% {{{corp_dns}}}
+
+[Rule]
+DOMAIN-SUFFIX,corp.internal,DIRECT
+DOMAIN-SUFFIX,anthropic.com,AI_Group
+
+[Header Rewrite]
+http-request ^https://api\.example\.org/ header-replace User-Agent "AirRoute-Client/2.0"
+http-response ^https://dev\.example\.org/ header-add Access-Control-Allow-Origin "*"
+
+[MITM]
+hostname = %APPEND% api.example.org, dev.example.org</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 SUBNET 环境感知路由与跨网络策略自动切换
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 MacBook 或 iPhone 携带移动的场景下，同一台设备每天要穿梭于“家庭 Wi-Fi”、“公司有线网”、“5G 蜂窝网”与“酒店公共 Wi-Fi”。Surge 原生的 <code>SUBNET</code> 规则与策略组联动能力，可以根据网络指纹实时变更路由行为，无需人工切来切去。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[SSID Setting]
+"Company-5G" suspend=true
+
+[Rule]
+# 当处于公司 Wi-Fi 或特定网段时，访问内网 IP 段与特定域名强制直连
+AND,((SUBNET,SSID:Company-WiFi),(IP-CIDR,10.20.0.0/16,no-resolve)),DIRECT
+# 处于蜂窝网络且使用特定节点组
+SUBNET,TYPE:CELLULAR,Cellular_Low_Latency_Policy
+# 处于家庭路由器 MAC 环境下直连家庭 NAS
+AND,((SUBNET,ROUTER:192.168.50.1),(DOMAIN-SUFFIX,nas.home)),DIRECT</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            更进一步，利用 <code>[Host]</code> 段配合 <code>SUBNET</code> 或 Surge Mac 的 <strong>Subnet 策略组</strong>，甚至可以实现“回家连上家庭 Wi-Fi 时自动直连内网服务、出门连上 5G 后自动切换为通过 Surge Ponte 或 WireGuard 回连家里内网”，无缝衔接内外网访问。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 MITM 证书边界、Header Rewrite 与无脚本重写优势
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于请求修改与协议调试需求，Surge 提供了两种截然不同性能等级的拦截手段：原生声明式的 <code>[URL Rewrite]</code> / <code>[Header Rewrite]</code>，以及可编程的 JavaScriptCore 引擎 <code>[Script]</code>。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">重写手段</th>
+                                        <th class="p-3 font-semibold">执行开销与并发模型</th>
+                                        <th class="p-3 font-semibold">典型工程用途</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>[Header Rewrite]</code></td>
+                                        <td class="p-3">原生 Swift/C 引擎正则替换，零 JS 虚拟机初始化开销</td>
+                                        <td class="p-3">增删请求/响应头（如移除 <code>If-None-Match</code>、改 UA、加认证 Token）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>[URL Rewrite]</code></td>
+                                        <td class="p-3">请求入口快速正则匹配，支持 302/307/header/reject</td>
+                                        <td class="p-3">重定向旧域名、直接拦截广告 URL 归零返回、剥离追踪 Query 参数</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>[Script]</code> (JS 引擎)</td>
+                                        <td class="p-3">需将完整 Body 读入内存交由 JSC 执行，耗内存与电量较高</td>
+                                        <td class="p-3">修改 JSON 响应体内容、计算动态签名、跨接口请求聚合</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-xs sm:text-sm text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-xl p-4">
+                            <strong>安全红线：</strong>启用 MITM 解密时，切勿将 <code>*</code> 写入 <code>hostname</code>，且对于启用了 SSL Pinning 的银行、通讯或云盘软件可使用 <code>-hostname</code> 语法将其明确排除出解密名单。同时在公司电脑或公共设备上绝不要导出带私钥的 CA 证书文件。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程调试工作流：事件视图追踪与 iOS/Mac 无线联动抓包
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当发现某个接口卡顿或分流逻辑不如预期时，Surge 的“请求记录（Request）”与“规则评估详情（Rule Evaluation）”是比猜测更高效的排查工具：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>排查规则命中与 DNS 耗时：</strong>点开单条请求的时间线面板，可直接观察 DNS 解析耗时、TCP 握手耗时、TLS 握手耗时以及最终命中的第几行规则（含 <code>.sgmodule</code> 来源标注）。</li>
+                            <li><strong>Mac 远程调试 iPhone：</strong>开启 iOS 端 Surge 的远程控制器权限后，可在 Surge Mac 菜单栏一键切换查看 iPhone 实时的请求瀑布流与响应 JSON，无需把 iPhone 拿在手里看小屏幕。</li>
+                            <li><strong>利用 <code>-</code> 排除特定主机解决 HTTP/2 降级：</strong>若某些支持 MITM 的 API 因 HTTP/2 多路复用帧异常导致偶发断链，可在对应 <code>[MITM]</code> 参数中关闭 <code>h2 = false</code> 验证是否是 HTTP/2 兼容问题。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Surge 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Surge Mac 的“系统代理”和“增强模式（VIF）”在原理上有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">系统代理仅修改 macOS 网络设置中的 HTTP/SOCKS 端口，只对尊重系统设置的浏览器和常规桌面软件有效；而增强模式（Enhanced Mode）利用特权 Helper 创建虚拟网卡 VIF 并启用内置虚拟 DNS（198.18.0.0/16），能够在三层 IP 层面直接接管终端命令行工具、Docker、虚拟机及不遵循系统代理的所有软件流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Surge Module（.sgmodule）与普通主配置文件是什么关系？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Module 相当于可插拔的配置补丁，独立于主订阅配置文件保存。Surge 在加载最终运行时配置时，会按顺序把所有已启用的 Module 中的 Rule、Host、URL Rewrite、Header Rewrite、MITM hostname 与 Script 段落叠加融合到主配置中，因此订阅更新时不会覆盖用户的个性化模块。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如何在 Surge 中避免多模块覆盖同一字段或规则顺序错乱？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Module 在配置合并时默认将新插入的 Rule 置于主配置 Rule 顶部之前，多个已启用模块之间则按照模块管理列表的启用/排列顺序叠加。关键全局配置如 skip-proxy 或 always-real-ip 建议使用增量追加语法 %APPEND% 而不是直接覆写，否则后加载的模块会抹掉主配置中原本的排除列表。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Surge 的 SUBNET 规则在公司、家里和手机热点之间切换时能做什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">SUBNET 规则能够精确识别当前 Wi-Fi SSID、BSSID、路由器 MAC 或所处子网网关条件。例如在公司 Wi-Fi 下自动匹配内部 OA、GitLab 域名直连，或者在接入家庭子网时关闭特定节点的绕行而直接访问 NAS，甚至配合 Subnet 表达式自动切换不同的出站策略。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：开启 Surge MITM（中间人解密）时，为什么不能在 hostname 里盲目写通配符星号？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">第一，对银行、支付、iCloud 等启用了 SSL Pinning（证书固定）的应用执行 MITM 解密，会直接导致应用校验内置公钥失败而断网；第二，对大流量视频 CDN 域名执行中间人拆包与重新加签会显著拉高 CPU 耗电与延迟。MITM hostname 应严格遵循最小化原则，仅填写需要重写的具体 API 域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：Surge 的 Header Rewrite 和 URL Rewrite 有什么适用分工？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">URL Rewrite 工作在请求 URL 层，常用于 302/307 重定向跳转（如强制将旧域名跳转至新版）或直接 reject 屏蔽广告接口；Header Rewrite 则专门针对 HTTP 请求头和响应头字段进行精准增删改（如删除特定隐私追踪标头、修改 User-Agent 伪装客户端版本或重写跨域 CORS 头），不触发外部脚本引擎，性能开销极低。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在 Surge Mac 上开启 VIF 增强模式后，局域网设备怎么把 Mac 当作网关使用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">只要在 Surge Mac 中打开增强模式与允许网关（Gateway Mode），同一局域网下的手机、电视或游戏机将默认网关和 DNS 手动设为该 Mac 的局域网 IP 后，即可通过 Mac 的虚拟网卡完成全局分流与规则接管，且无需在路由器上刷固件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：iOS 端安装 Surge MITM 根证书后，为什么必须在“证书信任设置”里手动打开开关？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是苹果自 iOS 10.3 起强制的安全隔离规范：用户通过描述文件安装自签 CA 根证书后，系统仅将其归类为“已安装但未受完全信任”。必须前往系统设置中的通用、关于本机、证书信任设置界面，手动启用该 CA 证书的完全信任开关，Safari 和各 App 才会认可 Surge 签发的动态服务器证书。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Surge 的 198.18.0.0/16 虚拟 IP 机制和 Clash 的 FakeIP 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">两者原理同源，都是利用 RFC 2544 基准测试保留网段在本地 DNS 阶段分配虚拟映射 IP，避免阻塞等待远端 DNS 解析完成再做域名路由判断。Surge 在 VIF 增强模式下配合 always-real-ip 参数，可以精细控制哪些局域网服务或 STUN/游戏域名必须下发真实 IP 而非虚拟地址。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：Surge 订阅更新和脚本调试时，如何防止自身发起的请求引发回环或死锁？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Surge 的 Script（http-request / event）内使用 $httpClient 发起异步网络请求时，请求默认会直接匹配当前的分流规则。如果脚本监听的范围与它自己发出的请求 URL 恰好重合，就可能反复触发脚本自身。编写脚本时应当避开把同一宿主接口同时作为监听与探测目标，或者在 URL 正则上做明确区分。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="loon-ios-plugin-script-mitm-bypass-rules.html" class="text-cyan-400 hover:underline">iOS Loon Plugin、脚本防死循环与本地 DNS 覆写 &rarr;</a>
+                            <a href="quantumult-x-rewrite-mitm-scripting-guide.html" class="text-cyan-400 hover:underline">Quantumult X 重写与 MITM 脚本深解 &rarr;</a>
+                            <a href="stash-ios-macos-rule-provider-tun-guide.html" class="text-cyan-400 hover:underline">Stash (iOS/macOS) Rule-Provider 与 TUN 指南 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

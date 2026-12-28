@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>本地代理端口机制解析：SOCKS5（RFC 1928）、HTTP CONNECT、mixed 首字节嗅探与 socks5h 差异 - 航线引航</title>
+    <meta name="description" content="深入拆解代理客户端本地监听端口底层协议：SOCKS5（RFC 1928）握手与 UDP ASSOCIATE、HTTP CONNECT（RFC 9110）隧道原理、mixed-port 首字节协议嗅探状态机，以及 socks5 与 socks5h 的 DNS 防泄露本质差异。">
+    <meta name="keywords" content="SOCKS5 RFC 1928,HTTP CONNECT RFC 9110,mixed-port 原理,socks5 vs socks5h,UDP ASSOCIATE,本地代理端口">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/socks5-http-connect-local-mixed-port-internals">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="本地代理端口机制解析：SOCKS5（RFC 1928）、HTTP CONNECT、mixed 首字节嗅探与 socks5h 差异 - 航线引航">
+    <meta property="og:description" content="图解本地混合端口 mixed-port 如何靠 Peek 首字节自动区分 SOCKS5 与 HTTP CONNECT，并详解终端开发中 socks5 与 socks5h 的 DNS 泄露隐患。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/socks5-http-connect-local-mixed-port-internals">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "本地代理端口机制解析：SOCKS5（RFC 1928）、HTTP CONNECT、mixed 首字节嗅探与 socks5h 差异",
+      "description": "深入拆解代理客户端本地监听端口底层协议：SOCKS5（RFC 1928）握手与 UDP ASSOCIATE、HTTP CONNECT（RFC 9110）隧道原理、mixed-port 首字节协议嗅探状态机，以及 socks5 与 socks5h 的 DNS 防泄露本质差异。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/socks5-http-connect-local-mixed-port-internals"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Mihomo 和 sing-box 的 mixed-port 是如何同时接收 SOCKS5 与 HTTP 请求的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当客户端连接本地 mixed 监听端口时，代理核心在读取 TCP 缓冲区的第一个字节时并不会将其消费掉，而是执行 Peek 预读操作。如果首字节是 0x05 或 0x04，说明发起方使用的是 SOCKS5 或 SOCKS4 协议，核心立刻将句柄移交 SOCKS 状态机；如果首字节是可打印 ASCII 字母（如 C 代表 CONNECT 或 G 代表 GET），则移交 HTTP 代理处理模块。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "curl、git 等命令行工具里的 socks5:// 和 socks5h:// 究竟有什么致命区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "区别在于域名解析发生在本地还是代理端。使用 socks5:// 时，应用进程会先调用操作系统本地 DNS（如运营商 53 端口）解析域名拿到 IP，然后只把目标 IP（SOCKS5 地址类型 0x01 或 0x04）发给代理，极易引发本地 DNS 污染与域名泄密；而 socks5h://（h 表示 hostname）会把原始域名字符串（地址类型 0x03）直接发给代理核心，由代理内部规则决定本地或远程解析。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 HTTP 代理和 HTTPS CONNECT 代理都无法转发游戏或 DNS 的 UDP 流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据 RFC 9110 规范，HTTP 代理及 CONNECT 方法仅定义在可靠的面向连接字节流（TCP）之上，用来建立一条通往目标主机端口的双向 TCP 管道，规范本身没有像 SOCKS5 那样设计 UDP ASSOCIATE 命令与动态 UDP 中继绑定帧。因此凡是需要转发原生 UDP 的软件必须配置 SOCKS5 端口或改用 TUN 虚拟网卡模式。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "SOCKS5 的 UDP ASSOCIATE（CMD 0x03）是如何完成本地 UDP 中继的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "客户端先通过 TCP 连上本地 SOCKS5 端口发送 0x03 指令，代理核心会在本机随机或固定分配一个 UDP 监听端口（BND.ADDR 与 BND.PORT）并在 TCP 应答中返回给客户端。随后客户端向该本地 UDP 端口发送带有 SOCKS5 UDP 封装头（包含保留字、分片标记、目标地址类型与端口）的数据报，原始 TCP 控制连接一旦断开，对应的 UDP 中继会话也随之关闭。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "通过 HTTP CONNECT 代理访问 HTTPS 网站时，本地代理软件能看到我的密码和网页正文吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不能。当浏览器使用 HTTP CONNECT 连接 HTTPS 网站时，发送给本地代理的仅仅是明文的 CONNECT target.com:443 HTTP/1.1 请求头，代理返回 200 Connection Established 后就变成纯透明字节转发器。浏览器与目标网站之间的 TLS 1.3 加密握手与全部 HTTPS 载荷在管道内端到端加密，只要未手动安装 MITM 根证书，代理软件无法解密内容。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么有些老旧软件配置了本地代理端口，访问目标却提示代理拒绝或 407 错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通常有两个原因：第一是你在本地监听入站上开启了用户名密码鉴权（authentication），而目标命令行工具未传入凭据；第二是部分工具（如老版本 Java 或某些 Python 库）不支持在环境变量中识别混合端口或需要单独指定 HTTPS_PROXY，甚至错误地用纯 HTTP GET 请求去连接只监听纯 SOCKS5 的端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么本地局域网其他手机或电脑连不上我电脑开启的 127.0.0.1:7890 mixed 端口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "127.0.0.1 是本机回环地址，内核网络栈只接收源自同一台主机内部进程的访问请求。若要允许局域网同一 Wi-Fi 下的手机、平板或电视接入代理，必须在核心配置中开启 allow-lan: true（或把 listen 字段从 127.0.0.1 改为 0.0.0.0 或 ::），同时确保宿主机系统防火墙放行对应 TCP 和 UDP 端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果电脑已经全局开启了 TUN 虚拟网卡模式，还有必要同时保留 mixed 本地监听端口吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "非常有必要。在 TUN 模式下虽然大多数软件流量会被接管，但某些开发容器（Docker）、WSL2 子系统、SSH 客户端或需要指定特定节点端口的高并发命令行脚本，通过显式环境变量 ALL_PROXY 为 socks5h://127.0.0.1:7890 走本地端口往往比经过 TUN 三层虚拟网卡再做协议栈重建（gVisor）拥有更高的吞吐上限与更低的延迟。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在局域网开放 allow-lan 的 mixed 端口存在哪些安全风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果在公司公共内网或校园网里无密码监听 0.0.0.0:7890，同网段内任意主机都能扫描到该端口并白嫖你的代理流量甚至借由你的 IP 访问内网资源。若必须面向非可信局域网开放端口，务必配置强密码 authentication 认证（注意明文 SOCKS5/HTTP 本地凭据不防同网段嗅探），或使用系统防火墙按源 IP 白名单放行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "当把本地端口设置为系统代理时，为什么部分桌面游戏、终端或系统更新依然走直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "操作系统层面的“系统代理”（Windows WinINET 或 macOS System Proxy）只是一个供应用主动读取的建议注册表参数，并非强制内核路由。浏览器会乖乖读取并遵循它，但大量原生游戏、Go/Rust CLI 工具、Docker 守护进程和系统服务根本不读取系统代理设置，此时必须通过环境变量或开启 TUN 透明接管。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">本地代理入站协议</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">入站底座机制 · 59</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 1928 / RFC 9110 / Mixed Sniffing / socks5h</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        本地代理端口机制解析：SOCKS5（RFC 1928）、HTTP CONNECT、mixed 首字节嗅探与 socks5h 差异
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        无论外网出站协议如何从 Shadowsocks 演进到 VLESS Reality 或 Hysteria 2，用户本机浏览器、终端与 IDE 绝大多数时候接入的仍是那个静静监听在 7890 或 10808 的本地端口。本文深入协议字节层面，带你彻底理清 SOCKS5、HTTP CONNECT、mixed-port 混合监听以及 socks5 vs socks5h 防 DNS 泄露的底层真相。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：被绝大多数开发者忽略的“最后一米”入站协议</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            很多工程师花费大量精力排查远端节点的 TLS 伪装与路由规则，却栽在了本地监听入站（Inbound）这一米：比如为什么在终端里配了 <code>ALL_PROXY=socks5://127.0.0.1:7890</code> 依然提示解析域名超时？为什么一个端口能同时填进 Windows 系统 HTTP 代理栏和 Telegram 的 SOCKS5 设置框？
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            搞懂 <strong>RFC 1928（SOCKS5）</strong>、<strong>RFC 9110（HTTP CONNECT）</strong> 的帧交互状态机以及现代代理核心（Mihomo、sing-box）的 <code>mixed</code> 端口首字节探测技术，就能彻底打通前端应用到代理核心之间的任督二脉。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 SOCKS5（RFC 1928）字节握手与地址类型（ATYP）解析
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            SOCKS5 工作在 OSI 第五层（会话层），完全不关心上层跑的是 HTTP、SSH 还是数据库二进制协议。客户端与本地代理端口建立 TCP 连接后，按严格的三步二进制字节帧完成协商：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>1. 方法协商 (Greeting):
+   Client --&gt; Server: [VER=0x05] [NMETHODS=0x01] [METHODS=0x00 (无需认证) / 0x02 (账密)]
+   Server --&gt; Client: [VER=0x05] [METHOD=0x00]
+
+2. 目标请求 (Request):
+   Client --&gt; Server: [VER=0x05] [CMD] [RSV=0x00] [ATYP] [DST.ADDR] [DST.PORT]
+   * CMD : 0x01=CONNECT (TCP), 0x02=BIND, 0x03=UDP ASSOCIATE
+   * ATYP: 0x01=IPv4 (4B), 0x03=DomainName (1B长度+域名), 0x04=IPv6 (16B)
+
+3. 服务应答 (Reply):
+   Server --&gt; Client: [VER=0x05] [REP=0x00(成功)] [RSV=0x00] [ATYP] [BND.ADDR] [BND.PORT]</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意其中的 <code>ATYP</code> 字段：当应用发送 <code>0x03</code>（域名字符串）时，代理核心能完整拿到原始域名去匹配 <code>geosite</code> 或远端 DNS；而如果应用自己先解析出 IP 并发送 <code>0x01</code>，代理核心就会丢失域名上下文（除非开启基于 TLS SNI / HTTP Host 的流量嗅探 <code>sniff</code>）。同时，只有 SOCKS5 规范通过 <code>CMD=0x03</code> 提供了合法的 <strong>UDP ASSOCIATE</strong> 中继绑定，允许客户端把 UDP 报头封装发往本地返回的 <code>BND.PORT</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 HTTP 代理与 HTTP CONNECT（RFC 9110）隧道原理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            HTTP 代理分为处理明文 HTTP 的传统转发模式与处理加密流量的 <strong>CONNECT 隧道模式</strong>（规范见 RFC 9110 Section 9.3.6）：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>普通明文代理（GET/POST 绝对 URI）：</strong>客户端发往本地代理的首行类似 <code>GET http://example.com/index.html HTTP/1.1</code>，代理直接解析 HTTP 报文并向远端重新发起 HTTP 请求，这种模式下代理能够读懂并修改 HTTP 头。</li>
+                            <li><strong>HTTPS CONNECT 隧道（TCP 透明管道）：</strong>访问 HTTPS 站点或运行 SSH over HTTPS 时，客户端发出 <code>CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n</code>。代理核心只需向远端拨通 443 端口并返回 <code>HTTP/1.1 200 Connection Established\r\n\r\n</code>，随后整个连接退化为纯字节双向透明转发（<code>io.Copy</code>），浏览器与 GitHub 之间的 TLS 1.3 加密全程端到端保密，代理核心无法窥探明文。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 mixed 端口首字节嗅探机制与协议矩阵对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            早期的 Shadowsocks 或 V2Ray 常常需要同时开两个本地端口（例如 1080 给 SOCKS5、1081 给 HTTP）。现代 Mihomo 的 <code>mixed-port: 7890</code> 与 sing-box 的 <code>"type": "mixed"</code> 入站之所以能用一个端口通吃两者，秘密就在于 TCP 接收时的<strong>首字节非破坏性预读（Peek）</strong>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>本地端口 Accept() 新 TCP 连接 --&gt; bufio.Reader.Peek(1) 查看首字节(不消耗缓冲):
+  |-- 首字节 == 0x05  --&gt; 路由至 SOCKS5 状态机 (兼容 TCP CONNECT 与 UDP ASSOCIATE)
+  |-- 首字节 == 0x04  --&gt; 路由至 SOCKS4 / 4a 兼容处理分支
+  |-- 首字节为 ASCII 大写字母 ('C','G','P','H','O','D') --&gt; 路由至 HTTP / CONNECT 引擎
+  |-- 其余未知字节    --&gt; 直接关闭连接或记录无效协议日志</code></pre>
+                        </div>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">入站/接入协议</th>
+                                        <th class="p-3 font-semibold">首字节特征</th>
+                                        <th class="p-3 font-semibold">UDP 转发能力</th>
+                                        <th class="p-3 font-semibold">典型交互与工具支持</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">SOCKS5（RFC 1928）</td>
+                                        <td class="p-3"><code>0x05</code></td>
+                                        <td class="p-3 text-emerald-300">原生支持（UDP ASSOCIATE）</td>
+                                        <td class="p-3">Telegram、SSH ProxyCommand、curl、IDE、Proxifier</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">HTTP / CONNECT</td>
+                                        <td class="p-3">ASCII 方法首字母</td>
+                                        <td class="p-3 text-rose-300">不支持（仅 TCP 流管道）</td>
+                                        <td class="p-3">Windows/macOS 系统代理、npm/pip/git/apt</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">Mixed（混合嗅探）</td>
+                                        <td class="p-3">动态 Peek 兼容以上两者</td>
+                                        <td class="p-3 text-emerald-300">当客户端用 SOCKS5 接入时支持</td>
+                                        <td class="p-3">Clash/Mihomo（7890）、sing-box 统一入站默认首选</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 socks5 与 socks5h 的 DNS 防泄露生死线
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在终端开发与脚本配置中（参考 <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI、Git 与 Docker 终端代理配置指南</a>），<code>socks5://</code> 与 <code>socks5h://</code> 仅差一个字母 <code>h</code>，却直接决定了域名解析是否泄密和代理核心规则是否能正确生效：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理格式写法</th>
+                                        <th class="p-3 font-semibold">DNS 解析发生位置</th>
+                                        <th class="p-3 font-semibold">发往本地代理的 ATYP</th>
+                                        <th class="p-3 font-semibold">风险与建议</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>socks5://127.0.0.1:7890</code></td>
+                                        <td class="p-3 text-rose-300">应用进程先调用本机 OS DNS 解析</td>
+                                        <td class="p-3"><code>0x01</code>（IPv4）或 <code>0x04</code>（IPv6）</td>
+                                        <td class="p-3 text-rose-300">若未开 TUN 劫持 53 端口，会被运营商污染返回假 IP 并泄露访问域名</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>socks5h://127.0.0.1:7890</code></td>
+                                        <td class="p-3 text-emerald-300">交由代理核心按规则/远端节点解析</td>
+                                        <td class="p-3"><code>0x03</code>（Domain String）</td>
+                                        <td class="p-3 text-emerald-300">强烈推荐！零本地 DNS 泄露，完美命中 geosite 域名分流</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>http://127.0.0.1:7890</code></td>
+                                        <td class="p-3 text-emerald-300">直接将域名写入 CONNECT 请求行</td>
+                                        <td class="p-3">ASCII Host:Port</td>
+                                        <td class="p-3">默认走远端/代理核解析（但不支持 UDP），CLI 兼容性极高</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 sing-box / Mihomo 入站安全配置与命令行核验
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            配置本地 <code>mixed</code> 入站时，强烈建议默认绑定 <code>127.0.0.1</code>（仅限本机安全访问），当需要共享给局域网其他设备时再修改监听地址并补充认证或防火墙限制；同时在核心中配合 <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">Fake-IP 与 DNS 防泄露架构</a>，并用以下命令实测验证：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. sing-box mixed 入站（带局域网认证示例）与 Mihomo 对照</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>// sing-box inbound 片段
+{
+  "type": "mixed",
+  "tag": "mixed-in",
+  "listen": "127.0.0.1",
+  "listen_port": 7890,
+  "set_system_proxy": false
+}
+
+# Mihomo 等效配置（如需局域网共享请务必加上 authentication 与防火墙限定）
+mixed-port: 7890
+bind-address: "127.0.0.1"
+allow-lan: false</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">2. 使用 curl 与环境变量验证 HTTP CONNECT、socks5 与 socks5h 行为</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 验证 HTTP CONNECT 隧道能否正常工作 (-v 可见 CONNECT 请求与 200 Connection Established)
+curl -v -x http://127.0.0.1:7890 https://api.ipify.org
+
+# 验证 socks5h 远程域名解析（观察代理核心日志应收到域名而非污染 IP）
+curl -v --socks5-hostname 127.0.0.1:7890 https://www.google.com
+
+# 终端全局安全代理环境变量推荐写法
+export HTTP_PROXY="http://127.0.0.1:7890"
+export HTTPS_PROXY="http://127.0.0.1:7890"
+export ALL_PROXY="socks5h://127.0.0.1:7890"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            请留意一个高频误区：部分老旧 Python 或 Node.js 第三方库在环境变量同时存在 <code>ALL_PROXY=socks5h://...</code> 时反而会抛出 <code>Unsupported scheme socks5h</code> 异常。遇到此类库时，如果只需要 TCP HTTP/HTTPS 访问，直接将 <code>HTTP_PROXY</code> 和 <code>HTTPS_PROXY</code> 设为 <code>http://127.0.0.1:7890</code>（同时 unset <code>ALL_PROXY</code>）既能保证域名直交代理核心解析、又拥有百分之百的协议库兼容性。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 本地代理端口常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Mihomo 和 sing-box 的 mixed-port 是如何同时接收 SOCKS5 与 HTTP 请求的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当客户端连接本地 mixed 监听端口时，代理核心在读取 TCP 缓冲区的第一个字节时并不会将其消费掉，而是执行 Peek 预读操作。如果首字节是 0x05 或 0x04，说明发起方使用的是 SOCKS5 或 SOCKS4 协议，核心立刻将句柄移交 SOCKS 状态机；如果首字节是可打印 ASCII 字母（如 C 代表 CONNECT 或 G 代表 GET），则移交 HTTP 代理处理模块。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：curl、git 等命令行工具里的 socks5:// 和 socks5h:// 究竟有什么致命区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">区别在于域名解析发生在本地还是代理端。使用 socks5:// 时，应用进程会先调用操作系统本地 DNS（如运营商 53 端口）解析域名拿到 IP，然后只把目标 IP（SOCKS5 地址类型 0x01 或 0x04）发给代理，极易引发本地 DNS 污染与域名泄密；而 socks5h://（h 表示 hostname）会把原始域名字符串（地址类型 0x03）直接发给代理核心，由代理内部规则决定本地或远程解析。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么 HTTP 代理和 HTTPS CONNECT 代理都无法转发游戏或 DNS 的 UDP 流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据 RFC 9110 规范，HTTP 代理及 CONNECT 方法仅定义在可靠的面向连接字节流（TCP）之上，用来建立一条通往目标主机端口的双向 TCP 管道，规范本身没有像 SOCKS5 那样设计 UDP ASSOCIATE 命令与动态 UDP 中继绑定帧。因此凡是需要转发原生 UDP 的软件必须配置 SOCKS5 端口或改用 TUN 虚拟网卡模式。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：SOCKS5 的 UDP ASSOCIATE（CMD 0x03）是如何完成本地 UDP 中继的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">客户端先通过 TCP 连上本地 SOCKS5 端口发送 0x03 指令，代理核心会在本机随机或固定分配一个 UDP 监听端口（BND.ADDR 与 BND.PORT）并在 TCP 应答中返回给客户端。随后客户端向该本地 UDP 端口发送带有 SOCKS5 UDP 封装头（包含保留字、分片标记、目标地址类型与端口）的数据报，原始 TCP 控制连接一旦断开，对应的 UDP 中继会话也随之关闭。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：通过 HTTP CONNECT 代理访问 HTTPS 网站时，本地代理软件能看到我的密码和网页正文吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不能。当浏览器使用 HTTP CONNECT 连接 HTTPS 网站时，发送给本地代理的仅仅是明文的 CONNECT target.com:443 HTTP/1.1 请求头，代理返回 200 Connection Established 后就变成纯透明字节转发器。浏览器与目标网站之间的 TLS 1.3 加密握手与全部 HTTPS 载荷在管道内端到端加密，只要未手动安装 MITM 根证书，代理软件无法解密内容。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么有些老旧软件配置了本地代理端口，访问目标却提示代理拒绝或 407 错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通常有两个原因：第一是你在本地监听入站上开启了用户名密码鉴权（authentication），而目标命令行工具未传入凭据；第二是部分工具（如老版本 Java 或某些 Python 库）不支持在环境变量中识别混合端口或需要单独指定 HTTPS_PROXY，甚至错误地用纯 HTTP GET 请求去连接只监听纯 SOCKS5 的端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么本地局域网其他手机或电脑连不上我电脑开启的 127.0.0.1:7890 mixed 端口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">127.0.0.1 是本机回环地址，内核网络栈只接收源自同一台主机内部进程的访问请求。若要允许局域网同一 Wi-Fi 下的手机、平板或电视接入代理，必须在核心配置中开启 allow-lan: true（或把 listen 字段从 127.0.0.1 改为 0.0.0.0 或 ::），同时确保宿主机系统防火墙放行对应 TCP 和 UDP 端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果电脑已经全局开启了 TUN 虚拟网卡模式，还有必要同时保留 mixed 本地监听端口吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">非常有必要。在 TUN 模式下虽然大多数软件流量会被接管，但某些开发容器（Docker）、WSL2 子系统、SSH 客户端或需要指定特定节点端口的高并发命令行脚本，通过显式环境变量 ALL_PROXY 为 socks5h://127.0.0.1:7890 走本地端口往往比经过 TUN 三层虚拟网卡再做协议栈重建（gVisor）拥有更高的吞吐上限与更低的延迟。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在局域网开放 allow-lan 的 mixed 端口存在哪些安全风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果在公司公共内网或校园网里无密码监听 0.0.0.0:7890，同网段内任意主机都能扫描到该端口并白嫖你的代理流量甚至借由你的 IP 访问内网资源。若必须面向非可信局域网开放端口，务必配置强密码 authentication 认证（注意明文 SOCKS5/HTTP 本地凭据不防同网段嗅探），或使用系统防火墙按源 IP 白名单放行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：当把本地端口设置为系统代理时，为什么部分桌面游戏、终端或系统更新依然走直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">操作系统层面的“系统代理”（Windows WinINET 或 macOS System Proxy）只是一个供应用主动读取的建议注册表参数，并非强制内核路由。浏览器会乖乖读取并遵循它，但大量原生游戏、Go/Rust CLI 工具、Docker 守护进程和系统服务根本不读取系统代理设置，此时必须通过环境变量或开启 TUN 透明接管。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI、Git、SSH 与 Docker 代理配置实战 &rarr;</a>
+                            <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">Fake-IP 与 Redir-Host 防 DNS 泄露详解 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash Verge Rev TUN 模式与系统代理对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海防坑与环境排查指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

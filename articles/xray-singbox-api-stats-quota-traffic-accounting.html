@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Xray StatsService gRPC 与 sing-box Clash API 流量统计机理、多用户配额与高并发轮询内存风险解析 - 航线引航</title>
+    <meta name="description" content="深入解剖代理面板与计费后端的底层统计机制：Xray-core StatsService gRPC QueryStats/GetStats 与 reset 原子清零机理、sing-box Clash API /connections 与 /traffic WebSocket 推流原理，以及千人并发轮询导致的锁竞争、内存暴涨与零流失真规避策略。">
+    <meta name="keywords" content="Xray StatsService,gRPC QueryStats,sing-box Clash API,流量统计原理,Xray 计费轮询,WebSocket traffic 内存泄漏,Reset 原子清零,代理面板后端">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/xray-singbox-api-stats-quota-traffic-accounting">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Xray StatsService gRPC 与 sing-box Clash API 流量统计机理、多用户配额与高并发轮询内存风险解析 - 航线引航">
+    <meta property="og:description" content="对比 Xray gRPC 原子计数器与 sing-box Clash API / V2Ray API 统计模式，排查高频轮询引发的内存飙升与流量统计丢账漂移问题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/xray-singbox-api-stats-quota-traffic-accounting">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Xray StatsService gRPC 与 sing-box Clash API 流量统计机理、多用户配额与高并发轮询内存风险解析",
+      "description": "深入解剖代理面板与计费后端的底层统计机制：Xray-core StatsService gRPC QueryStats/GetStats 与 reset 原子清零机理、sing-box Clash API /connections 与 /traffic WebSocket 推流原理，以及千人并发轮询导致的锁竞争、内存暴涨与零流失真规避策略。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/xray-singbox-api-stats-quota-traffic-accounting"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Xray StatsService 的 statsUserUplink 和 statsUserDownlink 统计的是载荷还是外层加密字节？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Xray 的计数器挂载在 Dispatchers 与入出站抽象层之间，即已经由 TLS 或 Reality 解密后的内层代理应用流载荷字节。因此它不包含外层 TCP 头部、TLS 握手开销与运营商重传字节，通常会比VPS网卡 eth0 实际统计到的流量偏少约百分之五到百分之十五。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么调用 Xray QueryStats 时必须慎用 reset 参数？多脚本同时轮询会发生什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启 reset: true 后，Xray 会采用原子 swap 操作在读取计数器当前值的瞬间将其清零。如果同一台机器上不小心跑了两个监控探针或面板后端同时带着 reset: true 去拉取数据，双方就会互相偷走对方的增量字节，导致统计结果严重丢账甚至出现前后账单对不上。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 的 Clash API 与内置 V2Ray API 在统计场景下该如何选择？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果你只需要对接面板展示实时网速和单机全局流量，使用轻量级 Clash API 的 /traffic 即可；但如果是面向多用户独立配额计费的后端，Clash API 仅维护聚合连接视图，高并发下遍历 /connections 极其消耗内存。此时应当开启 sing-box 原生的 experimental.v2ray_api stats 走高效 gRPC 计数器。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在千人并发节点上开启 Clash API /connections 轮询会让代理核心内存暴涨？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为每次请求 /connections 接口，Clash tracker 都必须把当前上万条活跃连接对象序列化成包含域名、源地址、规则链和时间戳的巨型 JSON 数组，瞬间在 Go 堆内存分配几十兆临时字符串并触发频繁 GC 扫描；若每秒轮询一次，CPU 和内存峰值都会成倍抖动。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xray 如果在政策配置里打开了全用户 statsUserOnline，对性能有什么影响？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "statsUserOnline 会让内核为每个账号维护最近活跃 IP 列表与实时在线状态哈希映射。在几人小团队几乎无感，但在数千账号高频切换多设备 IP 的商业节点上，读写并发锁及在线列表清理会带来额外的内存与锁开销，纯计费场景建议按需启用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "代理节点重启或崩溃前，统计在内存里的未同步流量会全部丢失吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "是的。无论是 Xray 的 StatsService 还是 sing-box 的 V2Ray API，所有计数器全部存储在进程内存原子变量中，不会自动落盘。一旦代理进程因 OOM 或手动重启退出，距离上一次面板拉取并入库之间的那段增量字节会瞬间清零。缩短同步间隔或在重启钩子先拉一次数可减少损失。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何保障 Xray gRPC 统计接口和 sing-box Clash API 不被公网黑客扫描利用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "第一，监听地址必须严格锁定在 127.0.0.1 回环接口而绝不监听 0.0.0.0；第二，Clash API 必须配置高强度随机 secret 令牌；第三，对于 Xray dokodemo-door 形式的 API 入站，绝对不要将其加入开放给外部用户的公共路由出口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "动态通过 HandlerService AddUser 添加用户时，为什么节点重启动就全没了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HandlerService gRPC 接口只修改当前运行进程内存里的用户表，不会自动修改磁盘上的 config.json 配置文件。因此负责下发用户的面板后端必须在节点重启或检测到断连重置时，重新全量下发当前有效用户清单，或者定期重写本地配置文件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xray API 轮询周期设成 1 秒和设成 60 秒有什么工程利弊？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "设成 1 秒虽然能让前端图表丝滑，但在几千个用户指标下每次 gRPC 传输与数据库写入都会造成沉重负载；设成 30 至 60 秒拉取一次（单次 QueryStats 只返回一个紧凑列表），既把 CPU 与 DB 压力降到近乎为零，又把进程意外重启的丢账窗口控制在 1 分钟以内。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "怎样用命令行直接测试本机 Xray gRPC StatsService 是否正常工作？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Xray 二进制自带了完整的 CLI 子命令，无需安装额外的 grpcurl 工具。直接运行 xray api statsquery --server=127.0.0.1:10085 即可输出当前所有入站、出站及按 email 分组的用户上下行字节计数，加上 -reset 参数可演练原子归零。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">可观测性与计费内核</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">面板后端与计量架构 · 79</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心接口：Xray StatsService gRPC / sing-box V2Ray &amp; Clash API</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Xray StatsService gRPC 与 sing-box Clash API 流量统计机理、多用户配额与高并发轮询内存风险解析
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么多用户节点开着开着就因为面板轮询引发 Go 堆内存暴涨、CPU 飙升甚至直接 OOM？或者用户明明只跑了 10GB 流量，VPS 网卡计费却已经跳到 12GB？本文带你从底层原子计数器与 API 序列化开销彻底看懂流量审计机制。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">流量统计的本质：字节在哪里被计数，以及是谁在读它？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            无论是 X-UI/3X-UI、V2bX、Soga 还是自研网关调度平台，控制面节点端获取用户用量配额只有两条路：一种是基于 <strong>gRPC Protobuf 原子计数器</strong>（Xray <code>StatsService</code> 与 sing-box <code>experimental.v2ray_api</code>），另一种是基于 <strong>HTTP/WebSocket JSON 视图</strong>（sing-box / Mihomo 的 Clash API）。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            两者在高并发下的内存分配模式与字节覆盖口径截然不同，选错统计路径往往是节点晚高峰周期性卡顿的隐形元凶。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 计数器挂载点：为什么“面板流量”永远小于“网卡计费流量”
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在配置多用户限额节点时，运维人员常遇到的第一个困惑是：面板按 <code>StatsService</code> 汇总所有用户本月总共消耗了 900 GB，而云厂商后台的流量账单却显示出向已经跑了 1,030 GB，这中间 10%–15% 的“幽灵差额”去哪了？
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            这并非程序偷跑，而是由内核统计挂载位置决定的：Xray 的 <code>Counter</code> 包裹在 <code>Dispatcher</code> 路由层中（即入站协议解密拆包之后、交给路由送往出站之前），因此它<strong>只统计纯应用层明文流字节</strong>（Payload）。下面列出的四类真实网卡物理开销，全部不会被用户统计器记录：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>1. 外层传输协议开销：</strong>TCP/IP 20+20 字节报头、TLS 1.3 每次完整握手约 2–4 KB 的证书交换、WebSocket 帧头、gRPC HTTP/2 帧头以及 Hysteria2/QUIC 加密标签。</li>
+                            <li><strong>2. 运营商链路的 TCP 重传（Retransmission）：</strong>在晚高峰 5% 丢包率的公网链路上，内核层面重复发送了大量丢失的数据段，网卡计费算两次甚至三次，而内层应用层计数器只算一次。</li>
+                            <li><strong>3. 主动探测与回落流量：</strong>全球端口扫描器向 443 发出的无效请求以及 Fallback 到伪装网站（如加载一张 500KB 静态网页图）消耗的公网带宽。</li>
+                            <li><strong>4. 节点自身的系统流量：</strong>软件更新、DNS 主动解析查询以及健康检查探测包。因此工程上计费倍率或预留冗余至少应当多计入 10%–15% 的系数缓冲。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 机制对比：gRPC StatsService vs Clash API 推流与快照
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">接口体系</th>
+                                        <th class="p-3 font-semibold">底层协议与数据结构</th>
+                                        <th class="p-3 font-semibold">支持维度</th>
+                                        <th class="p-3 font-semibold">高并发轮询资源风险</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Xray StatsService / sing-box v2ray_api</td>
+                                        <td class="p-3">gRPC + Protobuf（直接读写内存 int64 原子计数器）</td>
+                                        <td class="p-3">按用户 email、入站 tag、出站 tag 精确上下行分离统计</td>
+                                        <td class="p-3 text-emerald-300">极低，仅返回紧凑数值列表，支持 atomic reset 增量拉取</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Clash API /traffic 与 /memory</td>
+                                        <td class="p-3">HTTP Chunked / WebSocket 每秒定时广播 JSON</td>
+                                        <td class="p-3">全局瞬时上传/下载速率与总体运行时内存</td>
+                                        <td class="p-3">极低，固定每秒输出几十字节 JSON，几乎不随并发连接数膨胀</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Clash API /connections</td>
+                                        <td class="p-3">HTTP GET / WebSocket 序列化全局连接追踪列表</td>
+                                        <td class="p-3">细化到单条 TCP/UDP 流、规则命中、目标域名与历史关闭流</td>
+                                        <td class="p-3 text-rose-300">极高！万级连接时每次全量加锁快照 JSON 可达数 MB，极易触发 GC 锯齿或 OOM</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 Xray StatsService 配置范式与 QueryStats 原子 reset 竞态避坑
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            启用 Xray 计费必须同时协调配置中的四块区域：<code>stats</code> 全局开关、<code>api</code> 服务与 <code>dokodemo-door</code> 本地专属监听端口、<code>policy</code> 按用户等级开启统计标志，以及 <code>routing</code> 将 API 入站直通至 <code>api</code> 标签。特别注意，在仅需要统计大盘与配额而不需要记录“用户当前同时挂着几个 IP”的节点上，<strong>审慎开启 <code>statsUserOnline</code></strong> 可以显著减小多核高并发下的哈希锁冲突。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Xray-core 安全 StatsService gRPC 最小化生产配置片断</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "stats": {},
+  "api": {
+    "tag": "api",
+    "services": ["HandlerService", "StatsService"]
+  },
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+      }
+    },
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true,
+      "statsOutboundUplink": false,
+      "statsOutboundDownlink": false
+    }
+  },
+  "inbounds": [
+    {
+      "tag": "api-in",
+      "listen": "127.0.0.1",
+      "port": 10085,
+      "protocol": "dokodemo-door",
+      "settings": { "address": "127.0.0.1" }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["api-in"],
+        "outboundTag": "api"
+      }
+    ]
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            使用命令行快速探查与排障，只需直接调用 <code>xray api statsquery</code>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 只读查询全量计数器（不清空，绝对安全）
+xray api statsquery --server=127.0.0.1:10085 --pattern="user>>>"
+
+# 仅由唯一记账后端使用的原子读取并清零指令（切勿在多套监控并存时加 -reset！）
+xray api statsquery --server=127.0.0.1:10085 --pattern="user>>>" -reset</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果在同一台机器上你既部署了商业面板同步计费，又在旁边跑了一个 Prometheus Exporter（带 <code>reset=true</code>）画 Grafana 图表，两边就会疯狂发生<strong>数据竞态丢账</strong>！唯一安全准则：只有“唯一权威计费入库进程”有权使用 <code>reset: true</code>（或全部改用只读累加差值法，仅在溢出或单方管理时 reset）。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 sing-box 双 API 共存治理与高并发轮询内存风暴剖析
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            相比 Xray，<strong>sing-box</strong> 同时支持内嵌 Clash API（供前端面板或客户端查看状态）以及专为服务端多用户计量打造的 <code>v2ray_api</code>。在服务端运营中，一个极高频的性能事故源于开发者误将客户端常用的 Clash Web UI（如 Metacubedxd / Yacd）或粗糙的爬虫脚本直接对准服务端 Clash API 的 <code>/connections</code> 端点进行高频 1s 轮询。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">sing-box 服务端启用高效 v2ray_api（推荐用于多用户配额计量）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>"experimental": {
+  "v2ray_api": {
+    "listen": "127.0.0.1:10085",
+    "stats": {
+      "enabled": true,
+      "inbounds": ["vless-in"],
+      "outbounds": ["direct"],
+      "users": ["alice@example.com", "bob@example.com"]
+    }
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            切记查看上方的 <code>"users": [...]</code> 字段！sing-box 的 <code>v2ray_api</code> 默认不会自动追踪所有未知动态用户的细粒度流量，除非在 <code>users</code> 列表显式声明需要追踪的用户名。如果在商用节点上既开启了 <code>v2ray_api</code> 又开启了 <code>clash_api</code> 并在外部挂载了持续拉取 <code>/connections</code> 的监控：当并发活跃连接数达到 5,000 条以上且历史关闭流未被禁用时，<code>/connections</code> 每次 JSON 序列化不仅会占用大量内存造成 Go 堆水位陡升，还会因为遍历内部连接 Map 锁阻塞正常数据包转发线程。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程最佳实践：安全暴露、轮询频率与节点重启防丢账
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">风险场景</th>
+                                        <th class="p-3 font-semibold">后果说明</th>
+                                        <th class="p-3 font-semibold">推荐治理准则</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">API 监听 0.0.0.0 且无强 Secret</td>
+                                        <td class="p-3">全网可直接通过 gRPC 删改节点用户、窃取订阅邮箱甚至注入恶意路由</td>
+                                        <td class="p-3">强制绑定 127.0.0.1，跨机调度走 WireGuard/SSH 隧道或 mTLS 反代</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">1 秒超频轮询 /connections</td>
+                                        <td class="p-3">大并发下序列化堆分配雪崩，极易触发 OOM-Killer 强杀代理内核</td>
+                                        <td class="p-3">配额结算改用 gRPC StatsService，轮询周期收敛至 30–60 秒一次</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">证书续期/升级强制重启进程</td>
+                                        <td class="p-3">内存中未同步的当期用户增量流量瞬间归零，引发大户白嫖漏洞</td>
+                                        <td class="p-3">在 systemd ExecStopPre 钩子或面板停机脚本内先执行一次 flush 上报再 kill</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 流量统计与 API 轮询常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Xray StatsService 的 statsUserUplink 和 statsUserDownlink 统计的是载荷还是外层加密字节？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Xray 的计数器挂载在 Dispatchers 与入出站抽象层之间，即已经由 TLS 或 Reality 解密后的内层代理应用流载荷字节。因此它不包含外层 TCP 头部、TLS 握手开销与运营商重传字节，通常会比VPS网卡 eth0 实际统计到的流量偏少约百分之五到百分之十五。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么调用 Xray QueryStats 时必须慎用 reset 参数？多脚本同时轮询会发生什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启 reset: true 后，Xray 会采用原子 swap 操作在读取计数器当前值的瞬间将其清零。如果同一台机器上不小心跑了两个监控探针或面板后端同时带着 reset: true 去拉取数据，双方就会互相偷走对方的增量字节，导致统计结果严重丢账甚至出现前后账单对不上。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：sing-box 的 Clash API 与内置 V2Ray API 在统计场景下该如何选择？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果你只需要对接面板展示实时网速和单机全局流量，使用轻量级 Clash API 的 /traffic 即可；但如果是面向多用户独立配额计费的后端，Clash API 仅维护聚合连接视图，高并发下遍历 /connections 极其消耗内存。此时应当开启 sing-box 原生的 experimental.v2ray_api stats 走高效 gRPC 计数器。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么在千人并发节点上开启 Clash API /connections 轮询会让代理核心内存暴涨？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为每次请求 /connections 接口，Clash tracker 都必须把当前上万条活跃连接对象序列化成包含域名、源地址、规则链和时间戳的巨型 JSON 数组，瞬间在 Go 堆内存分配几十兆临时字符串并触发频繁 GC 扫描；若每秒轮询一次，CPU 和内存峰值都会成倍抖动。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：Xray 如果在政策配置里打开了全用户 statsUserOnline，对性能有什么影响？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">statsUserOnline 会让内核为每个账号维护最近活跃 IP 列表与实时在线状态哈希映射。在几人小团队几乎无感，但在数千账号高频切换多设备 IP 的商业节点上，读写并发锁及在线列表清理会带来额外的内存与锁开销，纯计费场景建议按需启用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：代理节点重启或崩溃前，统计在内存里的未同步流量会全部丢失吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">是的。无论是 Xray 的 StatsService 还是 sing-box 的 V2Ray API，所有计数器全部存储在进程内存原子变量中，不会自动落盘。一旦代理进程因 OOM 或手动重启退出，距离上一次面板拉取并入库之间的那段增量字节会瞬间清零。缩短同步间隔或在重启钩子先拉一次数可减少损失。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何保障 Xray gRPC 统计接口和 sing-box Clash API 不被公网黑客扫描利用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">第一，监听地址必须严格锁定在 127.0.0.1 回环接口而绝不监听 0.0.0.0；第二，Clash API 必须配置高强度随机 secret 令牌；第三，对于 Xray dokodemo-door 形式的 API 入站，绝对不要将其加入开放给外部用户的公共路由出口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：动态通过 HandlerService AddUser 添加用户时，为什么节点重启动就全没了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HandlerService gRPC 接口只修改当前运行进程内存里的用户表，不会自动修改磁盘上的 config.json 配置文件。因此负责下发用户的面板后端必须在节点重启或检测到断连重置时，重新全量下发当前有效用户清单，或者定期重写本地配置文件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Xray API 轮询周期设成 1 秒和设成 60 秒有什么工程利弊？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">设成 1 秒虽然能让前端图表丝滑，但在几千个用户指标下每次 gRPC 传输与数据库写入都会造成沉重负载；设成 30 至 60 秒拉取一次（单次 QueryStats 只返回一个紧凑列表），既把 CPU 与 DB 压力降到近乎为零，又把进程意外重启的丢账窗口控制在 1 分钟以内。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：怎样用命令行直接测试本机 Xray gRPC StatsService 是否正常工作？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Xray 二进制自带了完整的 CLI 子命令，无需安装额外的 grpcurl 工具。直接运行 xray api statsquery --server=127.0.0.1:10085 即可输出当前所有入站、出站及按 email 分组的用户上下行字节计数，加上 -reset 参数可演练原子归零。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="systemd-cgroup-oom-killer-proxy-core-hardening.html" class="text-cyan-400 hover:underline">Go 代理内核 GOMEMLIMIT 与防 OOM-Killer 加固实战 &rarr;</a>
+                            <a href="systemd-journald-log-rotation-privacy-zero-log.html" class="text-cyan-400 hover:underline">服务端零访问日志与 journald 磁盘配额限制指南 &rarr;</a>
+                            <a href="linux-socket-buffer-bbr-ephemeral-port-exhaustion.html" class="text-cyan-400 hover:underline">Linux 高并发出口耗尽排查与文件描述符调优 &rarr;</a>
+                            <a href="../reviews.html" class="text-emerald-400 hover:underline">主流机场节点专线实测与稳定性排行 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FlClash 跨平台架构深度解析：Flutter + Mihomo FFI 内存桥接、WebDAV 同步与脚本覆写 - 航线引航</title>
+    <meta name="description" content="深入解析开源跨平台客户端 FlClash 如何利用 Dart FFI 将 Mihomo (Clash.Meta) 内核直接嵌入 Flutter UI 进程，覆盖桌面与 Android 平台差异、WebDAV 全量数据同步机制以及脚本与 YAML 配置覆写实战。">
+    <meta name="keywords" content="FlClash 架构,Flutter Mihomo FFI,FlClash WebDAV 同步,FlClash 覆写脚本,Clash.Meta 跨平台客户端,FlClash Android">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/flclash-mihomo-flutter-multi-platform-sync">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="FlClash 跨平台架构深度解析：Flutter + Mihomo FFI 内存桥接、WebDAV 同步与脚本覆写 - 航线引航">
+    <meta property="og:description" content="剖析 FlClash 的 Flutter + Go c-shared FFI 内存级通信架构、多端 WebDAV 配置同步策略与动态脚本覆写链实战。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/flclash-mihomo-flutter-multi-platform-sync">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "FlClash 跨平台架构深度解析：Flutter + Mihomo FFI 内存桥接、WebDAV 同步与脚本覆写",
+      "description": "深入解析开源跨平台客户端 FlClash 如何利用 Dart FFI 将 Mihomo (Clash.Meta) 内核直接嵌入 Flutter UI 进程，覆盖桌面与 Android 平台差异、WebDAV 全量数据同步机制以及脚本与 YAML 配置覆写实战。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/flclash-mihomo-flutter-multi-platform-sync"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "FlClash 与基于 Electron 或 Tauri 的 Clash 客户端在架构上有什么不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统客户端普遍启动独立的核心子进程并通过本地 HTTP RESTful API 轮询交互，而 FlClash 使用 Flutter 渲染界面，并通过 Go c-shared 动态库结合 Dart FFI 将 Mihomo 内核直接桥接进应用或原生服务中。在 Android 等移动设备上大幅降低了 IPC 序列化开销，桌面端也没有 Electron 的 Chromium 内存负担。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 在桌面端（Windows/macOS/Linux）开启 TUN 模式时还需要额外提权吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "是的。虽然普通用户态可以 FFI 调用内核发起本地代理，但创建虚拟网卡（Wintun 或 utun）并修改系统默认路由表仍受操作系统内核权限限制。因此在桌面端开启 TUN 模式时，Windows 需要管理员权限或 Helper 服务，macOS 和 Linux 也需要通过系统服务或授权执行内核提权流程。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 的 WebDAV 同步会覆盖本地已有的节点和设置吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "FlClash 的 WebDAV 备份机制会将订阅地址、覆写规则与客户端设置打包为快照文件上传。同步时用户可选择仅上传本地快照、从远端下载覆盖，或者在多台设备间合并配置快照；建议在生产主力机上先导出一次本地备份，再开启新设备的自动拉取，以免误覆盖差异化网卡配置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 支持多端共享 WebDAV 时，桌面端与 Android 端的差异设置会冲突吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "存在平台特有参数差异。例如 Android 独有的分应用代理列表、VpnService 绕过包名，以及 Windows 特有的服务模式与系统代理忽略列表。合理实践是将公共订阅、分流策略组与覆写脚本放进同步核心，而把各终端平台专属的入口设置保留在各自设备本地。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 FlClash 中配置全局覆写与单订阅覆写有什么优先级关系？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在订阅更新后、送入 Mihomo 核心解析前，覆写引擎会按照“先原始订阅、再订阅专属覆写或脚本、最后全局覆写规则”的顺序执行合并或脚本变换。利用全局脚本，可以在机场自带配置的基础上统一注入自建落地节点、AI 专有策略组以及自定义 DNS 解析方案。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 FlClash 在 Android 端支持直接运行 Mihomo，却不依赖外部插件？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 Mihomo (Clash.Meta) 原生本身就集成了 VLESS Reality、Hysteria2、TUIC v5、AnyTLS 与 WireGuard 等主流协议，且 FlClash 将其编译为 Android 原生动态库 libclash.so，直接由 Kotlin 的 VpnService 传入 TUN 文件描述符，从而消除了跨进程通讯的断联风险。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 在 Android 后台运行久了会被杀吗？有什么优化方法？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Flutter 引擎在保持界面窗口激活时渲染内存较高，但在退出到后台后仅保留轻量原生服务与 Mihomo 动态库运行。为防止系统清理，需关闭省电优化并开启常驻通知；同时如果设备内存较小，建议在 Mihomo 配置中开启精简模式或将 geodata-mode 保持轻量化。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 FlClash 的脚本覆写时，有哪些常见的语法陷阱导致配置加载失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见的错误包括：脚本直接篡改或删除了 proxies 数组但未同步更新各 proxy-groups 中的引用名称；在覆盖 dns.nameserver 时误将字符串写为对象；或者在修改 rules 时使用 prepend 语法却把高优先级的 MATCH 兜底规则插到了列表最前面，导致所有流量直接跳过分流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 如何安全托管 WebDAV 账号密码，避免订阅链接泄露？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "强烈建议使用坚果云等正规云盘提供的“第三方应用专属密码”而非主账号密码，同时确保 WebDAV 传输全程走 HTTPS 加密。对于包含机场鉴权 Token 的同步压缩包，避免将同步目录设置为公开可读分享链接，定期清理云端历史过期快照。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FlClash 和 Clash Verge Rev、Mihomo Party 该怎么选择？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "三者底层同样采用 Mihomo 内核。如果需要在 Windows、macOS、Linux 与 Android 之间保持完全一致的 Material Design 界面操作逻辑并依赖 WebDAV 无缝同步，FlClash 优势最为突出；若重度运行在桌面端且依赖丰富的 JS 预处理插件生态，则可对比 Clash Verge Rev 或 Mihomo Party。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">跨平台客户端架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">客户端架构深解 · 63</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Flutter / Dart FFI / Mihomo / WebDAV</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        FlClash 跨平台架构深度解析：Flutter + Mihomo FFI 内存桥接、WebDAV 同步与脚本覆写
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        当绝大多数桌面代理软件还在围绕 Electron 或 Tauri 套壳与本地 HTTP 轮询展开竞争时，FlClash 另辟蹊径，用 Flutter 统一了 Windows、macOS、Linux 与 Android 四端体验，并借助 Dart FFI 将 Mihomo (Clash.Meta) 编译为共享库。本文深度拆解其架构设计与工程最佳实践。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">架构精髓：消弭多端割裂与进程间通信冗余</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于同时持有 MacBook、Windows 台式机与 Android 手机的用户而言，最头疼的是需要在不同系统上维护截然不同的客户端操作习惯与规则语法。FlClash 把 Mihomo 核心编译成 C ABI 动态库（<code>libclash.so</code> / <code>.dll</code> / <code>.dylib</code>），使 Dart UI 层能够直接以零网络序列化成本读取连接状态、实时日志与策略组延迟。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Flutter + Go c-shared + Dart FFI 内存级通信模型
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            传统的桌面代理客户端通常采用“主进程拉起独立子进程 <code>mihomo.exe</code>，界面通过 <code>127.0.0.1:9090</code> 外部控制接口轮询 JSON”的模式。FlClash 则在编译阶段使用 Go 的 <code>-buildmode=c-shared</code> 将 Mihomo 封装为导出 C 符号的动态链接库，通过 Dart FFI 直接在内存中调用核心函数。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>┌───────────────────────────────────────────────────────────┐
+│                  Flutter UI (Dart Isolate)                 │
+│   节点测速列表  │  实时流量曲线  │  WebDAV 引擎  │  脚本覆写  │
+└──────────────────────────┬────────────────────────────────┘
+                           │ Dart FFI (C-Struct / Pointer)
+┌──────────────────────────▼────────────────────────────────┐
+│          Mihomo Shared Library (c-shared C ABI)           │
+│   initCore()  │  applyConfig()  │  invokeAction()  │ TUN  │
+└──────────────────────────┬────────────────────────────────┘
+                           │ 平台原生适配层
+           ┌───────────────┴───────────────┐
+           ▼                               ▼
+ [Desktop: Wintun / utun 提权Helper]   [Android: Kotlin VpnService FD]</code></pre>
+                        </div>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">技术维度</th>
+                                        <th class="p-3 font-semibold">Electron / Tauri 传统套壳</th>
+                                        <th class="p-3 font-semibold">FlClash (Flutter + Dart FFI)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">前端内存底噪</td>
+                                        <td class="p-3">Electron 常驻 200–400 MB；Tauri 依赖系统 WebView 内存波动</td>
+                                        <td class="p-3">Skia / Impeller 原生图形管线渲染，界面关闭托盘化后 UI 占用极低</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">四端复用能力</td>
+                                        <td class="p-3">仅覆盖桌面端，Android 端需另起 Kotlin 工程重写界面</td>
+                                        <td class="p-3">Windows / macOS / Linux / Android 共享同一套 Dart 业务逻辑与界面布局</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">内核生命周期管理</td>
+                                        <td class="p-3">需防僵尸核心残留、端口被占用冲突或外部控制器鉴权泄露</td>
+                                        <td class="p-3">FFI 库随主进程/Android 前台服务同生共死，降低端口冲突与孤儿进程概率</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 桌面与 Android 双栖运行机制及权限边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            尽管 UI 与配置逻辑高度统一，但操作系统底层的网络接管能力存在本质壁垒。FlClash 在各端分别做了精准的工程桥接：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>Android 端：</strong>Flutter Activity 仅负责展示和配置生成；真正持续运行 Mihomo 的是独立的 Android <code>VpnService</code> 前台服务。该服务在后台加载 <code>libclash.so</code> 并把系统分配的 TUN 文件描述符直接注入核心，即使滑掉前端界面卡片，代理内核依然稳健工作。</li>
+                            <li><strong>Windows 端：</strong>普通系统代理通过写入注册表 <code>ProxyServer</code> 实现，而开启 TUN 虚拟网卡则需要调用 <code>wintun.dll</code> 创建驱动级适配器。为此桌面端需以管理员权限运行或激活后台提权服务（Helper Service），同时建议放行 UWP 回环隔离限制。</li>
+                            <li><strong>macOS / Linux 端：</strong>通过本地 Helper 守护进程拉起带特权的内核通道创建 <code>utun</code> 设备并接管路由表。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 WebDAV 跨端同步体系：备份颗粒度与防冲突原则
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于拥有多台终端的用户，FlClash 内置的 WebDAV 客户端能够将订阅元数据、个人覆写规则、自定义设置项打包同步到坚果云、Nextcloud 或自建 Nginx WebDAV 仓库中，避免每换一台新设备都要重新导入数十条分流脚本。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">同步操作方式</th>
+                                        <th class="p-3 font-semibold">适用场景与数据流向</th>
+                                        <th class="p-3 font-semibold">工程避坑提示</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">仅同步配置（Profiles）</td>
+                                        <td class="p-3">同步订阅链接、自建 YAML 节点及关联覆写规则</td>
+                                        <td class="p-3">推荐多端日常高频使用，不会破坏各端独有的本地端口或网卡参数</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">全量备份与恢复（Full Backup）</td>
+                                        <td class="p-3">包含软件全局设置、外观偏好及全部本地持久化快照</td>
+                                        <td class="p-3">新电脑装机迁移首选；Android 与 Windows 间切勿无脑全量覆盖，以免互冲系统代理开关</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">应用专属密码鉴权</td>
+                                        <td class="p-3">坚果云 / Nextcloud 生成独立 16 位授权密钥</td>
+                                        <td class="p-3">切勿直接填入云盘主账号登录密码，且 URL 必须强制启用 HTTPS</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 脚本覆写与规则注入实战：自动归类 AI 节点与重塑 DNS
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            机场下发的原始订阅往往存在节点命名混乱、缺乏独立 AI 策略组或 DNS 配置不符合本地环境等问题。FlClash 支持通过脚本（JavaScript）或可视化规则覆写，在每次订阅更新时动态重写底层 Mihomo 配置，无需手工修改订阅源文件。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">FlClash 全局脚本覆写示例（注入高纯度 AI 节点组与防泄漏规则）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>function main(config) {
+  // 1. 筛选美国/日本原生或家宽关键词节点用于 AI 服务
+  const aiNodes = (config.proxies || [])
+    .filter((p) => /US|美国|JP|日本|SG|新加坡/i.test(p.name) && !/倍率|到期|官网/i.test(p.name))
+    .map((p) => p.name);
+
+  if (aiNodes.length > 0) {
+    config["proxy-groups"] = config["proxy-groups"] || [];
+    config["proxy-groups"].unshift({
+      name: "AI_Services",
+      type: "select",
+      proxies: aiNodes
+    });
+  }
+
+  // 2. 注入高优先级域名分流规则，确保处于 MATCH 兜底之前
+  const customRules = [
+    "DOMAIN-SUFFIX,anthropic.com,AI_Services",
+    "DOMAIN-SUFFIX,claude.ai,AI_Services",
+    "DOMAIN-SUFFIX,openai.com,AI_Services",
+    "DOMAIN-SUFFIX,chatgpt.com,AI_Services"
+  ];
+  config.rules = [...customRules, ...(config.rules || [])];
+
+  // 3. 统一强化 DNS 配置防止局域网和海外解析污染
+  config.dns = {
+    enable: true,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-filter": ["*.lan", "*.local", "time.*.com", "ntp.*.com"],
+    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+    nameserver: ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"]
+  };
+
+  return config;
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 内存优化与排障检查清单：Geodata、Sniffer 与连接清理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际工程运维中，遇到 FlClash 更新订阅报错或内存持续攀升时，可按以下顺序快速定位：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>关闭冗余 <code>geodata-mode</code> 全量加载：</strong>若移动设备内存小于 8 GB 且订阅规则已经十分精简，建议开启规则集（<code>rule-providers</code>）的 <code>mrs</code> 二进制格式支持，避免将数十兆明文 YAML 域名数组全部展开在 Go 堆内存中。</li>
+                            <li><strong>配置变更后务必执行软重启或清理残留连接：</strong>当脚本覆写更改了路由顺序或切换了节点组策略时，已建立的长连接（特别是 WebSocket 或 HTTP/2 多路复用流）不会自动切换出口，在 FlClash 连接面板执行“关闭全部连接”即可即时生效。</li>
+                            <li><strong>检查 FakeIP 排除列表：</strong>遇到国内高校内网认证、NAS 本地域名（如 <code>*.local</code>）或游戏联机异常时，第一时间核查覆写脚本是否漏掉了 <code>fake-ip-filter</code> 字段。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 FlClash 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：FlClash 与基于 Electron 或 Tauri 的 Clash 客户端在架构上有什么不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统客户端普遍启动独立的核心子进程并通过本地 HTTP RESTful API 轮询交互，而 FlClash 使用 Flutter 渲染界面，并通过 Go c-shared 动态库结合 Dart FFI 将 Mihomo 内核直接桥接进应用或原生服务中。在 Android 等移动设备上大幅降低了 IPC 序列化开销，桌面端也没有 Electron 的 Chromium 内存负担。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：FlClash 在桌面端（Windows/macOS/Linux）开启 TUN 模式时还需要额外提权吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">是的。虽然普通用户态可以 FFI 调用内核发起本地代理，但创建虚拟网卡（Wintun 或 utun）并修改系统默认路由表仍受操作系统内核权限限制。因此在桌面端开启 TUN 模式时，Windows 需要管理员权限或 Helper 服务，macOS 和 Linux 也需要通过系统服务或授权执行内核提权流程。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：FlClash 的 WebDAV 同步会覆盖本地已有的节点和设置吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">FlClash 的 WebDAV 备份机制会将订阅地址、覆写规则与客户端设置打包为快照文件上传。同步时用户可选择仅上传本地快照、从远端下载覆盖，或者在多台设备间合并配置快照；建议在生产主力机上先导出一次本地备份，再开启新设备的自动拉取，以免误覆盖差异化网卡配置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：FlClash 支持多端共享 WebDAV 时，桌面端与 Android 端的差异设置会冲突吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">存在平台特有参数差异。例如 Android 独有的分应用代理列表、VpnService 绕过包名，以及 Windows 特有的服务模式与系统代理忽略列表。合理实践是将公共订阅、分流策略组与覆写脚本放进同步核心，而把各终端平台专属的入口设置保留在各自设备本地。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 FlClash 中配置全局覆写与单订阅覆写有什么优先级关系？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在订阅更新后、送入 Mihomo 核心解析前，覆写引擎会按照“先原始订阅、再订阅专属覆写或脚本、最后全局覆写规则”的顺序执行合并或脚本变换。利用全局脚本，可以在机场自带配置的基础上统一注入自建落地节点、AI 专有策略组以及自定义 DNS 解析方案。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么 FlClash 在 Android 端支持直接运行 Mihomo，却不依赖外部插件？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 Mihomo (Clash.Meta) 原生本身就集成了 VLESS Reality、Hysteria2、TUIC v5、AnyTLS 与 WireGuard 等主流协议，且 FlClash 将其编译为 Android 原生动态库 libclash.so，直接由 Kotlin 的 VpnService 传入 TUN 文件描述符，从而消除了跨进程通讯的断联风险。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：FlClash 在 Android 后台运行久了会被杀吗？有什么优化方法？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Flutter 引擎在保持界面窗口激活时渲染内存较高，但在退出到后台后仅保留轻量原生服务与 Mihomo 动态库运行。为防止系统清理，需关闭省电优化并开启常驻通知；同时如果设备内存较小，建议在 Mihomo 配置中开启精简模式或将 geodata-mode 保持轻量化。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 FlClash 的脚本覆写时，有哪些常见的语法陷阱导致配置加载失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见的错误包括：脚本直接篡改或删除了 proxies 数组但未同步更新各 proxy-groups 中的引用名称；在覆盖 dns.nameserver 时误将字符串写为对象；或者在修改 rules 时使用 prepend 语法却把高优先级的 MATCH 兜底规则插到了列表最前面，导致所有流量直接跳过分流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：FlClash 如何安全托管 WebDAV 账号密码，避免订阅链接泄露？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">强烈建议使用坚果云等正规云盘提供的“第三方应用专属密码”而非主账号密码，同时确保 WebDAV 传输全程走 HTTPS 加密。对于包含机场鉴权 Token 的同步压缩包，避免将同步目录设置为公开可读分享链接，定期清理云端历史过期快照。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：FlClash 和 Clash Verge Rev、Mihomo Party 该怎么选择？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">三者底层同样采用 Mihomo 内核。如果需要在 Windows、macOS、Linux 与 Android 之间保持完全一致的 Material Design 界面操作逻辑并依赖 WebDAV 无缝同步，FlClash 优势最为突出；若重度运行在桌面端且依赖丰富的 JS 预处理插件生态，则可对比 Clash Verge Rev 或 Mihomo Party。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="clash-nyanpasu-mihomo-profile-merge-script.html" class="text-cyan-400 hover:underline">Clash Nyanpasu Merge 与 JS 脚本预处理链 &rarr;</a>
+                            <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Mihomo (Clash.Meta) 核心配置迁移全解 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash Verge Rev TUN 模式与 Wintun 指南 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>macOS 网络排障深度指南：utun 多网卡排序、scutil --dns Scoped DNS 与 pf 防火墙协同 - 航线引航</title>
+    <meta name="description" content="深入剖析 macOS Darwin 网络子系统在代理客户端、企业 VPN 与 Tailscale 共存时的 utun 接口分配与优先级排序、mDNSResponder 与 scutil --dns Scoped/Supplemental DNS 解析路径，以及 pf (Packet Filter) 防火墙排障实战。">
+    <meta name="keywords" content="macOS utun 排序,scutil --dns,macOS Scoped DNS,macOS pf 防火墙,Tailscale Surge 冲突,macOS 代理排障">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/macos-pf-utun-dns-scutil-network-order">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="macOS 网络排障深度指南：utun 多网卡排序、scutil --dns Scoped DNS 与 pf 防火墙协同 - 航线引航">
+    <meta property="og:description" content="详解 macOS 多 utun 虚拟网卡路由抢占、scutil --dns 全局与 Scoped 查询域机制及 pfctl 防火墙规则排查。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/macos-pf-utun-dns-scutil-network-order">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "macOS 网络排障深度指南：utun 多网卡排序、scutil --dns Scoped DNS 与 pf 防火墙协同",
+      "description": "深入剖析 macOS Darwin 网络子系统在代理客户端、企业 VPN 与 Tailscale 共存时的 utun 接口分配与优先级排序、mDNSResponder 与 scutil --dns Scoped/Supplemental DNS 解析路径，以及 pf (Packet Filter) 防火墙排障实战。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/macos-pf-utun-dns-scutil-network-order"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 Mac 上同时打开 Clash/Surge 和企业 VPN 或 Tailscale 会出现断网或其中一个失效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这三类工具在 macOS 上都会向内核申请创建 utun 虚拟网卡（如 utun3、utun4），并向系统路由表插入默认路由（0/1 与 128.0/1）以及覆盖系统 DNS。后启动的客户端往往会在路由表和 SystemConfiguration 数据库里夺走默认出口或覆写主 DNS，导致前一个隧道的加密数据包被错送进另一个虚拟网卡引发死循环。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "scutil --dns 输出里的 resolver #1 和 DNS configuration (for scoped queries) 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "前半段展示的是 macOS 全局与补充域（Supplemental）解析器顺序，决定普通应用调用系统库 getaddrinfo 查询域名时的路由；后半段带有 if_index 的 Scoped 查询列表，则是绑定到具体物理网卡（en0）或特定接口的专属解析器，当软件使用特定接口发包或处于 VPN 绕过上下文时生效。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 macOS 里执行 nslookup 或 dig 的结果经常和浏览器 Safari 实际连上的 IP 不一样？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 dig 和 nslookup 是传统 Unix 工具，它们直接读取 /etc/resolv.conf 文件并向第一条 nameserver 发送原始 UDP 53 查询，完全无视 macOS 的 mDNSResponder 分域解析和代理客户端注入的 Supplemental DNS 规则；而 Safari、Chrome 和 curl 则走系统标准 API，由 mDNSResponder 统筹调度。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 的“设定服务顺序”（networksetup -ordernetworkservices）会影响 utun 虚拟网卡吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "系统设置里的网络服务顺序主要控制有线网卡、Wi-Fi 与系统内置 IKEv2/L2TP VPN 接口之间的默认主接口排名。由第三方代理内核通过 PF_SYSTEM 内核控制套接字动态创建的裸 utun 接口通常不出现在服务列表里，它们的流量劫持依靠的是路由表最细前缀匹配（如 1.0.0.0/8 与 128.0.0.0/1 覆盖 0.0.0.0/0）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 异常退出代理软件后，出现“任何网站都打不开但 QQ 能发消息”该怎么一键修复？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "典型原因是异常崩溃时残留在 SystemConfiguration 中的虚拟 DNS（如 198.18.0.2）或残留静态路由未被清理。此时可通过关闭再重新打开 Wi-Fi、在终端运行 sudo killall -HUP mDNSResponder 刷新解析守护进程，或者删除残留的系统 HTTP/SOCKS 代理开关来快速恢复。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 下的 pf (Packet Filter) 防火墙在代理排障中常用于排查什么问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当开启了双防火墙工具（例如 Little Snitch、LuLu、公司端点安全软件 EDR 与代理软件的 TUN 模式）时，数据包在 utun 与 en0 之间转发可能被 pf 拦截或遇到 rdr/nat 锚点规则冲突。用 sudo pfctl -s rules 和 sudo pfctl -s states 可以直接查看系统当前是否有阻断规则卡住流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 macOS 上把代理客户端（Mihomo / Surge）和 Tailscale 无痛共存？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "推荐的工程组合是：在代理客户端中将 Tailscale 的 100.64.0.0/10 网段及 *.ts.net 域名排除在虚拟路由与 FakeIP 之外（加入 tun-excluded-routes / fake-ip-filter），并让 Tailscale 关闭 Accept DNS 或使用非覆写模式；或者反过来让代理软件托管内网 DNS 转发给 100.100.100.100（MagicDNS）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 上怎么用命令行看清楚某个域名究竟通过哪个 utun 或 en0 路由出去？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "排查分两步：先执行 dscacheutil -q host -a name example.com 观察系统 API 返回的真实或 FakeIP 地址；再执行 route -n get 该目标IP，输出中的 interface 字段会明确告诉你内核决定把这个包交由 en0 还是 utun4 发出，gateway 字段则会显示下一跳。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 macOS 上开启了代理客户端的 TUN 模式后，局域网 AirDrop 或隔空投送变慢了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "macOS 的 AirDrop、通用剪贴板和接力功能依赖专用的 awdl0 苹果无线直连虚拟接口及局部多播通道。如果代理软件的策略路由规则写法不够谨慎，或者干扰了本地链路 IPv6 地址段 fe80::/10 与 169.254.0.0/16 的转发状态，就会导致近场点对点握手耗时变长或连接失败。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何彻底核查当前 Mac 究竟有多少个活跃 utun 接口，分别归属哪个进程？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在终端运行 ifconfig -a | grep -A 3 utun 可以看到全部活跃虚拟网卡的编号和分配的隧道 IP；结合命令 sudo lsof -nP | grep utun 或检查系统进程列表，就能精准核对每一个 utun 接口具体是由 Surge、mihomo、Tailscale 还是 iCloud 专用代理（utun 系统隧道）持有的。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">macOS 网络子系统排障</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">macOS 内核深解 · 70</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Darwin utun / scutil --dns / pfctl / mDNSResponder</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        macOS 网络排障深度指南：utun 多网卡排序、scutil --dns Scoped DNS 与 pf 防火墙协同
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        当 MacBook 上同时运行着代理软件 TUN 网卡、Tailscale 组网、公司企业 VPN 以及 iCloud 专用代理时，往往会出现浏览器连不上内网、<code>dig</code> 结果与系统解析不符等诡异故障。本文深入 Darwin 内核路由表、<code>mDNSResponder</code> 与 <code>pf</code> 防火墙，给出一套系统化的诊断工具箱。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">认知纠偏：macOS 的 DNS 并不看 <code>/etc/resolv.conf</code></div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            许多从 Linux 迁移到 Mac 的开发者习惯去翻看 <code>/etc/resolv.conf</code> 并用 <code>nslookup</code> 验证代理是否劫持 DNS，结果频频误判。事实上，macOS 由用户态核心守护进程 <code>mDNSResponder</code> 统筹全部域名解析，并通过 SystemConfiguration 动态数据库按全局、补充域（Supplemental）和接口作用域（Scoped）三层匹配策略执行查询。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Darwin <code>utun</code> 多虚拟网卡分配与路由前缀抢占逻辑
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            macOS 并不需要像 Windows 那样单独安装第三方虚拟网卡驱动（Wintun），XNU 内核原生通过 <code>PF_SYSTEM</code> / <code>SYSPROTO_CONTROL</code>（<code>com.apple.net.utun_control</code>）为任意授权进程按序动态分配 <code>utun0</code>、<code>utun1</code>……<code>utunN</code> 接口。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">常见 <code>utun</code> 持有者</th>
+                                        <th class="p-3 font-semibold">典型地址段 / 路由注入特征</th>
+                                        <th class="p-3 font-semibold">多网卡共存时的常见冲突点</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">系统内置服务（如 Back to My Mac / iCloud 专用代理）</td>
+                                        <td class="p-3">仅占用低编号如 <code>utun0</code>–<code>utun2</code>，常见 fe80 链路地址</td>
+                                        <td class="p-3">基本不抢占默认路由，但与双栈 IPv6 混用时可能干扰检测</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">代理客户端（Surge / Clash / sing-box）</td>
+                                        <td class="p-3">注入 <code>198.18.0.0/15</code> 或拆分路由 <code>0.0.0.0/1</code> + <code>128.0.0.0/1</code></td>
+                                        <td class="p-3">覆盖 <code>default</code> 默认路由，把除了排除列表外的全机流量吸入 TUN</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Tailscale / 企业零信任 VPN</td>
+                                        <td class="p-3">注入 <code>100.64.0.0/10</code> (CGNAT) 与特定公司内网路由表</td>
+                                        <td class="p-3">若同时开启出口节点（Exit Node），会与代理软件的 <code>0/1</code> 路由激烈争抢</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            <strong>关键要点：</strong>路由表遵循最长前缀匹配（LPM）而非简单的“网络服务顺序”。这也是为什么在系统设置的网络面板里把 Wi-Fi 拖到最顶上，依然无法阻止 <code>utun4</code> 里插入的 <code>1.0.0.0/8</code> 或 <code>128.0.0.0/1</code> 抢走流量的原因。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 解读 <code>scutil --dns</code>：全局解析器、Supplemental 与 Scoped 机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当发现浏览器和终端解析不同步、公司内部域名解析失败时，第一条必须敲下的命令就是 <code>scutil --dns</code>。它的输出结构清晰划分了 macOS 解析决策的两个独立维度：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold"><code>scutil --dns</code> 输出区块</th>
+                                        <th class="p-3 font-semibold">关键标识字段</th>
+                                        <th class="p-3 font-semibold">解析器语义与影响范围</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Primary Global Resolver (<code>resolver #1</code>)</td>
+                                        <td class="p-3"><code>flags : Request A records</code>, <code>order : 0</code></td>
+                                        <td class="p-3">全局默认 DNS；开启代理增强模式后，此处常显示 <code>198.18.0.2</code> 等虚拟 DNS</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Supplemental Match Domain (<code>resolver #2+</code>)</td>
+                                        <td class="p-3"><code>domain : ts.net</code> 或 <code>corp.internal</code></td>
+                                        <td class="p-3">补充域名匹配表（类似 Linux split-dns），命中后缀时精准交由对应私有 DNS（如 100.100.100.100）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Scoped Queries (底部区域)</td>
+                                        <td class="p-3"><code>if_index : 14 (en0)</code>, <code>flags : Scoped</code></td>
+                                        <td class="p-3">绑定到特定物理或虚拟接口的本地 DNS；仅在软件显式指定绑定某网卡出站时使用</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            遇到“开了代理软件，Tailscale 的 <code>*.ts.net</code> 域名突然全挂了”时，只需查看 <code>scutil --dns</code> 中是否存在 <code>domain : ts.net</code> 对应 <code>100.100.100.100</code>，并确认代理客户端的虚拟 DNS 未把 <code>ts.net</code> 劫持走，即可精准定位。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 终端黄金排障命令流：路由归属、DNS 缓存与 <code>lsof</code> 溯源
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            放弃只能读 <code>/etc/resolv.conf</code> 的老旧 <code>nslookup</code>，使用 macOS 原生系统工具链直接观测 <code>mDNSResponder</code> 与 XNU 内核真实状态：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">macOS 网络子系统实时诊断命令集</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 使用系统原生解析器查询域名（真实反映浏览器与代理 FakeIP 结果）
+dscacheutil -q host -a name api.anthropic.com
+
+# 2. 追踪具体目标 IP 的实际出站网卡（en0 还是 utun4）与下一跳网关
+route -n get 1.1.1.1
+route -n get 198.18.0.15
+
+# 3. 核对所有 utun 网卡归属哪个后台进程（找出暗中抢路由的软件）
+ifconfig -a | grep -A 3 "utun"
+sudo lsof -nP | grep -E "utun|198\.18\."
+
+# 4. 查看与刷新系统 DNS 缓存及重启 mDNSResponder
+scutil --dns | head -n 45
+sudo dscacheutil -flushcache
+sudo killall -HUP mDNSResponder</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 <code>pf</code> (Packet Filter) 防火墙锚点、NAT 与第三方安全工具冲突
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            macOS 内置传承自 OpenBSD 的 <code>pf</code> 防火墙子系统。虽然普通用户只在系统设置里看见一个开关温和的“应用程序防火墙”（ALF / <code>socketfilterfw</code>），但许多高级虚拟化软件、网络过滤软件（Little Snitch、LuLu）、企业 EDR 客户端以及某些开启内核转发的 TUN 网关工具，都会向 <code>pf</code> 插入隐形锚点（Anchors）。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">核查 macOS pf 防火墙状态与异常拦截规则</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 查看 pf 引擎运行状态及统计丢包数
+sudo pfctl -s info
+
+# 列出主规则集与所有动态加载的子锚点（如 com.apple/* 或第三方 vpn 锚点）
+sudo pfctl -s rules
+sudo pfctl -s Anchors -v
+
+# 检查 NAT / 重定向（rdr）规则是否与代理端口冲突
+sudo pfctl -s nat</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            当发现代理已显示连接成功，但 Mac 上所有 Docker 容器、虚拟机桥接流量或局域网转发数据包在进入 <code>utun</code> 后神秘消失时，用 <code>sudo pfctl -s info</code> 核查计数器是否有大量 <code>block</code> 丢包，往往能立刻揪出是企业安全策略还是失效的残余 <code>rdr</code> 锚点作祟。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 工程避坑：异常退出的残留清理与双 VPN 无痛共存范式
+                        </h2>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>崩溃后的残留系统代理排查：</strong>如果代理软件意外强退，浏览器仍报“代理服务器拒绝连接”，立刻执行 <code>scutil --proxy</code> 查看 <code>HTTPEnable</code> / <code>SOCKSEnable</code> 是否还卡在 <code>1</code>。通过 <code>networksetup -setwebproxystate "Wi-Fi" off</code> 与 <code>networksetup -setsocksfirewallproxystate "Wi-Fi" off</code> 即可秒级恢复。</li>
+                            <li><strong>代理客户端 + Tailscale 共存黄金配置：</strong>代理软件保留默认 <code>0/1</code> 全局路由，但在配置中加入 <code>100.64.0.0/10</code> 到 <code>tun-excluded-routes</code>，并将 <code>*.ts.net</code> 放入 <code>fake-ip-filter</code>；同时在代理核心 DNS 策略中为 <code>*.ts.net</code> 指定上游 <code>100.100.100.100</code>（或关闭 Tailscale 的全局 DNS 覆写），两者即可长期互不干涉、稳定并发。</li>
+                            <li><strong>保留 <code>awdl0</code> 与本地链路畅通：</strong>配置自定义路由排除网段时，切勿粗暴接管 <code>169.254.0.0/16</code>、<code>224.0.0.0/4</code> 与 <code>fe80::/10</code>，以保护隔空投送（AirDrop）、Apple Watch 解锁 Mac 以及局域网打印机 mDNS 自动发现功能。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 macOS 网络与 utun 排障常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 Mac 上同时打开 Clash/Surge 和企业 VPN 或 Tailscale 会出现断网或其中一个失效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这三类工具在 macOS 上都会向内核申请创建 utun 虚拟网卡（如 utun3、utun4），并向系统路由表插入默认路由（0/1 与 128.0/1）以及覆盖系统 DNS。后启动的客户端往往会在路由表和 SystemConfiguration 数据库里夺走默认出口或覆写主 DNS，导致前一个隧道的加密数据包被错送进另一个虚拟网卡引发死循环。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：scutil --dns 输出里的 resolver #1 和 DNS configuration (for scoped queries) 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">前半段展示的是 macOS 全局与补充域（Supplemental）解析器顺序，决定普通应用调用系统库 getaddrinfo 查询域名时的路由；后半段带有 if_index 的 Scoped 查询列表，则是绑定到具体物理网卡（en0）或特定接口的专属解析器，当软件使用特定接口发包或处于 VPN 绕过上下文时生效。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么在 macOS 里执行 nslookup 或 dig 的结果经常和浏览器 Safari 实际连上的 IP 不一样？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 dig 和 nslookup 是传统 Unix 工具，它们直接读取 /etc/resolv.conf 文件并向第一条 nameserver 发送原始 UDP 53 查询，完全无视 macOS 的 mDNSResponder 分域解析和代理客户端注入的 Supplemental DNS 规则；而 Safari、Chrome 和 curl 则走系统标准 API，由 mDNSResponder 统筹调度。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：macOS 的“设定服务顺序”（networksetup -ordernetworkservices）会影响 utun 虚拟网卡吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">系统设置里的网络服务顺序主要控制有线网卡、Wi-Fi 与系统内置 IKEv2/L2TP VPN 接口之间的默认主接口排名。由第三方代理内核通过 PF_SYSTEM 内核控制套接字动态创建的裸 utun 接口通常不出现在服务列表里，它们的流量劫持依靠的是路由表最细前缀匹配（如 1.0.0.0/8 与 128.0.0.0/1 覆盖 0.0.0.0/0）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：macOS 异常退出代理软件后，出现“任何网站都打不开但 QQ 能发消息”该怎么一键修复？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">典型原因是异常崩溃时残留在 SystemConfiguration 中的虚拟 DNS（如 198.18.0.2）或残留静态路由未被清理。此时可通过关闭再重新打开 Wi-Fi、在终端运行 sudo killall -HUP mDNSResponder 刷新解析守护进程，或者删除残留的系统 HTTP/SOCKS 代理开关来快速恢复。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：macOS 下的 pf (Packet Filter) 防火墙在代理排障中常用于排查什么问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当开启了双防火墙工具（例如 Little Snitch、LuLu、公司端点安全软件 EDR 与代理软件的 TUN 模式）时，数据包在 utun 与 en0 之间转发可能被 pf 拦截或遇到 rdr/nat 锚点规则冲突。用 sudo pfctl -s rules 和 sudo pfctl -s states 可以直接查看系统当前是否有阻断规则卡住流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何在 macOS 上把代理客户端（Mihomo / Surge）和 Tailscale 无痛共存？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">推荐的工程组合是：在代理客户端中将 Tailscale 的 100.64.0.0/10 网段及 *.ts.net 域名排除在虚拟路由与 FakeIP 之外（加入 tun-excluded-routes / fake-ip-filter），并让 Tailscale 关闭 Accept DNS 或使用非覆写模式；或者反过来让代理软件托管内网 DNS 转发给 100.100.100.100（MagicDNS）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：macOS 上怎么用命令行看清楚某个域名究竟通过哪个 utun 或 en0 路由出去？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">排查分两步：先执行 dscacheutil -q host -a name example.com 观察系统 API 返回的真实或 FakeIP 地址；再执行 route -n get 该目标IP，输出中的 interface 字段会明确告诉你内核决定把这个包交由 en0 还是 utun4 发出，gateway 字段则会显示下一跳。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么在 macOS 上开启了代理客户端的 TUN 模式后，局域网 AirDrop 或隔空投送变慢了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">macOS 的 AirDrop、通用剪贴板和接力功能依赖专用的 awdl0 苹果无线直连虚拟接口及局部多播通道。如果代理软件的策略路由规则写法不够谨慎，或者干扰了本地链路 IPv6 地址段 fe80::/10 与 169.254.0.0/16 的转发状态，就会导致近场点对点握手耗时变长或连接失败。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何彻底核查当前 Mac 究竟有多少个活跃 utun 接口，分别归属哪个进程？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在终端运行 ifconfig -a | grep -A 3 utun 可以看到全部活跃虚拟网卡的编号和分配的隧道 IP；结合命令 sudo lsof -nP | grep utun 或检查系统进程列表，就能精准核对每一个 utun 接口具体是由 Surge、mihomo、Tailscale 还是 iCloud 专用代理（utun 系统隧道）持有的。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="surge-macos-ios-module-mitm-vif-architecture.html" class="text-cyan-400 hover:underline">Surge Mac VIF 增强模式与 Module 架构 &rarr;</a>
+                            <a href="tailscale-derp-overlay-coexist-proxy-routing.html" class="text-cyan-400 hover:underline">Tailscale 与代理客户端共存路由设计 &rarr;</a>
+                            <a href="windows-wfp-loopback-exemption-uwp-store-fix.html" class="text-cyan-400 hover:underline">Windows WFP 与 UWP 回环隔离修复 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>加密 DNS 传输全对比：DoT、DoH、DoQ（RFC 9250）与 DoH3 握手延迟及防降级实践 - 航线引航</title>
+    <meta name="description" content="深入对比 Do53、DoT（TCP 853）、DoH（HTTP/2 443）、DoQ（RFC 9250 UDP 853）与 DoH3（HTTP/3）的握手机制、队头阻塞消除、0-RTT 恢复特性，并提供 sing-box、Mihomo 与 AdGuard Home 防降级配置方案。">
+    <meta name="keywords" content="DoQ RFC 9250,DoH3,DoT vs DoH,DNS over QUIC,加密 DNS 延迟,sing-box DNS,Mihomo h3,DNS 防降级">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/dns-over-quic-dot-doh-doq-h3-latency-guide">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="加密 DNS 传输全对比：DoT、DoH、DoQ（RFC 9250）与 DoH3 握手延迟及防降级实践 - 航线引航">
+    <meta property="og:description" content="拆解 DoT、DoH、DoQ 与 DoH3 的传输层协议栈差异、队头阻塞与 QUIC 连接迁移表现，附主流核心防降级配置模板。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/dns-over-quic-dot-doh-doq-h3-latency-guide">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "加密 DNS 传输全对比：DoT、DoH、DoQ（RFC 9250）与 DoH3 握手延迟及防降级实践",
+      "description": "深入对比 Do53、DoT（TCP 853）、DoH（HTTP/2 443）、DoQ（RFC 9250 UDP 853）与 DoH3（HTTP/3）的握手机制、队头阻塞消除、0-RTT 恢复特性，并提供 sing-box、Mihomo 与 AdGuard Home 防降级配置方案。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/dns-over-quic-dot-doh-doq-h3-latency-guide"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "DoQ（RFC 9250）与 DoH3 在底层协议栈上有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DoQ（DNS over Dedicated QUIC Connections，RFC 9250）直接将原始 DNS 报文封装在 QUIC 流中，默认监听 UDP 853 端口，ALPN 标识为 doq，没有任何 HTTP 帧头开销；而 DoH3 则是将 RFC 8484 的 HTTP 语义映射到 HTTP/3（QUIC 之上），监听 UDP 443 端口，ALPN 为 h3，携带 QPACK 头部帧但具备极强的 443 端口穿透与伪装能力。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么高并发网页加载时 DoQ 和 DoH3 的尾延迟明显优于 DoT 和普通 DoH？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DoT 与基于 HTTP/2 的传统 DoH 都运行在单条 TCP 连接之上，一旦无线网络发生单个数据包丢失，TCP 内核协议栈会阻塞后续所有域名的 DNS 响应，形成队头阻塞（HoL）。而 DoQ 与 DoH3 为每个 DNS 查询分配独立的 QUIC 双向流，单次丢包仅重传对应流，其余并行解析毫秒级返回。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "移动端在 Wi-Fi 与 5G 之间切换时，为什么 DoQ 比 DoT 更不易断流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "DoT 绑定源 IP 与端口四元组，物理网卡切换会导致原 TCP 连接半开失效并经历重新三次握手与 TLS 握手。DoQ 与 DoH3 依托 QUIC 的 Connection ID（连接标识符）机制实现无感连接迁移，源 IP 变化后无需重建加密会话即可继续复用既有加密通道发送 DNS 查询。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果运营商对 UDP 853 端口限速或阻断，DoQ 会产生什么副作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分校园网或运营商会丢弃非标准 UDP 853 报文。若客户端仅配置单一 DoQ 上游且未设置并发竞速，查询会在 QUIC 握手超时（通常 2 到 5 秒）后失败；若客户端错误配置了自动回退明文 Do53，还会引发静默降级与域名隐私泄露。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 Mihomo（Clash.Meta）中强制上游 DoH 走 HTTP/3（DoH3）且避免静默降级？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Mihomo 的 dns.nameserver 列表中，需在 HTTPS URL 末尾显式附加 #h3=true 参数，例如在 dns.google 查询地址末尾追加 #h3=true 参数。若只写普通 https 链接，Mihomo 默认仅使用 HTTP/2。同时建议将 fallback-filter 与 default-nameserver 配置为可信加密或静态引导 IP，杜绝回落到明文 UDP 53。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 sing-box 中配置 DoH3 或 DoQ 时，如何防止 Bootstrap 引导解析阶段发生循环依赖？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "若上游填写了域名形式（如 dns.adguard-dns.com），sing-box 解析该域名本身需要调用另一个 DNS。最佳实践是在 dns.servers 中优先填写纯 IP 形式的 HTTPS/QUIC 服务器（如 223.5.5.5 或 1.1.1.1 对应的 IP 证书域名配合 domain_resolver 指向直连 IP 上游），从源头消除引导环路与明文引导泄露。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "DoQ 的 0-RTT（Early Data）恢复模式存在哪些安全限制？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "RFC 9250 明确约束 DoQ 服务端与客户端对 0-RTT 数据的处理：由于 0-RTT 报文可能被中间网络设备重放攻击，标准仅允许在 0-RTT 阶段携带无状态、幂等的常规 DNS 查询请求（QUERY），严禁用于修改状态的管理类报文或区传输请求，且服务端必须维护防重放窗口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "代理隧道内转发 DoQ 或 DoH3 是否还有必要？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当 DNS 查询需要经由代理节点出海（避免国内 DNS 污染）时，如果节点本身支持可靠的 UDP 转发（如 Hysteria 2、TUIC 或开启 UDP 的 VLESS/Trojan），使用 DoH3/DoQ 可保留流独立性；但如果代理链路上层经过严格禁 UDP 的中转或 WebSocket，DoQ 会频繁超时，此时应改用 TCP 承载的 DoH（HTTP/2）或远程直连解析。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么国内直连解析阿里云（223.5.5.5）或腾讯云（1.12.12.12）偶尔在 DoH3 上反而比 HTTP/2 慢？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "并非所有公共 DNS 的国内边缘节点都对 UDP 443 开放了完整且低丢包的 QUIC 调度，部分宽带运营商对大流量或高频 UDP 443 存在轻微 QoS 限速。在本地网络直连测试中，建议同时比对 DoH（HTTP/2）与 DoH3 的 95 分位延迟，而非盲目全量开启 h3。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何通过抓包或命令行验证本地代理核心确实协商成功了 DoQ 或 DoH3？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在命令行可使用支持 QUIC 的工具（如 kdig 或 q）测试，例如执行 q @quic://dns.adguard-dns.com example.com 验证 UDP 853 连通性；在服务端或路由器侧抓包时，过滤 udp.port == 853 或 udp.port == 443 且检查 TLS ClientHello 中的 ALPN 扩展是否分别为 doq 或 h3，即可确认未发生向 HTTP/2 或明文 53 的静默降级。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">DNS 传输协议演进</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">DNS 架构深解 · 51</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 7858 / RFC 8484 / RFC 9250 / HTTP/3</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        加密 DNS 传输全对比：DoT、DoH、DoQ（RFC 9250）与 DoH3 握手延迟及防降级实践
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么将域名解析从明文 UDP 53 迁移到加密通道后，网页首包打开反而偶尔变慢？本文从传输层 RTT、TCP 队头阻塞（HoL）、QUIC 0-RTT 与连接迁移机制切入，全面剖析 DoT、DoH、DoQ 与 DoH3 的性能差异，并给出可落地的上游防降级工程模板。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：加密解析的“延迟悖论”与 QUIC 的破局</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            传统 Do53（UDP 53）虽然只需 1 个往返即可拿到 IP，却在中间网络完全裸奔，极易遭遇旁路劫持、NXDOMAIN 注入与运营商广告篡改。早期的加密替代方案 DoT（RFC 7858）与 DoH（RFC 8484）虽然补齐了 TLS 机密性与完整性，却被迫背上了 TCP 三次握手与单流队头阻塞（Head-of-Line Blocking）的包袱。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            随着 IETF 正式发布 DoQ（RFC 9250，DNS over Dedicated QUIC Connections）以及 HTTP/3 在全球公共 DNS 中的普及（DoH3），域名解析终于同时获得了“端到端 TLS 1.3 加密”与“无队头阻塞的 UDP 并发速度”。然而在实际代理分流（sing-box、Mihomo、AdGuard Home）中，如果只开启加密协议却忽略了 UDP QoS 阻断导致的静默回退，整个防污染防线依然形同虚设。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 五代 DNS 传输协议栈与握手开销对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            从物理抓包视角来看，五种主流 DNS 传输方案在封装深度、默认端口、ALPN 协商标识及冷启动往返次数（RTT）上存在显著鸿沟。下表整理了各自的核心协议栈特征：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">协议名称</th>
+                                        <th class="p-3 font-semibold">标准与端口</th>
+                                        <th class="p-3 font-semibold">传输层 / ALPN</th>
+                                        <th class="p-3 font-semibold">冷启动 RTT</th>
+                                        <th class="p-3 font-semibold">队头阻塞</th>
+                                        <th class="p-3 font-semibold">连接迁移</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-300">Do53（传统明文）</td>
+                                        <td class="p-3">RFC 1035 / UDP 53</td>
+                                        <td class="p-3">无加密 UDP</td>
+                                        <td class="p-3 text-emerald-300">1 RTT</td>
+                                        <td class="p-3">无</td>
+                                        <td class="p-3">无状态</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">DoT</td>
+                                        <td class="p-3">RFC 7858 / TCP 853</td>
+                                        <td class="p-3">TCP + TLS 1.3 / <code>dot</code></td>
+                                        <td class="p-3 text-amber-300">2 RTT（TCP+TLS）</td>
+                                        <td class="p-3 text-rose-300">存在（TCP 层）</td>
+                                        <td class="p-3 text-rose-300">不支持</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">DoH（HTTP/2）</td>
+                                        <td class="p-3">RFC 8484 / TCP 443</td>
+                                        <td class="p-3">TCP + TLS + H2 / <code>h2</code></td>
+                                        <td class="p-3 text-amber-300">2 RTT（TCP+TLS）</td>
+                                        <td class="p-3 text-rose-300">存在（TCP 层）</td>
+                                        <td class="p-3 text-rose-300">不支持</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">DoQ</td>
+                                        <td class="p-3">RFC 9250 / UDP 853</td>
+                                        <td class="p-3">QUIC v1 / <code>doq</code></td>
+                                        <td class="p-3 text-emerald-300">1 RTT（复用 0-RTT）</td>
+                                        <td class="p-3 text-emerald-300">已消除（独立流）</td>
+                                        <td class="p-3 text-emerald-300">原生支持</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">DoH3（HTTP/3）</td>
+                                        <td class="p-3">RFC 9114 / UDP 443</td>
+                                        <td class="p-3">QUIC v1 + H3 / <code>h3</code></td>
+                                        <td class="p-3 text-emerald-300">1 RTT（复用 0-RTT）</td>
+                                        <td class="p-3 text-emerald-300">已消除（独立流）</td>
+                                        <td class="p-3 text-emerald-300">原生支持</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            可以看到，DoT 与基于 HTTP/2 的传统 DoH 之所以冷启动多出整整 1 个 RTT，是因为内核必须先完成 TCP SYN/ACK 三次握手，才能由应用层发出 TLS ClientHello；而在支持 QUIC 的 DoQ 与 DoH3 中，TLS 1.3 加密握手直接内嵌在 QUIC Initial 报文内，首包即可同步完成传输与密钥协商，配合历史会话票据（Session Ticket）更可将重连首包压低至 0-RTT。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 队头阻塞消除与弱网并发解析实测机理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            现代单页 Web 应用加载一个主页往往同时触发 15 至 40 个子域名（CDN 静态资源、API、埋点与字体域名）的并发 DNS 请求。如果上游采用 DoT 或基于 HTTP/2 的 DoH，这 40 个请求通常被多路复用到同一条 TCP 长连接中。在丢包率达到 2% 到 5% 的晚高峰跨境线路或电梯弱网环境下，只要其中一个响应分片丢失，操作系统 TCP 接收缓冲区便会强制锁死队列，直到发端超时重传（RTO）补齐该分片后，其余 39 个已经抵达网卡的域名响应才能一起被递交给代理核心。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>DoT / DoH(H2) 单 TCP 复用队列:
+[Stream 1 (丢包等待重传)] &lt;-- 阻塞后续全部 --&gt; [Stream 2 已到达] [Stream 3 已到达]
+
+DoQ / DoH3 独立 QUIC 流调度:
+Stream 0 (Bidirectional): Query A  --&gt; [分片丢失，仅本流触发快速重传]
+Stream 4 (Bidirectional): Query B  --&gt; [毫秒级立即交付 DNS 响应]
+Stream 8 (Bidirectional): Query C  --&gt; [毫秒级立即交付 DNS 响应]</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            DoQ（RFC 9250）将每一个独立的 DNS 查询映射到一个双向 QUIC 流（Client-Initiated Bidirectional Stream），且报文长度使用 2 字节大端无符号整数前缀（与 DNS over TCP 一致），查询结束后立即发送 FIN 关闭该流。由于 QUIC 在用户态对每条流维护独立的偏移重组窗口，某条查询流丢包完全不影响相邻域名的毫秒级交付，P99 尾延迟在弱网下可下降 40% 以上。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 DoQ（UDP 853）与 DoH3（UDP 443）的端口隐蔽性与 QoS 博弈
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            虽然 DoQ 在帧格式上比 DoH3 更轻量（无需 QPACK 压缩 <code>:method</code>、<code>:path</code> 与 <code>accept: application/dns-message</code> 等 HTTP/3 头部字段），但在真实网络环境中，<strong>UDP 853 与 UDP 443 面临着截然不同的防火墙策略</strong>。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>DoQ（UDP 853）的强指纹属性：</strong>UDP 853 是 IANA 专用于 DoQ 的端口，且 TLS ClientHello 内的 ALPN 明确携带 <code>doq</code>。企业内网防火墙、高校网关或部分严格地区网管只需直接封禁目的端口 853（TCP+UDP），即可同时切断 DoT 与 DoQ。</li>
+                            <li><strong>DoH3（UDP 443）的混流优势：</strong>UDP 443 与全球绝大多数支持 HTTP/3 的网站（YouTube、Cloudflare、国内主流视频 CDN）共用端口与 ALPN（<code>h3</code>）。防火墙无法在不误伤正常网页浏览的前提下封杀 UDP 443，因此 DoH3 具有明显更高的可达率。</li>
+                            <li><strong>运营商 UDP QoS 的反制：</strong>部分家宽运营商在晚高峰会对持续 UDP 流执行跨网降权（参考 <a href="quic-v1-rfc9000-udp-throttling-carrier-qos.html" class="text-cyan-400 hover:underline">QUIC v1 与运营商 UDP 限速机制分析</a>）。不过由于 DNS 载荷极小（单次查询通常在 100 至 400 字节），只要不触发高吞吐阈值，多数地区的 DoH3 仍能维持极高可用性；唯一需要警惕的是特定防火墙直接阻断全部 UDP 443，此时必须有安全的 TCP DoH 兜底。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 上游防降级与防 Bootstrap 环路工程实践
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            许多用户配置了加密 DNS，却在抓包时惊讶地发现流量依然走着明文 UDP 53 或退化为 HTTP/2。常见“静默降级”与泄密路径包括：上游 URL 使用域名却用本地明文 DNS 做引导解析（Bootstrap）、未显式强制 QUIC/H3 而默认走 H2、以及当 UDP 853 超时后客户端触发系统级 Fallback 回落明文。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">隐患场景</th>
+                                        <th class="p-3 font-semibold">降级 / 泄露表现</th>
+                                        <th class="p-3 font-semibold">防降级加固手段</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Bootstrap 使用运营商明文</td>
+                                        <td class="p-3">解析 <code>dns.adguard-dns.com</code> 时暴露明文查询甚至拿到错误缓存 IP</td>
+                                        <td class="p-3">引导 DNS 直接填 IP 形式 DoH（如 <code>https://223.5.5.5/dns-query</code> 或 <code>1.1.1.1</code>）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">未显式启用 HTTP/3 参数</td>
+                                        <td class="p-3">Mihomo/Clash 默认仅对 <code>https://</code> 发起 TCP HTTP/2</td>
+                                        <td class="p-3">严格追加 <code>#h3=true</code>；sing-box 使用原生 <code>type: h3</code> 协议字段</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">关闭 QUIC 后的盲目降级</td>
+                                        <td class="p-3">部分路由器固件在 UDP 超时后自动回退至 DHCP 下发的 53 端口</td>
+                                        <td class="p-3">禁止接管未知 DHCP DNS，兜底队列只允许包含加密 TCP DoH 或 DoT</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 sing-box、Mihomo 与 AdGuard Home 实战配置模板
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            以下分别给出三大主流开源组件启用 DoQ / DoH3 且规避明文 Bootstrap 泄露的标准配置示例（配合 <a href="mosdns-dns-cache-china-ip-ecs-pipeline.html" class="text-cyan-400 hover:underline">MosDNS 缓存分流管道</a> 或 <a href="adguard-home-upstream-proxy-dns-split-guide.html" class="text-cyan-400 hover:underline">AdGuard Home 上游分离架构</a> 效果最佳）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. sing-box v1.12+ 原生 DoQ / DoH3（h3）与防环路配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "dns": {
+    "servers": [
+      {
+        "tag": "local-doh3",
+        "type": "h3",
+        "server": "223.5.5.5",
+        "path": "/dns-query",
+        "tls": { "server_name": "dns.alidns.com" }
+      },
+      {
+        "tag": "remote-doq",
+        "type": "quic",
+        "server": "dns.adguard-dns.com",
+        "server_port": 853,
+        "domain_resolver": "local-doh3",
+        "detour": "proxy-out"
+      },
+      {
+        "tag": "remote-doh3-fallback",
+        "type": "h3",
+        "server": "1.1.1.1",
+        "path": "/dns-query",
+        "detour": "proxy-out"
+      }
+    ],
+    "final": "remote-doq"
+  }
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">2. Mihomo（Clash.Meta）强制 DoH3 与 DoQ 混合配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>dns:
+  enable: true
+  enhanced-mode: fake-ip
+  default-nameserver:
+    - https://223.5.5.5/dns-query
+    - tls://119.29.29.29:853
+  nameserver:
+    - https://dns.alidns.com/dns-query#h3=true
+    - quic://dns.adguard-dns.com:853
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query#h3=true
+  nameserver-policy:
+    "geosite:geolocation-!cn":
+      - "https://dns.google/dns-query#h3=true&PROXY"
+      - "https://1.1.1.1/dns-query#PROXY"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于本地自建 AdGuard Home 作为家庭网络统一 DNS 入口的场景，可在上游框填写 <code>quic://dns.adguard-dns.com</code> 或 <code>h3://dns.google/dns-query</code>，并在“Bootstrap DNS 服务器”中同样填入加密 IP 上游 <code>https://223.5.5.5/dns-query</code>，同时在“上游模式”选择<strong>并行请求</strong>，即可在兼顾 0-RTT 极速的同时彻底阻断明文泄露。
+                        </p>
+                    </section>
+
+                    <!-- 第六章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            六、 命令行核验与常见故障排查清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            上线配置后切勿仅凭浏览器能打开网页就认为加密协商成功，务必通过底层 CLI 工具与流量抓取核验实际生效协议：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">使用 q 与 kdig 实测 DoQ / DoH3 握手耗时与 ALPN</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 验证 DoQ (RFC 9250 UDP 853) 连通性与真实耗时
+kdig +quic @94.140.14.14 +stats www.cloudflare.com A
+
+# 2. 使用 q 工具实测 DoH3 (HTTP/3 over QUIC)
+q @https://dns.google/dns-query --http3 example.com AAAA
+
+# 3. Linux 下使用 tcpdump 确认是否存在残留 UDP 53 明文泄露
+tcpdump -i any -nn "udp port 53 and not host 127.0.0.1"</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>故障 1：DoQ 持续超时但 DoH（H2）正常：</strong>多为当前出口路由或校园网封锁 UDP 853，或代理节点未开启 UDP 转发（参考 <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">Fake-IP 与 Redir-Host 防 DNS 泄露实操</a>）。应切换为 UDP 443 端口的 DoH3，或将远程加密 DNS 改走 TCP DoH。</li>
+                            <li><strong>故障 2：启用 DoH3 后内网日志频繁报 QUIC handshake timeout：</strong>先确认本地防火墙（如 nftables/ufw）或旁路由策略路由是否放行了目的端口 UDP 443；部分机场节点在晚高峰会直接丢弃小包 QUIC，此时将出国 DNS 回落至 TCP DoH 反而更稳。</li>
+                            <li><strong>故障 3：IPv6 环境下加密解析反而变慢：</strong>检查本地 ISP 是否仅分配了伪 IPv6 或残缺路由，导致 QUIC 优先尝试 AAAA 记录对应的 IPv6 地址并消耗 300ms Happy Eyeballs 回退窗口，建议在核对后按需设置 <code>prefer_ipv4</code> 策略。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            七、 加密 DNS 协议常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：DoQ（RFC 9250）与 DoH3 在底层协议栈上有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DoQ（DNS over Dedicated QUIC Connections，RFC 9250）直接将原始 DNS 报文封装在 QUIC 流中，默认监听 UDP 853 端口，ALPN 标识为 doq，没有任何 HTTP 帧头开销；而 DoH3 则是将 RFC 8484 的 HTTP 语义映射到 HTTP/3（QUIC 之上），监听 UDP 443 端口，ALPN 为 h3，携带 QPACK 头部帧但具备极强的 443 端口穿透与伪装能力。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么高并发网页加载时 DoQ 和 DoH3 的尾延迟明显优于 DoT 和普通 DoH？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DoT 与基于 HTTP/2 的传统 DoH 都运行在单条 TCP 连接之上，一旦无线网络发生单个数据包丢失，TCP 内核协议栈会阻塞后续所有域名的 DNS 响应，形成队头阻塞（HoL）。而 DoQ 与 DoH3 为每个 DNS 查询分配独立的 QUIC 双向流，单次丢包仅重传对应流，其余并行解析毫秒级返回。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：移动端在 Wi-Fi 与 5G 之间切换时，为什么 DoQ 比 DoT 更不易断流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">DoT 绑定源 IP 与端口四元组，物理网卡切换会导致原 TCP 连接半开失效并经历重新三次握手与 TLS 握手。DoQ 与 DoH3 依托 QUIC 的 Connection ID（连接标识符）机制实现无感连接迁移，源 IP 变化后无需重建加密会话即可继续复用既有加密通道发送 DNS 查询。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：如果运营商对 UDP 853 端口限速或阻断，DoQ 会产生什么副作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分校园网或运营商会丢弃非标准 UDP 853 报文。若客户端仅配置单一 DoQ 上游且未设置并发竞速，查询会在 QUIC 握手超时（通常 2 到 5 秒）后失败；若客户端错误配置了自动回退明文 Do53，还会引发静默降级与域名隐私泄露。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如何在 Mihomo（Clash.Meta）中强制上游 DoH 走 HTTP/3（DoH3）且避免静默降级？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Mihomo 的 dns.nameserver 列表中，需在 HTTPS URL 末尾显式附加 #h3=true 参数，例如在 dns.google 查询地址末尾追加 #h3=true 参数。若只写普通 https 链接，Mihomo 默认仅使用 HTTP/2。同时建议将 fallback-filter 与 default-nameserver 配置为可信加密或静态引导 IP，杜绝回落到明文 UDP 53。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在 sing-box 中配置 DoH3 或 DoQ 时，如何防止 Bootstrap 引导解析阶段发生循环依赖？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">若上游填写了域名形式（如 dns.adguard-dns.com），sing-box 解析该域名本身需要调用另一个 DNS。最佳实践是在 dns.servers 中优先填写纯 IP 形式的 HTTPS/QUIC 服务器（如 223.5.5.5 或 1.1.1.1 对应的 IP 证书域名配合 domain_resolver 指向直连 IP 上游），从源头消除引导环路与明文引导泄露。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：DoQ 的 0-RTT（Early Data）恢复模式存在哪些安全限制？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">RFC 9250 明确约束 DoQ 服务端与客户端对 0-RTT 数据的处理：由于 0-RTT 报文可能被中间网络设备重放攻击，标准仅允许在 0-RTT 阶段携带无状态、幂等的常规 DNS 查询请求（QUERY），严禁用于修改状态的管理类报文或区传输请求，且服务端必须维护防重放窗口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：代理隧道内转发 DoQ 或 DoH3 是否还有必要？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当 DNS 查询需要经由代理节点出海（避免国内 DNS 污染）时，如果节点本身支持可靠的 UDP 转发（如 Hysteria 2、TUIC 或开启 UDP 的 VLESS/Trojan），使用 DoH3/DoQ 可保留流独立性；但如果代理链路上层经过严格禁 UDP 的中转或 WebSocket，DoQ 会频繁超时，此时应改用 TCP 承载的 DoH（HTTP/2）或远程直连解析。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么国内直连解析阿里云（223.5.5.5）或腾讯云（1.12.12.12）偶尔在 DoH3 上反而比 HTTP/2 慢？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">并非所有公共 DNS 的国内边缘节点都对 UDP 443 开放了完整且低丢包的 QUIC 调度，部分宽带运营商对大流量或高频 UDP 443 存在轻微 QoS 限速。在本地网络直连测试中，建议同时比对 DoH（HTTP/2）与 DoH3 的 95 分位延迟，而非盲目全量开启 h3。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何通过抓包或命令行验证本地代理核心确实协商成功了 DoQ 或 DoH3？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在命令行可使用支持 QUIC 的工具（如 kdig 或 q）测试，例如执行 q @quic://dns.adguard-dns.com example.com 验证 UDP 853 连通性；在服务端或路由器侧抓包时，过滤 udp.port == 853 或 udp.port == 443 且检查 TLS ClientHello 中的 ALPN 扩展是否分别为 doq 或 h3，即可确认未发生向 HTTP/2 或明文 53 的静默降级。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="mosdns-dns-cache-china-ip-ecs-pipeline.html" class="text-cyan-400 hover:underline">MosDNS 缓存、ECS 与分流管道详解 &rarr;</a>
+                            <a href="adguard-home-upstream-proxy-dns-split-guide.html" class="text-cyan-400 hover:underline">AdGuard Home 上游分流实战 &rarr;</a>
+                            <a href="quic-v1-rfc9000-udp-throttling-carrier-qos.html" class="text-cyan-400 hover:underline">QUIC v1 与运营商 UDP QoS 博弈 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">DNS 防泄露与客户端安全配置指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

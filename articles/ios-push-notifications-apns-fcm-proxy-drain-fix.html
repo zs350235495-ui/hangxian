@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>移动端后台推送：APNs TCP 5223 与 FCM TCP 5228 长连接分流与耗电权衡 - 航线引航</title>
+    <meta name="description" content="剖析 iOS APNs（TCP 5223）与 Android FCM（TCP 5228）系统级推送长连接机理，解释开启代理 TUN 后手机发热耗电的原因，并给出 Surge、Stash 与 Clash Meta 的推送分流实战配置。">
+    <meta name="keywords" content="APNs 5223,FCM 5228,手机代理耗电,iOS 后台推送延迟,Surge 推送分流,Clash 推送直连,移动端长连接">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/ios-push-notifications-apns-fcm-proxy-drain-fix">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="移动端后台推送：APNs TCP 5223 与 FCM TCP 5228 长连接分流与耗电权衡 - 航线引航">
+    <meta property="og:description" content="详解 APNs TCP 5223 与 FCM TCP 5228 持久连接工作机制，定位代理导致的推送延迟与待机耗电问题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/ios-push-notifications-apns-fcm-proxy-drain-fix">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "移动端后台推送：APNs TCP 5223 与 FCM TCP 5228 长连接分流与耗电权衡",
+      "description": "剖析 iOS APNs（TCP 5223）与 Android FCM（TCP 5228）系统级推送长连接机理，解释开启代理 TUN 后手机发热耗电的原因，并给出 Surge、Stash 与 Clash Meta 的推送分流实战配置。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/ios-push-notifications-apns-fcm-proxy-drain-fix"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么开启手机全局代理后，待机一晚掉电明显增加？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "待机状态下系统原本可将基带移入低功耗睡眠，仅依靠运营商 NAT 超时前的长周期心跳维持 APNs 或 FCM。一旦推送流量或后台同步流量经过本地 Network Extension 虚拟网卡，任何保活包或断线重连都会唤醒手机主处理器和代理进程，引发高频唤醒耗电。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 的 APNs 为什么默认使用 TCP 5223 端口而不是 443？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "5223 是 Apple 长期保留的专用二进制推送长连接端口，协议开销极低。当设备处于封锁非标端口的企业 Wi-Fi 时，iOS 会自动尝试回退到 TCP 443 与 push.apple.com 建立通道，但优先连接始终为 5223。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "APNs 推送流量应该走直连（DIRECT）还是走代理节点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "绝大多数情况下建议走 DIRECT 直连。Apple 在国内运营商网络下对 push.apple.com 节点具备较好的可达性，且 iOS 原生内核直接维护直连长连接时能最大化省电；只有在极少数本地网络阻断 5223/443 或路由器故障场景下才需走代理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Android 设备的 FCM（TCP 5228）为什么必须走代理才能收到海外 App 通知？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Google Play 服务中的 FCM 客户端需要连接 mtalk.google.com 的 TCP 5228（或备用 5229/5230）端口。在常规国内运营商网络下，mtalk.google.com 长期处于不可达状态，若不将 FCM 分流到稳定代理节点，Android 将无法实时接收海外应用推送。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么同样走代理，FCM 在某些节点上过十几分钟就收不到消息了？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常与代理服务器或中转链路的 TCP 空闲超时（Idle Timeout）有关。FCM 默认心跳间隔最长可达 15 到 28 分钟，而许多中转转发网关的 TCP 状态超时仅为 180 秒或 300 秒，中间静默丢弃会话后客户端却未立即感知，导致推送僵死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 在锁屏期间，代理 App 的 TUN 隧道会被系统休眠吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Network Extension（Packet Tunnel Provider）进程本身具有后台运行权限，但在锁屏且无活跃流量时，iOS 系统可能抑制部分非关键定时器；若配置了频繁的节点延迟测速或短周期连接保活，则会阻止系统进入深度休眠，加剧发热。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Surge 或 Stash 中如何强制让 APNs 彻底绕过本地虚拟网卡？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了在规则最顶部放行 push.apple.com 及 17.0.0.0/8 网段为 DIRECT 外，还需要在客户端的 tun-excluded-routes 或 skip-proxy 中排除 17.0.0.0/8，或关闭兼容设置中接管系统核心服务的选项，确保操作系统直接与基带交互。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Telegram 或微信收到通知后点进去依然要“收取中”，是什么原因？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通知栏弹窗走的是 APNs 或 FCM 系统通道，而点开 App 后拉取完整聊天记录与图片媒体使用的是 App 自身的业务连接。如果推送通道通畅但 App 业务域名分流节点卡顿或 DNS 失败，就会出现有弹窗却刷不出内容的现象。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果代理规则中把 5228 端口设为 PROXY，如何避免每次切换节点都打断 FCM？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最佳做法是为 mtalk.google.com 与 alt1-mtalk 到 alt8-mtalk 域名单独指定一个长期稳定的高可用故障转移组，而不是放在频繁按延迟自动测速切换的 url-test 组中，同时关闭不必要的低阈值主动重选。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在蜂窝移动网络与 Wi-Fi 之间切换时，推送为什么经常延迟几十秒？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "网络切换会导致旧接口 IP 失效，原有 TCP 5223 或 5228 长连接半开挂起。系统推送守护进程需要等待探测失败或系统网络变化广播，并在新代理隧道重新初始化 DNS 与 TLS 握手后，才能完成新一轮令牌注册。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">移动端网络与功耗调优</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">移动端功耗调优 · 02</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心通道：APNs TCP 5223 / FCM TCP 5228</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        移动端后台推送：APNs TCP 5223 与 FCM TCP 5228 长连接分流与耗电权衡
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么开了代理待机一晚手机会莫名掉电 15%，或者海外消息总是慢半拍甚至彻底失联？根本矛盾在于系统级推送长连接的心跳节奏与代理隧道的唤醒机制发生了碰撞。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- Chapter 1 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 系统级单通道推送机理：APNs 与 FCM 如何省电
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果手机上安装的 50 个应用各自维持一条后台 TCP 心跳，电池会在几小时内耗尽。为此，Apple 与 Google 分别在系统层设计了共享单通道推送守护进程：iOS 的 <code>apsd</code>（Apple Push Notification service）与 Android Google Play Services 内的 <code>GmsCore</code>（Firebase Cloud Messaging）。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论手机处于熄屏还是后台冻结状态，操作系统都由基带协处理器与系统守护进程联合维持<strong>唯一一条全局 TLS 持久连接</strong>。业务 App 本身被挂起释放，直到推送服务器下发通知载荷，系统才在几百毫秒内临时唤醒目标 App 或直接弹窗渲染。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 2 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 端口与协议特征剖析：TCP 5223 与 TCP 5228 的传输细节
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            两条推送通道虽然概念相似，但在端口设计、域名解析及国内网络可达性上截然不同，直接决定了代理规则该如何拆解：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">技术维度</th>
+                                        <th class="p-3 font-semibold">Apple APNs (iOS / macOS)</th>
+                                        <th class="p-3 font-semibold">Google FCM (Android GMS)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">主用目标端口</td>
+                                        <td class="p-3 font-mono text-cyan-300">TCP 5223（受阻时回退 TCP 443）</td>
+                                        <td class="p-3 font-mono text-cyan-300">TCP 5228（备用 5229 / 5230）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">核心调度域名</td>
+                                        <td class="p-3 font-mono text-xs">courier.push.apple.com / init.push.apple.com</td>
+                                        <td class="p-3 font-mono text-xs">mtalk.google.com / alt1-mtalk.google.com</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">所属 IP 网段特征</td>
+                                        <td class="p-3">固定归属 Apple <code>17.0.0.0/8</code> 自治域</td>
+                                        <td class="p-3">Google AS15169 全球 Anycast 段</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">国内直连可达性</td>
+                                        <td class="p-3 text-emerald-300">直连可达，多地具备就近接入点</td>
+                                        <td class="p-3 text-rose-300">常规宽带/蜂窝直连不可达，必须走代理</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">典型保活心跳间隔</td>
+                                        <td class="p-3">自适应动态探测（10 至 20 分钟以上）</td>
+                                        <td class="p-3">Wi-Fi 约 15 分钟 / 蜂窝网络约 28 分钟</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 3 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 隧道接管后的耗电放大机制：CPU 唤醒与心跳错配
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为什么“原本只需一条系统连接”，一旦套上代理 TUN 模式就会明显费电？核心原因来自三个链路效应的叠加：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>用户态虚拟网卡中断开销：</strong>手机开启代理后，系统通过 <code>utun</code>（iOS）或 <code>VpnService</code>（Android）捕获 IP 数据包，经 IPC 传递给用户态的代理核心（如 Mihomo、sing-box 或 Surge），完成二次加密后再交给物理网卡发送。这意味着即使一个极小的 40 字节心跳包，也要唤醒应用处理器（AP）与网络扩展进程。</li>
+                            <li><strong>节点超时低于系统心跳：</strong>FCM 蜂窝下心跳周期长达 28 分钟，而大量廉价中转机房或 NAT 网关的 TCP 状态跟踪超时只有 180 秒到 600 秒。中转悄悄回收连接后，手机端并不知情，导致推送进入长达半小时的“假在线黑洞”，或者在高频失败重连中不断拉起射频模块。</li>
+                            <li><strong>高频后台测速干扰睡眠：</strong>若客户端开启了间隔过短的自动测速（<code>url-test</code>），哪怕屏幕熄灭，定时器也会周期性向所有节点发 TLS 探测，阻止 SoC 进入深度休眠（Deep Sleep）。</li>
+                        </ul>
+                    </section>
+
+                    <!-- Chapter 4 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 直连 vs 代理：延迟、到达率与电池续航的工程权衡
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在移动端编写分流策略时，不应把 APNs 与 FCM 一刀切地并入“全部代理”或“全部直连”。两者的最优选型完全不同：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">分流方案</th>
+                                        <th class="p-3 font-semibold">待机功耗影响</th>
+                                        <th class="p-3 font-semibold">推送实时性</th>
+                                        <th class="p-3 font-semibold">适用条件与风险提示</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">iOS APNs 完全绕过 TUN (直连)</td>
+                                        <td class="p-3">极低（与未开代理接近）</td>
+                                        <td class="p-3">极佳（毫秒级唤醒）</td>
+                                        <td class="p-3">推荐默认方案；仅在公司内网封锁 5223 时失效</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">iOS APNs 强制走 PROXY</td>
+                                        <td class="p-3">明显升高（基带频繁重连）</td>
+                                        <td class="p-3">受制于节点稳定性</td>
+                                        <td class="p-3">换节点或断流瞬间易漏接推送信令</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Android FCM 绑定专属稳态节点</td>
+                                        <td class="p-3">可控（中等）</td>
+                                        <td class="p-3">稳定（依赖长连接保活）</td>
+                                        <td class="p-3">必须绑定不频繁切换且 TCP Keepalive 充足的节点</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Android FCM 随动态测速组频繁跳转</td>
+                                        <td class="p-3">高（反复断线重新握手）</td>
+                                        <td class="p-3">极差（消息大面积延迟）</td>
+                                        <td class="p-3">每次测速切节点都会掐断 TCP 5228 现有会话</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 5 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Surge / Stash / Clash Meta 分流规则与排查配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 iOS（Surge / Stash / Shadowrocket）上，不仅要在规则中对 <code>push.apple.com</code> 设置 <code>DIRECT</code>，还必须把 Apple 的 <code>17.0.0.0/8</code>（至少涵盖推送相关子网）或推送域名列入路由排除，避免流量进入虚拟网卡。对于 Android 设备的 FCM，则应将其锁定到 <code>fallback</code> 高可用组，避免被延迟测速波动震断。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">Surge / Stash (iOS) 绕过 APNs 虚拟网卡核心配置片段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[General]
+# 将 Apple 推送域名及网段排除出本地 TUN，由系统内核直接发往物理网卡
+skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, *.push.apple.com
+tun-excluded-routes = 17.248.128.0/18, 17.249.0.0/16, 17.252.0.0/16, 17.57.144.0/22
+
+[Rule]
+DOMAIN-SUFFIX,push.apple.com,DIRECT
+DST-PORT,5223,DIRECT</code></pre>
+                            <p class="text-xs font-semibold text-cyan-300 pt-2">Clash Meta / Mihomo (Android) FCM 稳态代理与防休眠唤醒配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 开启 TCP Keepalive 防止中转网关静默掐断 5228 长连接
+keep-alive-interval: 30
+keep-alive-idle: 600
+
+proxy-groups:
+  # 专供推送使用的故障转移组，切勿用短周期 url-test
+  - name: FCM-Stable
+    type: fallback
+    url: https://cp.cloudflare.com/generate_204
+    interval: 900
+    proxies:
+      - HK-IEPL-01
+      - SG-IEPL-02
+
+rules:
+  - DOMAIN,mtalk.google.com,FCM-Stable
+  - DOMAIN-REGEX,^alt\d+-mtalk\.google\.com$,FCM-Stable
+  - DST-PORT,5228,FCM-Stable
+  - DST-PORT,5229,FCM-Stable
+  - DST-PORT,5230,FCM-Stable</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 iOS 上如果需要进一步排查后台电量消耗，可以结合 Shadowrocket 的按需连接与 DNS 分流进一步优化，具体规则设计见 <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket iOS 按需连接与省电规则指南</a>，以及 <a href="stash-ios-macos-rule-provider-tun-guide.html" class="text-cyan-400 hover:underline">Stash iOS/macOS TUN 排除与规则集实践</a>。若需要通过桌面端或路由器统一调优，也可以参考 <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Clash TUN 模式网卡性能调优</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 移动端推送与耗电常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么开启手机全局代理后，待机一晚掉电明显增加？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">待机状态下系统原本可将基带移入低功耗睡眠，仅依靠运营商 NAT 超时前的长周期心跳维持 APNs 或 FCM。一旦推送流量或后台同步流量经过本地 Network Extension 虚拟网卡，任何保活包或断线重连都会唤醒手机主处理器和代理进程，引发高频唤醒耗电。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：iOS 的 APNs 为什么默认使用 TCP 5223 端口而不是 443？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">5223 是 Apple 长期保留的专用二进制推送长连接端口，协议开销极低。当设备处于封锁非标端口的企业 Wi-Fi 时，iOS 会自动尝试回退到 TCP 443 与 push.apple.com 建立通道，但优先连接始终为 5223。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：APNs 推送流量应该走直连（DIRECT）还是走代理节点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">绝大多数情况下建议走 DIRECT 直连。Apple 在国内运营商网络下对 push.apple.com 节点具备较好的可达性，且 iOS 原生内核直接维护直连长连接时能最大化省电；只有在极少数本地网络阻断 5223/443 或路由器故障场景下才需走代理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Android 设备的 FCM（TCP 5228）为什么必须走代理才能收到海外 App 通知？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Google Play 服务中的 FCM 客户端需要连接 mtalk.google.com 的 TCP 5228（或备用 5229/5230）端口。在常规国内运营商网络下，mtalk.google.com 长期处于不可达状态，若不将 FCM 分流到稳定代理节点，Android 将无法实时接收海外应用推送。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么同样走代理，FCM 在某些节点上过十几分钟就收不到消息了？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常与代理服务器或中转链路的 TCP 空闲超时（Idle Timeout）有关。FCM 默认心跳间隔最长可达 15 到 28 分钟，而许多中转转发网关的 TCP 状态超时仅为 180 秒或 300 秒，中间静默丢弃会话后客户端却未立即感知，导致推送僵死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：iOS 在锁屏期间，代理 App 的 TUN 隧道会被系统休眠吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Network Extension（Packet Tunnel Provider）进程本身具有后台运行权限，但在锁屏且无活跃流量时，iOS 系统可能抑制部分非关键定时器；若配置了频繁的节点延迟测速或短周期连接保活，则会阻止系统进入深度休眠，加剧发热。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：Surge 或 Stash 中如何强制让 APNs 彻底绕过本地虚拟网卡？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了在规则最顶部放行 push.apple.com 及 17.0.0.0/8 网段为 DIRECT 外，还需要在客户端的 tun-excluded-routes 或 skip-proxy 中排除 17.0.0.0/8，或关闭兼容设置中接管系统核心服务的选项，确保操作系统直接与基带交互。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Telegram 或微信收到通知后点进去依然要“收取中”，是什么原因？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通知栏弹窗走的是 APNs 或 FCM 系统通道，而点开 App 后拉取完整聊天记录与图片媒体使用的是 App 自身的业务连接。如果推送通道通畅但 App 业务域名分流节点卡顿或 DNS 失败，就会出现有弹窗却刷不出内容的现象。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：如果代理规则中把 5228 端口设为 PROXY，如何避免每次切换节点都打断 FCM？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最佳做法是为 mtalk.google.com 与 alt1-mtalk 到 alt8-mtalk 域名单独指定一个长期稳定的高可用故障转移组，而不是放在频繁按延迟自动测速切换的 url-test 组中，同时关闭不必要的低阈值主动重选。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在蜂窝移动网络与 Wi-Fi 之间切换时，推送为什么经常延迟几十秒？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">网络切换会导致旧接口 IP 失效，原有 TCP 5223 或 5228 长连接半开挂起。系统推送守护进程需要等待探测失败或系统网络变化广播，并在新代理隧道重新初始化 DNS 与 TLS 握手后，才能完成新一轮令牌注册。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket 按需连接与省电配置 &rarr;</a>
+                            <a href="stash-ios-macos-rule-provider-tun-guide.html" class="text-cyan-400 hover:underline">Stash iOS/macOS 规则与 TUN 排除 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">TUN 模式虚拟网卡深度解析 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海网络避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Apple TV tvOS 17+ 代理架构实战：官方 sing-box 客户端 vs 旁路由网关、4K 媒体分流与 50MB 内存红线 - 航线引航</title>
+    <meta name="description" content="深度对比 Apple TV (tvOS 17+) 原生 NetworkExtension 架构下官方 sing-box 客户端与传统局域网旁路由网关的延迟、4K HDR 流媒体分流稳定性、TUN 内存 50MB 硬限制以及家庭中枢 HomeKit 共存策略。">
+    <meta name="keywords" content="Apple TV tvOS sing-box,tvOS 17 代理,Apple TV 旁路由对比,tvOS NetworkExtension 50MB 内存限制,4K 流媒体分流,Apple TV 家庭中枢">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sing-box-ios-tvos-apple-tv-gateway-mode">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Apple TV tvOS 17+ 代理架构实战：官方 sing-box 客户端 vs 旁路由网关、4K 媒体分流与 50MB 内存红线 - 航线引航">
+    <meta property="og:description" content="剖析 tvOS 17+ 官方 sing-box 图形客户端的 NEPacketTunnelProvider 机制、50MB 内存压缩手段以及与物理旁路由网关的架构优劣对比。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sing-box-ios-tvos-apple-tv-gateway-mode">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Apple TV tvOS 17+ 代理架构实战：官方 sing-box 客户端 vs 旁路由网关、4K 媒体分流与 50MB 内存红线",
+      "description": "深度对比 Apple TV (tvOS 17+) 原生 NetworkExtension 架构下官方 sing-box 客户端与传统局域网旁路由网关的延迟、4K HDR 流媒体分流稳定性、TUN 内存 50MB 硬限制以及家庭中枢 HomeKit 共存策略。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sing-box-ios-tvos-apple-tv-gateway-mode"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 Apple TV 在升级到 tvOS 17 之后才可以直接运行 sing-box 等 VPN 客户端？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 tvOS 17 之前，苹果未向第三方开发者开放 tvOS 系统的 NetworkExtension 框架与虚拟网卡扩展接口，用户只能依赖修改路由器网关或部署旁路由设备接管流量。tvOS 17 正式开放了面向流媒体和企业应用的 VPN 扩展接口，使得官方 sing-box、Shadowrocket、Stash 与 Surge 得以直接在电视盒子内部拉起 TUN 隧道。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 和 tvOS 的 NetworkExtension 为什么存在严格的内存红线？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "苹果操作系统为保障前台影音播放或应用流畅度，对后台常驻的 NEPacketTunnelProvider 进程施加了极严苛的 Jetsam 内存上限（iOS 与 tvOS 均在 50 MB 左右触发系统强制查杀）。一旦 sing-box 在加载庞大规则集或高并发下载时内存超标，系统会瞬间杀掉隧道扩展，导致电视正在播放的 4K 视频中断。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 tvOS 版 sing-box 中把内存占用压制在 50MB 安全线以下？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "核心原则是裁剪冗余规则并开启 Go 内存限制参数。tvOS 配置中切勿同时引用上百兆的全量传统数据库，而应改用按需编译的二进制 SRS 规则集且仅保留媒体、AI 与基础直连分类；同时在客户端设置中启用“内存限制”（GOMEMLIMIT 约 35-40 MiB）与适度关闭不必要的历史连接追踪日志。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Apple TV 开启 sing-box 之后，为什么 iPhone 与其他 HomeKit 设备无法正常控制电视或隔空播放？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "隔空播放 AirPlay 与家庭中枢 HomeKit 严重依赖局域网二层 mDNS 多播发现及局域网直连。如果在 sing-box 配置里没有正确排除私网网段与 224.0.0.0/4 组播地址，或者开启了激进的全局拦截，Apple TV 的本地服务发现就会被虚拟网卡吞噬。务必在配置中打开 includeAllNetworks 排除局域网或放行私有 CIDR。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "官方 sing-box for tvOS 与 iPhone 端是如何同步配置文件的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "由于电视端没有键盘且不支持复杂文件管理，官方 sing-box 利用同一 Apple ID 下的 iCloud Drive 或局域网内扫码下发功能，让用户在 iPhone 或 Mac 端调试好 JSON 配置后，通过 iCloud 同步或本地 HTTP 推送直达 Apple TV，极大降低了遥控器逐字编辑的门槛。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "观看 Netflix、Disney+ 和 YouTube 4K HDR 时，原生客户端与旁路由网关谁更稳？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在电视码率稳定在 25–40 Mbps 的日常流媒体播放下，只要做好内存控制，Apple TV 自身的 A15 等高性能芯片运行原生 sing-box 极其流畅，完全不依赖额外硬件。但如果电视同时承担高并发 PT 下载投屏或需要把局域网多台电视、游戏机统一接入固定代理出口，硬件旁路由的零内存限制与独立网卡优势依然明显。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 Apple TV 用 sing-box 看 Netflix 偶尔会报错代理或仅显示自制剧？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Netflix 不仅检测出口 IP 纯净度，还会校验 DNS 请求出口是否与视频 CDN 请求出口同属一个地区。如果在 tvOS 配置中误将 netflix.com 与 nflxvideo.net 拆分成不同代理组，或 DNS 解析走了本地直连，就会触发地区不一致风控。必须确保所有 Netflix 相关域名与解析都固定收敛在同一个解锁节点上。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "tvOS 运行 sing-box 时需要像旁路由一样配置静态 IP 和修改网关吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "完全不需要。运行机内原生客户端时，Apple TV 直接通过主路由 DHCP 获取正常的局域网 IP、网关和 DNS，所有代理与分流全部在系统内部 TUN 层完成。这也避免了旁路由故障时导致整台电视彻底失联、需要拿起遥控器手动改回网关的麻烦。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Apple TV 既做 HomeKit 家庭中枢又跑 sing-box，会不会影响外网远程控制家里智能家居？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "有可能产生延迟或转发绕行。HomeKit 远程中枢通过 Apple Push 及 iCloud 中继通道与境外或境内果粉服务器通信，若 Apple 推送与 iCloud 域名被盲目送往远端低质量节点，智能家居响应会明显变慢。在 tvOS 分流策略中，将 Apple 系统服务及私有局域网网段设为直连可保持毫秒级响应。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 iOS 与 tvOS 官方 sing-box 中启用“按需连接”实现开机自动联网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "打开 sing-box 应用设置并开启“按需连接”（On Demand）规则，勾选在连接 Wi-Fi 或以太网接口时自动激活 VPN 隧道。配置完成后，即便 Apple TV 经历断电重启或系统小版本更新，只要接入家庭网络，NetworkExtension 就会在后台自动拉起隧道，无需每次手动打开客户端开关。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">tvOS 与家庭网关架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Apple TV 架构 · 64</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：tvOS NetworkExtension / 50MB Jetsam / 4K 流媒体</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Apple TV tvOS 17+ 代理架构实战：官方 sing-box 客户端 vs 旁路由网关、4K 媒体分流与 50MB 内存红线
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        tvOS 17 彻底改变了客厅流媒体设备的网络接管模式。但有了官方 sing-box for Apple TV，是否就可以全面淘汰单臂旁路由网关？本文从 <code>NEPacketTunnelProvider</code> 50 MB 内存限制、4K 媒体精准分流及 HomeKit 中枢协同三个维度给出真实工程判断。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">客厅架构抉择：单机内生隧道还是软路由全局接管？</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于仅在客厅使用 Apple TV 观看 Netflix、Disney+、YouTube 4K 或 Infuse 连接 NAS 的普通家庭用户，在 tvOS 17+ 上运行官方 sing-box 配合极简 <code>.srs</code> 规则集即可获得近乎零维护成本的体验。但若需要为全屋游戏主机、智能电视和无代理能力的设备统一分流，或观看超高码率并发流时，旁路由与机内客户端各有不可替代的边界。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 两条技术路线硬核对比：tvOS 原生客户端 vs 单臂旁路由网关
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">评估维度</th>
+                                        <th class="p-3 font-semibold">tvOS 17+ 官方 sing-box 客户端</th>
+                                        <th class="p-3 font-semibold">局域网单臂旁路由网关（OpenWrt / Linux）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">硬件与故障域</td>
+                                        <td class="p-3">零额外设备成本，利用 Apple TV 内置 A15/A12 芯片运算；单机故障不影响全屋 Wi-Fi</td>
+                                        <td class="p-3">需额外购置工控机/树莓派并折腾网关与 DHCP；旁路由宕机可能影响接入设备联网</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">内存上限限制</td>
+                                        <td class="p-3">严格受限于 <code>NEPacketTunnelProvider</code> 约 50 MB Jetsam 红线，超限即闪退重连</td>
+                                        <td class="p-3">独享数百 MB 至数 GB 物理内存，可全量加载规则库与巨型并发连接表</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">多地区节点秒切</td>
+                                        <td class="p-3">电视端图形界面或 iPhone 远程直接切换美/日/港节点与策略组，家人操作友好</td>
+                                        <td class="p-3">需通过浏览器打开路由器后台面板或 Yacd/Metacubexd 页面调整</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">多设备协同覆盖</td>
+                                        <td class="p-3">仅服务 Apple TV 本机，PS5 / Switch / 投影仪仍需单独配置</td>
+                                        <td class="p-3">只需改写主路由或设备网关，客厅全套主机与流媒体棒一键同步受益</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 死守 50MB Jetsam 红线：Apple TV 内存压测与瘦身策略
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            与 macOS 或 Linux 上可以任意占用 300 MB 内存的守护进程不同，Apple 在 iOS 和 tvOS 上对 VPN 扩展进程执行铁腕般的 <strong>50 MB 物理内存（Dirty Memory）杀伤线</strong>。在 tvOS 上运行 sing-box，一旦配置不当直接触发 Jetsam 重启，症状就是“观看 4K 视频每隔 15 分钟卡死黑屏 5 秒”。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>全面迁移至 <code>.srs</code> 二进制规则集：</strong>彻底废弃老式 <code>geosite.db</code> / <code>geoip.db</code> 全量加载方式，在 <code>route.rule_set</code> 中只按需引用轻量分支（例如仅加载 <code>geosite-netflix.srs</code>、<code>geosite-disney.srs</code>、<code>geosite-youtube.srs</code> 与 <code>geoip-cn.srs</code>），可将静态内存占用压至 18 MB 以内。</li>
+                            <li><strong>善用内存软限制与日志降级：</strong>在官方 sing-box App 的实验性或服务设置中启用 <code>Memory Limit</code>（底层注入 Go 运行时 <code>GOMEMLIMIT=38MiB</code> 触发积极 GC 回收），并将日志等级设为 <code>error</code> 或 <code>warn</code>，禁止 <code>debug</code> 级高频字符串分配。</li>
+                            <li><strong>精简 Clash API 历史追踪：</strong>如果无需网页面板实时监控成千上万条短连接，关闭冗余的流量历史图表缓存，防止 Go 切片持续膨胀突破 50 MB。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 4K 流媒体分流 JSON 实战：Infuse 直连与多区解锁隔离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            客厅 Apple TV 的核心流量无非三类：Infuse / Plex 读取本地 NAS 原盘电影（必须直连千兆内网）、Netflix/Disney+/Apple TV+ 跨区 4K HDR 流媒体（需按区精准路由且 DNS 同区对齐）、以及 Apple 自身推送与 iCloud 服务。下面是一份专为 tvOS 精简优化的 sing-box 配置框架：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Apple TV tvOS 专精版 sing-box 轻量路由模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "log": { "level": "warn" },
+  "dns": {
+    "servers": [
+      { "tag": "dns_proxy", "address": "https://1.1.1.1/dns-query", "detour": "Media_US" },
+      { "tag": "dns_direct", "address": "223.5.5.5", "detour": "direct" }
+    ],
+    "rules": [
+      { "outbound": "any", "server": "dns_direct" },
+      { "rule_set": ["geosite-cn"], "server": "dns_direct" },
+      { "rule_set": ["geosite-netflix", "geosite-youtube"], "server": "dns_proxy" }
+    ],
+    "final": "dns_proxy"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "address": ["172.19.0.1/30"],
+      "auto_route": true,
+      "stack": "gvisor",
+      "platform": { "http_proxy": { "enabled": true, "server": "127.0.0.1", "server_port": 2080 } }
+    }
+  ],
+  "route": {
+    "rule_set": [
+      { "tag": "geosite-netflix", "type": "remote", "format": "binary", "url": "https://example.invalid/srs/geosite-netflix.srs", "download_detour": "Media_US" },
+      { "tag": "geosite-youtube", "type": "remote", "format": "binary", "url": "https://example.invalid/srs/geosite-youtube.srs", "download_detour": "Media_US" },
+      { "tag": "geosite-cn", "type": "remote", "format": "binary", "url": "https://example.invalid/srs/geosite-cn.srs", "download_detour": "direct" },
+      { "tag": "geoip-cn", "type": "remote", "format": "binary", "url": "https://example.invalid/srs/geoip-cn.srs", "download_detour": "direct" }
+    ],
+    "rules": [
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "ip_is_private": true, "outbound": "direct" },
+      { "rule_set": ["geosite-netflix"], "outbound": "Media_US" },
+      { "rule_set": ["geosite-youtube"], "outbound": "Media_HK" },
+      { "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" }
+    ],
+    "final": "Media_US"
+  }
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 HomeKit 家庭中枢、AirPlay 与 Infuse SMB 局域网防冲突
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在客厅部署场景中，Apple TV 往往身兼“HomeKit 家庭中枢”、“Matter 边界路由器”与“AirPlay 投屏接收端”多重身份。开启 <code>NEPacketTunnelProvider</code> 接管全机流量后，最容易出现的异常是手机搜不到客厅电视投屏，或者 Infuse 连接群晖 NAS（<code>192.168.1.100</code>）速度骤降。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">客厅典型故障现象</th>
+                                        <th class="p-3 font-semibold">底层协议冲突根因</th>
+                                        <th class="p-3 font-semibold">精准排查与修复手段</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">iPhone 找不到 AirPlay 投屏列表</td>
+                                        <td class="p-3">mDNS 组播包（224.0.0.251:5353）被 VPN 路由表捕获截断</td>
+                                        <td class="p-3">确认未勾选强制接管局域网路由，并在规则顶部放行 <code>ip_is_private: true</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Infuse 播高码率蓝光原盘卡顿</td>
+                                        <td class="p-3">NAS 的 SMB/WebDAV 流量错误经过用户态 TUN 栈折返</td>
+                                        <td class="p-3">利用 <code>route_exclude_address</code> 将家里网段（如 192.168.0.0/16）排除出虚拟网卡</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">出门后 HomeKit 远程控制延时高</td>
+                                        <td class="p-3">Apple 推送及 iCloud 中继流量被送入低带宽或高延迟代理节点</td>
+                                        <td class="p-3">引入 <code>geosite-apple</code> 规则使 Apple 核心基础域名走本地直连</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 混合最佳实践：iCloud 同步配置与开机自动按需唤醒
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            将复杂的配置文件通过电视遥控器输入是不现实的。官方 sing-box for Apple 生态在设计上打通了“Mac / iPhone 编写调试 -> iCloud 同步 -> Apple TV 一键启用”的闭环：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>在 macOS 或 iPhone 上完成 JSON 验证：</strong>借助电脑端先执行 <code>sing-box check -c tvos.json</code>，确保没有任何字段拼写或过期语法（例如 sing-box 1.11+ 废弃的老式 inbound 嗅探写法）后再同步到 iCloud Profiles 目录。</li>
+                            <li><strong>开启官方 App 的 On-Demand 按需规则：</strong>在 Apple TV 的 sing-box 设置中打开“按需连接”，绑定有线千兆网口（Ethernet）或家庭 Wi-Fi，保证长辈在家里开关电视电源后无需人工二次点击连接按钮。</li>
+                            <li><strong>对并发高带宽场景做路由豁免：</strong>在 <code>tun</code> 配置区块中显式添加 <code>"route_exclude_address": ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]</code>，让内网局域网影音传输彻底绕过 50 MB 限制的隧道进程，实现千兆线速拉流与稳态 4K 代理的完美共存。</li>
+                        </ol>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Apple TV sing-box 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 Apple TV 在升级到 tvOS 17 之后才可以直接运行 sing-box 等 VPN 客户端？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 tvOS 17 之前，苹果未向第三方开发者开放 tvOS 系统的 NetworkExtension 框架与虚拟网卡扩展接口，用户只能依赖修改路由器网关或部署旁路由设备接管流量。tvOS 17 正式开放了面向流媒体和企业应用的 VPN 扩展接口，使得官方 sing-box、Shadowrocket、Stash 与 Surge 得以直接在电视盒子内部拉起 TUN 隧道。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：iOS 和 tvOS 的 NetworkExtension 为什么存在严格的内存红线？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">苹果操作系统为保障前台影音播放或应用流畅度，对后台常驻的 NEPacketTunnelProvider 进程施加了极严苛的 Jetsam 内存上限（iOS 与 tvOS 均在 50 MB 左右触发系统强制查杀）。一旦 sing-box 在加载庞大规则集或高并发下载时内存超标，系统会瞬间杀掉隧道扩展，导致电视正在播放的 4K 视频中断。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如何在 tvOS 版 sing-box 中把内存占用压制在 50MB 安全线以下？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">核心原则是裁剪冗余规则并开启 Go 内存限制参数。tvOS 配置中切勿同时引用上百兆的全量传统数据库，而应改用按需编译的二进制 SRS 规则集且仅保留媒体、AI 与基础直连分类；同时在客户端设置中启用“内存限制”（GOMEMLIMIT 约 35-40 MiB）与适度关闭不必要的历史连接追踪日志。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Apple TV 开启 sing-box 之后，为什么 iPhone 与其他 HomeKit 设备无法正常控制电视或隔空播放？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">隔空播放 AirPlay 与家庭中枢 HomeKit 严重依赖局域网二层 mDNS 多播发现及局域网直连。如果在 sing-box 配置里没有正确排除私网网段与 224.0.0.0/4 组播地址，或者开启了激进的全局拦截，Apple TV 的本地服务发现就会被虚拟网卡吞噬。务必在配置中打开 includeAllNetworks 排除局域网或放行私有 CIDR。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：官方 sing-box for tvOS 与 iPhone 端是如何同步配置文件的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">由于电视端没有键盘且不支持复杂文件管理，官方 sing-box 利用同一 Apple ID 下的 iCloud Drive 或局域网内扫码下发功能，让用户在 iPhone 或 Mac 端调试好 JSON 配置后，通过 iCloud 同步或本地 HTTP 推送直达 Apple TV，极大降低了遥控器逐字编辑的门槛。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：观看 Netflix、Disney+ 和 YouTube 4K HDR 时，原生客户端与旁路由网关谁更稳？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在电视码率稳定在 25–40 Mbps 的日常流媒体播放下，只要做好内存控制，Apple TV 自身的 A15 等高性能芯片运行原生 sing-box 极其流畅，完全不依赖额外硬件。但如果电视同时承担高并发 PT 下载投屏或需要把局域网多台电视、游戏机统一接入固定代理出口，硬件旁路由的零内存限制与独立网卡优势依然明显。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么 Apple TV 用 sing-box 看 Netflix 偶尔会报错代理或仅显示自制剧？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Netflix 不仅检测出口 IP 纯净度，还会校验 DNS 请求出口是否与视频 CDN 请求出口同属一个地区。如果在 tvOS 配置中误将 netflix.com 与 nflxvideo.net 拆分成不同代理组，或 DNS 解析走了本地直连，就会触发地区不一致风控。必须确保所有 Netflix 相关域名与解析都固定收敛在同一个解锁节点上。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：tvOS 运行 sing-box 时需要像旁路由一样配置静态 IP 和修改网关吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">完全不需要。运行机内原生客户端时，Apple TV 直接通过主路由 DHCP 获取正常的局域网 IP、网关和 DNS，所有代理与分流全部在系统内部 TUN 层完成。这也避免了旁路由故障时导致整台电视彻底失联、需要拿起遥控器手动改回网关的麻烦。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Apple TV 既做 HomeKit 家庭中枢又跑 sing-box，会不会影响外网远程控制家里智能家居？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">有可能产生延迟或转发绕行。HomeKit 远程中枢通过 Apple Push 及 iCloud 中继通道与境外或境内果粉服务器通信，若 Apple 推送与 iCloud 域名被盲目送往远端低质量节点，智能家居响应会明显变慢。在 tvOS 分流策略中，将 Apple 系统服务及私有局域网网段设为直连可保持毫秒级响应。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何在 iOS 与 tvOS 官方 sing-box 中启用“按需连接”实现开机自动联网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">打开 sing-box 应用设置并开启“按需连接”（On Demand）规则，勾选在连接 Wi-Fi 或以太网接口时自动激活 VPN 隧道。配置完成后，即便 Apple TV 经历断电重启或系统小版本更新，只要接入家庭网络，NetworkExtension 就会在后台自动拉起隧道，无需每次手动打开客户端开关。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">单臂旁路由网关 ARP/DHCP 原理与排障 &rarr;</a>
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box SRS 规则集极简内存架构 &rarr;</a>
+                            <a href="netflix-disney-youtube-geoip-detection-architecture.html" class="text-cyan-400 hover:underline">4K 流媒体风控与解锁检测机制 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

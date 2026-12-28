@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ShadowTLS v3 协议深度拆解：strict_mode TLS 1.3 伪装包裹与内层 SS2022 协同架构 - 航线引航</title>
+    <meta name="description" content="全面剖析 ShadowTLS v3 协议的无证书借用机制、strict_mode 强制 TLS 1.3 握手校验、HMAC 应用数据鉴权原理，以及搭配 Shadowsocks 2022 与 Trojan 在 sing-box/Mihomo 中的链式协同配置。">
+    <meta name="keywords" content="ShadowTLS v3,strict_mode,ShadowTLS SS2022,TLS 1.3 伪装,无证书代理,sing-box shadowtls,Mihomo shadow-tls">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/shadowtls-v3-tls13-camouflage-proxy-wrapping">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="ShadowTLS v3 协议深度拆解：strict_mode TLS 1.3 伪装包裹与内层 SS2022 协同架构 - 航线引航">
+    <meta property="og:description" content="详解 ShadowTLS v3 如何利用上游真实 TLS 1.3 站点完成握手并包裹 Shadowsocks 2022 载荷，消除传统单协议特征与自建证书负担。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/shadowtls-v3-tls13-camouflage-proxy-wrapping">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "ShadowTLS v3 协议深度拆解：strict_mode TLS 1.3 伪装包裹与内层 SS2022 协同架构",
+      "description": "全面剖析 ShadowTLS v3 协议的无证书借用机制、strict_mode 强制 TLS 1.3 握手校验、HMAC 应用数据鉴权原理，以及搭配 Shadowsocks 2022 与 Trojan 在 sing-box/Mihomo 中的链式协同配置。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/shadowtls-v3-tls13-camouflage-proxy-wrapping"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "ShadowTLS v3 为什么不需要在代理服务器上申请域名和配置 TLS 证书？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ShadowTLS 的核心原理是握手借用。当客户端向代理服务器发起标准 TLS 1.3 握手时，代理服务器并不自己终止 TLS，而是把 ClientHello 原封不动地透传给指定的上游正规握手网站（如微软或苹果云服务节点），再把上游返回的真实证书链与 ServerHello 转发给客户端。因此客户端看到的是完全合法的第三方大厂证书。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ShadowTLS v3 相比 v1 和 v2 修复了哪些致命检测漏洞？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ShadowTLS v1 在握手后直接切断上游并裸发未按 TLS Record 封装的数据，极易被包格式分析识破；v2 尝试用伪造会话标识认证但未严格限制 TLS 版本，容易被降级或握手时序探测识别。v3 引入 strict_mode 强制要求上游握手站点支持 TLS 1.3，并在握手完成后基于 ServerRandom 和共享密码计算 HMAC 校验，把内层代理数据严格封装成合法的 TLS 1.3 ApplicationData 帧发送。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 strict_mode（严格模式）对上游握手站点有什么要求？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "strict_mode 要求作为伪装目标的握手站点必须完整支持并实际协商出 TLS 1.3，同时具备极低的与代理服务器之间的直连网络延迟。如果选用的域名仅支持 TLS 1.2，或者经过多跳高延迟绕路才抵达握手目标，strict_mode 会直接拒绝认证并让连接彻底退化为普通网页访问失败或超时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 ShadowTLS v3 最常搭配 Shadowsocks 2022 而不是 Trojan？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ShadowTLS 本身只负责外层 TLS 1.3 隧道伪装，不包含内层加密与路由认证。如果内层再套一层带完整 TLS 的 Trojan，会出现 TLS 套 TLS 的双层加密开销与明显的嵌套握手长度特征；而 Shadowsocks 2022（如 BLAKE3 AES-128-GCM）是无握手特征的纯 AEAD 流协议，既提供高强度抗重放与端到端加密，又避免了内部二次 TLS 握手。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ShadowTLS v3 能像 VLESS Reality 一样对抗主动探测吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以。任何未掌握预共享密码的主动探测扫描器连入服务器 443 端口时，发送的 HTTP 请求或探测报文因无法通过 ApplicationData 中的 HMAC 校验，都会被 ShadowTLS 服务端继续原样透传给上游真实握手站点并由真实站点返回响应。主动探测器看到的完全是一台反向代理真实大厂官网的服务器。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ShadowTLS v3 的连接本身支持转发 UDP 流量吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ShadowTLS 外层运行在 TCP 之上（模拟标准 HTTPS over TCP），其外层隧道是纯 TCP 流。如果内层包裹 Shadowsocks 2022 并需要转发 DNS 或语音等 UDP 流量，必须在客户端与服务端之间通过内层协议的多路复用或 UDP-over-TCP（如 sing-box udp_over_tcp）将 UDP 封装进 TCP 隧道，否则原生 UDP 数据无法直接穿过。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ShadowTLS v3 与 VLESS + Reality 的核心区别是什么，各自适合什么场景？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "两者都实现了无自备证书的 TLS 1.3 伪装与防主动探测。区别在于 VLESS Reality 是单层一体化协议，依靠 X25519 临时公钥在 ClientHello 嵌入鉴权并支持 Vision 流控剥离内层 TLS；而 ShadowTLS v3 是可拔插的传输包裹层，能够让传统只跑纯 TCP AEAD 的 Shadowsocks 2022 瞬间获得 TLS 1.3 伪装壳，尤其适合已部署 SS2022 多用户面板的服务器平滑升级。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 ShadowTLS v3 时，客户端必须配置 uTLS 指纹模拟吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "强烈建议开启 uTLS 指纹模拟（例如 chrome 或 firefox）。因为 ShadowTLS 的 ClientHello 会被透传给真实目标网站并直接暴露在公网链路中，如果使用 Go 标准库默认 TLS 指纹去握手知名大厂网站，与正常浏览器的 JA3 和 JA4 指纹差异过大，容易触发高级流量分析或目标站点的反爬拦截。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "服务端配置 ShadowTLS v3 多域名（wildcard-sni 或多握手目标）需要注意什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "服务端开启多握手目标映射（如依据不同 SNI 分发到不同真实站点）时，务必确保列表中的所有备选域名都真实支持 TLS 1.3，并且代理服务器到这些域名的 RTT 最好在 5ms 到 30ms 以内。若某个冷门伪装域名突然下线或开启了强制人机挑战拦截，会导致对应客户端在握手阶段直接中断。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "部署 ShadowTLS v3 后连接瞬间断开且日志出现 unexpected EOF，该如何排查？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见原因有四点：第一，两端协议版本未同时锁定为 v3 或 strict_mode 开关不匹配；第二，客户端的密码与服务端 ShadowTLS 密码不一致（注意区分外层 ShadowTLS 密码和内层 SS2022 密码）；第三，握手目标域名在 VPS 所在机房无法通畅完成 TLS 1.3 握手；第四，sing-box 中 detour 链式指向的出站 tag 名称拼写错误。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">TLS 伪装包裹协议</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">协议包裹架构 · 53</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：ShadowTLS v3 / strict_mode / SS2022</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        ShadowTLS v3 协议深度拆解：strict_mode TLS 1.3 伪装包裹与内层 SS2022 协同架构
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        当裸跑 Shadowsocks 2022 的全随机高熵字节流在公网直连环境下遭遇阻断，我们是否必须购买域名并维护一套复杂的 Web 证书？ShadowTLS v3 给出了另一种极简解耦思路：借用外部真实网站的 TLS 1.3 握手并严格锁定应用数据帧格式，为任意纯流加密协议套上一层无懈可击的 HTTPS 外壳。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：外层“借壳握手”与内层“零特征密文”的分层美学</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            传统的 <a href="shadowsocks-2022-blake3-anti-replay-guide.html" class="text-cyan-400 hover:underline">Shadowsocks 2022（SS2022）</a> 虽然解决了重放攻击与密钥派生弱点，但其流量特征本质上仍是“无明文协议头的全随机字节流”，在严格白名单或针对高熵无特征 TCP 流的公网直连环境中仍易被识别阻断。而传统的混淆插件（如 simple-obfs）早已因静态 HTTP 头破绽被淘汰。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            ShadowTLS v3 并不试图自己写一套代理协议，而是充当纯粹的“传输包装层（Wrapper）”：握手阶段当一个忠实的透明中继去借用真实大厂站点的 TLS 1.3 证书与密钥协商，握手完成后接管信道并将内层代理数据重新打包为标准 TLS 1.3 Application Data 帧。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 从 v1 到 v3：ShadowTLS 抗检测演进路线
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            理解 ShadowTLS v3 为什么必须强调版本锁定与 <code>strict_mode</code>，必须回顾其前三代在协议握手和记录层 framing 上的关键缺陷与修正：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">协议版本</th>
+                                        <th class="p-3 font-semibold">鉴权触发方式</th>
+                                        <th class="p-3 font-semibold">记录层封装</th>
+                                        <th class="p-3 font-semibold">主要缺陷或安全加固点</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">ShadowTLS v1</td>
+                                        <td class="p-3">握手完成后直接切换流向</td>
+                                        <td class="p-3 text-rose-300">直接裸发内层载荷（无 TLS 头）</td>
+                                        <td class="p-3">失去 <code>0x17 0x03 0x03</code> 记录头，包特征瞬间暴露且易遭重放与嗅探</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">ShadowTLS v2</td>
+                                        <td class="p-3">修改数据包特征位 / TLS 会话标识</td>
+                                        <td class="p-3">伪装为 TLS Record 分片</td>
+                                        <td class="p-3">未强约束上游必须支持 TLS 1.3，存在降级探测及部分长度/HMAC 验证隐患</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">ShadowTLS v3</td>
+                                        <td class="p-3">绑定 ServerHello Random 计算 HMAC</td>
+                                        <td class="p-3 text-emerald-300">严格 TLS 1.3 ApplicationData 帧 + 4 字节 HMAC 校验</td>
+                                        <td class="p-3">引入 <code>strict_mode</code> 拒绝 TLS 1.2，未通过校验的流量透明继续透传上游</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 strict_mode 与 TLS 1.3 借壳握手时序剖析
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 ShadowTLS v3 工作周期中，客户端（如 sing-box / Mihomo）与服务端之间并不共享任何自签私钥，双方只共享一个对称密码 <code>password</code>。整个建连过程精密分为“上游真实握手”与“应用数据接管”两个阶段：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>客户端 (Client)                ShadowTLS v3 服务端               真实伪装站点 (Handshake Server)
+   |                                  |                                  |
+   |--- 1. TLS 1.3 ClientHello ------&gt;|--- 原样透传 ClientHello --------&gt;|
+   |                                  |                                  |
+   |&lt;-- 2. ServerHello + 真实证书链 --|&lt;-- 读取 ServerRandom 后透传 ------|
+   |    (客户端校验真实 CA 证书链!)    |    (验证 strict_mode: 必须 TLS 1.3) |
+   |                                  |                                  |
+   |--- 3. TLS ChangeCipherSpec/Fin -&gt;|--- 透传完成真实握手 --------------&gt;|
+   |                                  |                                  |
+   |=== 4. 发送首包 ApplicationData ==|                                  |
+   |    [0x17 0x03 0x03][Len]         |--- 校验 HMAC(ServerRandom, pwd)  |
+   |    [4B HMAC + 内层 SS2022 密文]  |    |-- 成功: 切断上游, 转发至内层 SS2022
+                                      |    |-- 失败(探测器): 持续透传给真实站点!</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意 <code>strict_mode: true</code> 的工程意义：在 TLS 1.2 中，ServerHello 之后的证书（Certificate）报文是明文传输的；而在 TLS 1.3 中，ServerHello 之后的所有握手扩展与证书均已加密，与后续 Application Data 同为 <code>0x17 0x03 0x03</code> 记录类型。如果允许伪装站点降级回 TLS 1.2，攻击者就能通过明文握手结构差异识别出代理切换边界。开启 <code>strict_mode</code> 后，只要服务端探测到上游未能协商出 TLS 1.3（<code>supported_versions = 0x0304</code>），立即判定该握手无效并保持全链路直通或拒绝代理接管。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 为什么首选搭配 Shadowsocks 2022（而非嵌套 Trojan）？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            ShadowTLS v3 本质上是一个透明的“TLS 1.3 外壳转发器”，它不负责多用户路由或目标地址解析（SOCKS 请求由内层代理协议完成）。因此，你在服务端与客户端必须为它选定一个内层核心协议。下表对比了三种内层组合的工程合理性：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">组合方案</th>
+                                        <th class="p-3 font-semibold">加密与流特征表现</th>
+                                        <th class="p-3 font-semibold">握手开销</th>
+                                        <th class="p-3 font-semibold">推荐指数与理由</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">ShadowTLS v3 + SS2022</td>
+                                        <td class="p-3">外层真 TLS 1.3；内层纯 AEAD 随机流（BLAKE3 抗重放），无二次 TLS 特征</td>
+                                        <td class="p-3 text-emerald-300">仅 1 次外部握手</td>
+                                        <td class="p-3 text-emerald-300">强烈推荐：性能损耗最低、无 TLS-in-TLS 隐患</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">ShadowTLS v3 + VLESS (无 TLS)</td>
+                                        <td class="p-3">内层明文 VLESS 靠外层 HMAC 包裹，但 ShadowTLS v3 并不对全部后续报文做强机密加密</td>
+                                        <td class="p-3">1 次外部握手</td>
+                                        <td class="p-3 text-rose-300">严禁使用！ShadowTLS 仅认证帧格式而非全载荷强加密，内层必须自带加密</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300">ShadowTLS v3 + Trojan</td>
+                                        <td class="p-3">存在内外双层 TLS 握手及额外加解密开销</td>
+                                        <td class="p-3 text-rose-300">两次 TLS 握手 RTT 叠加</td>
+                                        <td class="p-3 text-amber-300">不建议：除非旧后端仅剩 Trojan 且需要无证书外层壳</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            请务必牢记一个致命安全铁律：<strong>ShadowTLS v3 本身不对内层业务数据执行类似 AES-GCM 的全载荷加密</strong>，它只负责借用握手、验证 HMAC 并把内层数据装进 <code>0x17 0x03 0x03</code> 记录壳。因此内层绝对不能使用裸 VLESS 或无加密 SOCKS5，必须绑定带有独立 AEAD 加密的 Shadowsocks 2022（或带加密的 VMess / Trojan）。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 sing-box 与 Mihomo 生产级链式协同配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 sing-box 中，ShadowTLS v3 通过出站 <code>detour</code> 与入站 <code>detour</code> 实现分层解耦；在 Mihomo 中则通过 Shadowsocks 节点的 <code>plugin: shadow-tls</code> 参数直接内联声明。需注意结合 <a href="utls-client-fingerprint-ja3-ja4-guide.html" class="text-cyan-400 hover:underline">uTLS 客户端指纹伪装</a> 以确保透传给大厂站点的 ClientHello 完全拟真：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">1. sing-box 服务端（ShadowTLS v3 Inbound 转发至本地 SS2022）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "inbounds": [
+    {
+      "type": "shadowtls",
+      "tag": "stls-in",
+      "listen": "::",
+      "listen_port": 443,
+      "version": 3,
+      "users": [
+        { "name": "user1", "password": "STLS_V3_PASSWORD_HERE" }
+      ],
+      "handshake": {
+        "server": "gateway.icloud.com",
+        "server_port": 443
+      },
+      "strict_mode": true,
+      "detour": "ss2022-in"
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss2022-in",
+      "listen": "127.0.0.1",
+      "listen_port": 18388,
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "BASE64_16BYTE_SS2022_KEY=="
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">2. sing-box 客户端与 Mihomo 客户端对照配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>// sing-box 客户端出站片段 (注意开启 uTLS 与 udp_over_tcp)
+{
+  "outbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "proxy-ss-stls",
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "BASE64_16BYTE_SS2022_KEY==",
+      "udp_over_tcp": { "enabled": true, "version": 2 },
+      "detour": "shadowtls-out"
+    },
+    {
+      "type": "shadowtls",
+      "tag": "shadowtls-out",
+      "server": "YOUR_VPS_IP",
+      "server_port": 443,
+      "version": 3,
+      "password": "STLS_V3_PASSWORD_HERE",
+      "tls": {
+        "enabled": true,
+        "server_name": "gateway.icloud.com",
+        "utls": { "enabled": true, "fingerprint": "chrome" }
+      }
+    }
+  ]
+}
+
+# Mihomo (Clash.Meta) 等效节点配置片段
+proxies:
+  - name: "US-SS2022-ShadowTLS"
+    type: ss
+    server: YOUR_VPS_IP
+    port: 443
+    cipher: 2022-blake3-aes-128-gcm
+    password: "BASE64_16BYTE_SS2022_KEY=="
+    udp: true
+    udp-over-tcp: true
+    plugin: shadow-tls
+    client-fingerprint: chrome
+    plugin-opts:
+      host: "gateway.icloud.com"
+      password: "STLS_V3_PASSWORD_HERE"
+      version: 3</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 握手目标选型、UDP 边界与与 Reality 的选型对照
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际部署 ShadowTLS v3 时，节点稳定性高度依赖两项隐蔽工程条件：握手域名质量与 UDP 承载模式。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>握手站点选型四原则：</strong>（1）必须支持 TLS 1.3 且启用了 X25519；（2）最好与代理 VPS 处于同一城市或同洲机房（<code>openssl s_client</code> 测得握手延迟小于 20ms）；（3）不启用强重定向或高频率风控阻断 TLS 握手；（4）与目标网络常见正常访问域名吻合（如当地云厂商 API、知名系统升级网关）。</li>
+                            <li><strong>UDP 承载必须依靠 UoT：</strong>由于 ShadowTLS 仅包裹 TCP 流，原版 Shadowsocks UDP 数据包无法直通外层 TLS 隧道。务必在客户端与服务端兼容开启 <code>udp_over_tcp</code>（版本 2），将游戏、DNS 与语音 UDP 包封入 TCP 流内转发，参考 <a href="vless-reality-tls-fingerprint-handshake-guide.html" class="text-cyan-400 hover:underline">VLESS + Reality 与 Vision 流控机制</a> 中的对比分析。</li>
+                            <li><strong>与 Reality 的决策分界：</strong>如果你正在从零搭建全新节点且客户端全员支持 sing-box / Xray，单层的 <strong>VLESS + Reality + Vision</strong> 能彻底免除 TLS-in-TLS 问题；如果你手头已有成熟的 SS2022 多端口面板，或者仅需为现有 TCP 代理补齐一层无需域名证书的合法 HTTPS 伪装，ShadowTLS v3 是侵入性最小的架构选择。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">VPS 侧验证伪装域名是否符合 ShadowTLS v3 strict_mode 要求</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 在 VPS 上测试到候选握手域名的 TLS 1.3 协商情况与建连耗时
+openssl s_client -connect gateway.icloud.com:443 -servername gateway.icloud.com -tls1_3 &lt;/dev/null | grep -E "Protocol|Cipher|Verify return"
+
+# 期望看到:
+# Protocol  : TLSv1.3
+# Cipher    : TLS_AES_128_GCM_SHA256 (或 TLS_CHACHA20_POLY1305_SHA256)
+# Verify return code: 0 (ok)</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 ShadowTLS v3 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：ShadowTLS v3 为什么不需要在代理服务器上申请域名和配置 TLS 证书？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ShadowTLS 的核心原理是握手借用。当客户端向代理服务器发起标准 TLS 1.3 握手时，代理服务器并不自己终止 TLS，而是把 ClientHello 原封不动地透传给指定的上游正规握手网站（如微软或苹果云服务节点），再把上游返回的真实证书链与 ServerHello 转发给客户端。因此客户端看到的是完全合法的第三方大厂证书。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：ShadowTLS v3 相比 v1 和 v2 修复了哪些致命检测漏洞？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ShadowTLS v1 在握手后直接切断上游并裸发未按 TLS Record 封装的数据，极易被包格式分析识破；v2 尝试用伪造会话标识认证但未严格限制 TLS 版本，容易被降级或握手时序探测识别。v3 引入 strict_mode 强制要求上游握手站点支持 TLS 1.3，并在握手完成后基于 ServerRandom 和共享密码计算 HMAC 校验，把内层代理数据严格封装成合法的 TLS 1.3 ApplicationData 帧发送。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：开启 strict_mode（严格模式）对上游握手站点有什么要求？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">strict_mode 要求作为伪装目标的握手站点必须完整支持并实际协商出 TLS 1.3，同时具备极低的与代理服务器之间的直连网络延迟。如果选用的域名仅支持 TLS 1.2，或者经过多跳高延迟绕路才抵达握手目标，strict_mode 会直接拒绝认证并让连接彻底退化为普通网页访问失败或超时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么 ShadowTLS v3 最常搭配 Shadowsocks 2022 而不是 Trojan？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ShadowTLS 本身只负责外层 TLS 1.3 隧道伪装，不包含内层加密与路由认证。如果内层再套一层带完整 TLS 的 Trojan，会出现 TLS 套 TLS 的双层加密开销与明显的嵌套握手长度特征；而 Shadowsocks 2022（如 BLAKE3 AES-128-GCM）是无握手特征的纯 AEAD 流协议，既提供高强度抗重放与端到端加密，又避免了内部二次 TLS 握手。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：ShadowTLS v3 能像 VLESS Reality 一样对抗主动探测吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以。任何未掌握预共享密码的主动探测扫描器连入服务器 443 端口时，发送的 HTTP 请求或探测报文因无法通过 ApplicationData 中的 HMAC 校验，都会被 ShadowTLS 服务端继续原样透传给上游真实握手站点并由真实站点返回响应。主动探测器看到的完全是一台反向代理真实大厂官网的服务器。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：ShadowTLS v3 的连接本身支持转发 UDP 流量吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ShadowTLS 外层运行在 TCP 之上（模拟标准 HTTPS over TCP），其外层隧道是纯 TCP 流。如果内层包裹 Shadowsocks 2022 并需要转发 DNS 或语音等 UDP 流量，必须在客户端与服务端之间通过内层协议的多路复用或 UDP-over-TCP（如 sing-box udp_over_tcp）将 UDP 封装进 TCP 隧道，否则原生 UDP 数据无法直接穿过。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：ShadowTLS v3 与 VLESS + Reality 的核心区别是什么，各自适合什么场景？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">两者都实现了无自备证书的 TLS 1.3 伪装与防主动探测。区别在于 VLESS Reality 是单层一体化协议，依靠 X25519 临时公钥在 ClientHello 嵌入鉴权并支持 Vision 流控剥离内层 TLS；而 ShadowTLS v3 是可拔插的传输包裹层，能够让传统只跑纯 TCP AEAD 的 Shadowsocks 2022 瞬间获得 TLS 1.3 伪装壳，尤其适合已部署 SS2022 多用户面板的服务器平滑升级。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 ShadowTLS v3 时，客户端必须配置 uTLS 指纹模拟吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">强烈建议开启 uTLS 指纹模拟（例如 chrome 或 firefox）。因为 ShadowTLS 的 ClientHello 会被透传给真实目标网站并直接暴露在公网链路中，如果使用 Go 标准库默认 TLS 指纹去握手知名大厂网站，与正常浏览器的 JA3 和 JA4 指纹差异过大，容易触发高级流量分析或目标站点的反爬拦截。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：服务端配置 ShadowTLS v3 多域名（wildcard-sni 或多握手目标）需要注意什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">服务端开启多握手目标映射（如依据不同 SNI 分发到不同真实站点）时，务必确保列表中的所有备选域名都真实支持 TLS 1.3，并且代理服务器到这些域名的 RTT 最好在 5ms 到 30ms 以内。若某个冷门伪装域名突然下线或开启了强制人机挑战拦截，会导致对应客户端在握手阶段直接中断。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：部署 ShadowTLS v3 后连接瞬间断开且日志出现 unexpected EOF，该如何排查？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见原因有四点：第一，两端协议版本未同时锁定为 v3 或 strict_mode 开关不匹配；第二，客户端的密码与服务端 ShadowTLS 密码不一致（注意区分外层 ShadowTLS 密码和内层 SS2022 密码）；第三，握手目标域名在 VPS 所在机房无法通畅完成 TLS 1.3 握手；第四，sing-box 中 detour 链式指向的出站 tag 名称拼写错误。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="shadowsocks-2022-blake3-anti-replay-guide.html" class="text-cyan-400 hover:underline">Shadowsocks 2022 与 BLAKE3 抗重放指南 &rarr;</a>
+                            <a href="vless-reality-tls-fingerprint-handshake-guide.html" class="text-cyan-400 hover:underline">VLESS + Reality 与 Vision 原理对比 &rarr;</a>
+                            <a href="utls-client-fingerprint-ja3-ja4-guide.html" class="text-cyan-400 hover:underline">uTLS 指纹与 JA3 / JA4 检测原理 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">自建与机场节点安全核验清单 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

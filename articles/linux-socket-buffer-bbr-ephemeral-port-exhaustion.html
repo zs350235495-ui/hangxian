@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Linux 高并发出口耗尽排查：fs.file-max、nofile 句柄、ip_local_port_range 与 TIME_WAIT 回收策略 - 航线引航</title>
+    <meta name="description" content="剖析高并发代理落地机出现 Cannot assign requested address 与 Too many open files 报错的根源，覆盖 file-max 与 LimitNOFILE 调优、ip_local_port_range 临时端口扩展、tcp_tw_reuse 与 BBR Socket 缓冲区合理边界。">
+    <meta name="keywords" content="Cannot assign requested address,Too many open files,ip_local_port_range,tcp_tw_reuse,LimitNOFILE,TIME_WAIT 回收,BBR Socket 缓冲区,出口端口耗尽">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/linux-socket-buffer-bbr-ephemeral-port-exhaustion">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Linux 高并发出口耗尽排查：fs.file-max、nofile 句柄、ip_local_port_range 与 TIME_WAIT 回收策略 - 航线引航">
+    <meta property="og:description" content="从文件描述符句柄上限、出向临时端口枯竭到长肥管道 BDP 缓冲区和 fq+BBR 联动调优，解决落地节点晚高峰突发并发断联问题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/linux-socket-buffer-bbr-ephemeral-port-exhaustion">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Linux 高并发出口耗尽排查：fs.file-max、nofile 句柄、ip_local_port_range 与 TIME_WAIT 回收策略",
+      "description": "剖析高并发代理落地机出现 Cannot assign requested address 与 Too many open files 报错的根源，覆盖 file-max 与 LimitNOFILE 调优、ip_local_port_range 临时端口扩展、tcp_tw_reuse 与 BBR Socket 缓冲区合理边界。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/linux-socket-buffer-bbr-ephemeral-port-exhaustion"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "明明在 limits.conf 里改了 nofile 为 1048576，为什么 systemd 下的 Xray 还是报句柄耗尽？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 /etc/security/limits.conf 仅通过 PAM 对登录会话生效，systemd 守护进程完全忽略该文件。必须直接在对应的 service 单元文件或 drop-in 覆盖文件中设置 LimitNOFILE=1048576 并重启服务，可通过 /proc/PID/limits 验证实际生效上限。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么代理落地机日志报 Cannot assign requested address 错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这代表出向临时端口枯竭。当大量客户端通过落地机高频请求同一个上游目标 IP（例如同一个 CDN 或 AI API 接口）的 443 端口时，默认 ip_local_port_range 仅有两万八千多个本地端口，加上大量连接残留在 TIME_WAIT 状态 60 秒，很快耗尽可分配端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么网上很多教程教人开启 net.ipv4.tcp_tw_recycle，现在却报错或被禁止？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "tcp_tw_recycle 依赖严苛的单调递增 TCP 时间戳假设，在经过 NAT 网关的多用户并发环境中会误丢弃大量正常连接 SYN 包，Linux 4.12 内核已彻底移除该参数。现代内核安全复用出向端口应当使用 tcp_tw_reuse = 1 或 2，它仅作用于出向客户端侧。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 tcp_tw_reuse 会影响入向用户连接吗？设成 1 和 2 有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "tcp_tw_reuse 完全不影响服务端被动接收的入向连接，只针对主机主动向外发起 connect 请求时复用超过 1 秒的 TIME_WAIT 端口。设为 1 表示全部出向连接均允许复用；设为 2 则限定仅对本地环回地址启用复用，对于高并发落地代理通常需要设为 1。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "调大 rmem_max 与 wmem_max 到 64MB 是不是就能让单线程跑满千兆？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不一定，盲目将缓冲区上限推高到数十兆在低内存 VPS 上反而极危险。单流所需缓冲上限遵循带宽延迟积 BDP 原则：千兆 200ms 链路约需 25MB；对于 512MB 至 1GB 内存机器，设定 16MB 或 32MB 配合 tcp_rmem 适中默认值更为稳妥，防止恶意慢速连接耗尽内存。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启了 BBR，但 ss -i 显示并没有使用 bbr 甚至 pacing 效果不佳？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "BBR 高度依赖公平队列算法 fq 实现精确的发包速率控制 Pacing。如果 net.core.default_qdisc 依然停留在 pfifo_fast 或 fq_codel，或者网卡处于某些虚拟化环境驱动下未能加载 fq，BBR 的延迟压制与抗丢包增益就会大打折扣。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "ip_local_port_range 扩宽到 1024 65535 会抢占本机监听服务的端口吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "普通情况下不会与已经提前绑定好的 443、80、22 等常见低位端口冲突，但如果你重启一个监听 8080 或 10000 以上端口的守护进程时，恰好有活跃出向连接临时占用了该端口，就会导致服务启动 bind 失败。因此必须把业务监听端口写入 ip_local_reserved_ports 保护清单。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "somaxconn 与 tcp_max_syn_backlog 过小在现象上有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "tcp_max_syn_backlog 控制三次握手半连接队列深度，溢出时客户端发送 SYN 得不到回音或触发 syncookies；somaxconn 则限制全连接 accept 队列上限，溢出时服务端直接丢弃最后的 ACK 或发 RST，在 netstat -s 中会记录 listen queue overflow 计数上升。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在单机多 IP 的服务器上，如何从根本上突破单 IP 六万端口物理天花板？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "TCP 五元组包含本地源 IP，如果出向对同一目的 IP 和端口的并发加 TIME_WAIT 总量突破六万，唯一解是给网卡绑定多个公网辅助 IP，并在代理核心如 Xray 或 sing-box 的出站设置路由负载均衡轮询多个本地 sendThrough 源地址，将可用端口池按 IP 数量成倍放大。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "修改了 sysctl 的 tcp_rmem 后，已经建立的长连接会立刻变快吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不会。TCP 窗口缩放因子 Window Scale 在三次握手建立连接的 SYN 和 SYN-ACK 报文中就已经协商锁定，并且套接字内存参数在 socket 创建时初始化。因此调优 sysctl 生效后，需要新发起的连接或重新建立的隧道才会享受到更新后的窗口与缓冲区上限。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">Linux 内核网络调优</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">内核调优与排障 · 74</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心参数：nofile / ip_local_port_range / tcp_tw_reuse / BBR</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Linux 高并发出口耗尽排查：fs.file-max、nofile 句柄、ip_local_port_range 与 TIME_WAIT 回收策略
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        一台代理落地服务器在普通浏览时一切正常，一旦有用户打开浏览器并发加载、运行爬虫或开启 BT/AI 批量并发，日志立刻刷满 too many open files 与 cannot assign requested address。本文将高并发出向套接字的四道瓶颈逐一拆解。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">高并发出口的四道隐形闸门</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于代理内核（Xray-core / sing-box / Mihomo / Nginx），每一条客户端传入的代理请求通常要消耗 <strong>2 个以上文件描述符（FD）</strong>（一个对接客户端入站 Socket，一个甚至多个对接外部网站出站 Socket）。与此同时，Linux 为每一个出站连接分配一个本机临时源端口，并在断开后将该五元组保留在 <code>TIME_WAIT</code> 状态整整 60 秒。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            如果不解除系统默认仅为 1024 个句柄与仅 2.8 万个临时端口的窄门，服务器连千兆网卡十分之一的能力都无法发挥，就会率先在内核层自我堵塞。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 故障指纹识别：两类典型报错的精准归因
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            高并发资源枯竭时，内核与应用日志会吐出截然不同的系统调用错误码（errno），请第一时间用 <code>ss -s</code> 与 <code>lsof</code> 分清到底卡在哪一关：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">典型报错信息</th>
+                                        <th class="p-3 font-semibold">触发系统调用 / 资源层</th>
+                                        <th class="p-3 font-semibold">即时核查命令</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-rose-300">accept/socket: too many open files (EMFILE)</td>
+                                        <td class="p-3">单进程 FD 达到 LimitNOFILE 软硬上限（常见默认仅 1024 或 4096）</td>
+                                        <td class="p-3 font-mono text-xs">cat /proc/$(pidof xray)/limits</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-rose-300">too many open files in system (ENFILE)</td>
+                                        <td class="p-3">全操作系统全局打开文件总数突破 fs.file-max 上限</td>
+                                        <td class="p-3 font-mono text-xs">cat /proc/sys/fs/file-nr</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">connect: cannot assign requested address (EADDRNOTAVAIL)</td>
+                                        <td class="p-3">对同一目的 IP:Port 的出向临时端口及 TIME_WAIT 耗尽 ip_local_port_range</td>
+                                        <td class="p-3 font-mono text-xs">ss -tan state time-wait | wc -l</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">TCP: drop open request / listen overflows</td>
+                                        <td class="p-3">入站握手中 somaxconn 或 tcp_max_syn_backlog 队列满</td>
+                                        <td class="p-3 font-mono text-xs">nstat -az TcpExtListenOverflows</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 解除句柄锁死：fs.file-max 与 systemd LimitNOFILE 双轨配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            运维界最经典的误区莫过于仅修改 <code>/etc/security/limits.conf</code> 却发现代理服务依然报 <code>EMFILE</code>。这是因为现代 Linux 发行版中的守护进程全由 <strong>systemd</strong> 拉起，完全不经过 PAM 会话模块，<code>limits.conf</code> 对后台服务形同虚设！正确的做法是同时调整全局内核 <code>fs.file-max</code> 与具体服务的 systemd Drop-in 配置：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">全局文件句柄与进程级 LimitNOFILE 规范设置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 全局层面 (/etc/sysctl.d/91-socket-limits.conf)
+fs.file-max = 2097152
+fs.nr_open = 2097152
+
+# 2. 进程层面：为 sing-box / xray / nginx 创建独立 drop-in，切勿直接改 /lib/systemd/system 原文件
+mkdir -p /etc/systemd/system/sing-box.service.d
+cat &lt;&lt; 'EOF' &gt; /etc/systemd/system/sing-box.service.d/limits.conf
+[Service]
+LimitNOFILE=1048576
+LimitNPROC=65535
+EOF
+
+systemctl daemon-reload &amp;&amp; systemctl restart sing-box
+
+# 3. 核验是否真正写入内核进程限制表（Max open files 行必须显示 1048576）
+grep "Max open files" /proc/$(pgrep -x sing-box)/limits</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意上方的 <code>fs.nr_open</code>：如果你给单个进程设置了超过 1048576 的 <code>LimitNOFILE</code>，而内核默认的 <code>fs.nr_open</code> 恰好就是 1048576，systemd 启动进程时会直接报错失败。始终保证 <code>fs.file-max &gt;= fs.nr_open &gt;= LimitNOFILE</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 突破临时端口池瓶颈：ip_local_port_range 与 TIME_WAIT 安全复用
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Linux 默认的出向临时端口范围是 <code>32768 60999</code>，一共仅有 <strong>28,232</strong> 个端口可用。一旦有几百名终端用户频繁刷短视频、请求同一组 Cloudflare CDN IP 的 443 端口（或同一上游 API 服务器），每次短连接关闭后源端口会在 <code>TIME_WAIT</code> 状态冻结 60 秒（2MSL），每秒只要新建超过 470 条流就会立刻触底！
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            解决这一问题需要采用三步组合拳：第一，将临时端口范围拓展至 <code>1024 65535</code>（瞬间翻倍到 64,512 个槽位）；第二，用 <code>ip_local_reserved_ports</code> 锁定你本机的服务端监听端口以防重启动态冲突；第三，开启安全的出向复用开关 <code>net.ipv4.tcp_tw_reuse = 1</code>（配合 <code>tcp_timestamps = 1</code>），让内核能够安全重用等待超过 1 秒的闲置 TIME_WAIT 端口。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">端口扩展、保留端口防撞与安全复用配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 扩宽出向可用端口至 64512 个
+net.ipv4.ip_local_port_range = 1024 65535
+
+# 将本机监听的重要端口写入保留列表，绝不作为临时端口向外拨号使用
+# 例如避开 Clash API (9090)、Reality (8443/18443)、Hysteria2 端口跳跃段 (20000-20500)
+net.ipv4.ip_local_reserved_ports = 8080,8443,9090,18443,20000-20500
+
+# 仅对主动出向 connect 复用 TIME_WAIT（前提是必须保持 tcp_timestamps = 1）
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_tw_buckets = 262144</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            再次强调：切勿盲目在旧教程指导下复制 <code>net.ipv4.tcp_tw_recycle = 1</code>。该选项已在 Linux 4.12 中被永久删除，且在 NAT 环境下极易杀伤正常客户的连接握手。另外若出现大量连接停留在 <code>FIN_WAIT2</code>，将 <code>tcp_fin_timeout</code> 从 60 秒降为 15 秒即可立竿见影。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 带宽延迟积（BDP）与 BBR 队列：Socket 缓冲区不是越大越好
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            面对跨洋高延迟链路（RTT 160ms–250ms），只有当内核 TCP 发送/接收缓冲区足够容纳整个链路的<strong>带宽延迟积（BDP = 带宽 &times; RTT）</strong>时，BBR 才能发挥满速吞吐。例如一条 1 Gbps 带宽、RTT 为 200 ms 的跨境专线，其 BDP 约为 <code>1000 Mbps / 8 &times; 0.2 s = 25 MB</code>。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            但是，这只代表单条满速连接在极端情况下允许申请的最大上限（<code>rmem_max</code> / <code>wmem_max</code>），而<strong>默认起始值（<code>tcp_rmem</code> 中间项与首项）切忌设大</strong>，否则上万条并发空闲连接就会吃光整台机器的内存。以下是按 VPS 内存分档的安全参数对照：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">机器内存档位</th>
+                                        <th class="p-3 font-semibold">rmem_max / wmem_max</th>
+                                        <th class="p-3 font-semibold">tcp_rmem (min default max)</th>
+                                        <th class="p-3 font-semibold">tcp_wmem (min default max)</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">512 MB – 1 GB 小机</td>
+                                        <td class="p-3 font-mono text-cyan-300">16777216 (16MB)</td>
+                                        <td class="p-3 font-mono">4096 87380 16777216</td>
+                                        <td class="p-3 font-mono">4096 16384 16777216</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">2 GB – 4 GB 常规节点</td>
+                                        <td class="p-3 font-mono text-cyan-300">33554432 (32MB)</td>
+                                        <td class="p-3 font-mono">4096 131072 33554432</td>
+                                        <td class="p-3 font-mono">4096 65536 33554432</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">8 GB+ 万兆大宽带节点</td>
+                                        <td class="p-3 font-mono text-cyan-300">67108864 (64MB)</td>
+                                        <td class="p-3 font-mono">8192 262144 67108864</td>
+                                        <td class="p-3 font-mono">8192 131072 67108864</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">核心网络队列、BBR Pacing 与防 Bufferbloat 配置全集</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 启用 fq + BBR 精确 Pacing（BBR 发挥真实效能的核心前提）
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# 2. 全连接与半连接队列扩展
+net.core.somaxconn = 32768
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_syn_backlog = 16384
+net.ipv4.tcp_syncookies = 1
+
+# 3. 抑制长肥管道 Bufferbloat，防止空窗突发包堵死队列
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_mtu_probing = 1
+
+# 4. 内存与缓冲区上限（以 2GB-4GB 节点为例）
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 131072 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 压测验收与多 IP 出向扩容方案
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            所有调优参数落盘后，务必用真实网络指标确认配置未产生“只改不生效”的盲区：运行 <code>tc qdisc show</code> 查看主网卡是否实际挂上了 <code>fq</code> 队列；使用 <code>ss -tin</code> 抽查一条正在下载大文件的连接，观察其是否显示 <code>bbr</code> 字样以及 <code>pacing_rate</code> 数值是否正常匹配带宽。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果在某些极端高并发机场落地节点上，哪怕放开了 64,512 个临时端口并启用 <code>tcp_tw_reuse</code>，仍然因为数千用户同时直连少数固定热门域名 IP（例如单一 AI 接口的固定 Anycast IP）而触发出口端口触顶，则已经逼近单 IPv4 TCP 协议栈的数学极限。此时应当利用多网卡辅助 IP（例如给 VPS 额外绑定 2–4 个 IPv4 或开启干净 IPv6 优先级分流），在代理内核配置多出站负载均衡轮询不同的 <code>sendThrough</code> 源 IP，从根本上将可用出口五元组空间成倍扩展。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 高并发 Socket 与端口调优常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：明明在 limits.conf 里改了 nofile 为 1048576，为什么 systemd 下的 Xray 还是报句柄耗尽？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 /etc/security/limits.conf 仅通过 PAM 对登录会话生效，systemd 守护进程完全忽略该文件。必须直接在对应的 service 单元文件或 drop-in 覆盖文件中设置 LimitNOFILE=1048576 并重启服务，可通过 /proc/PID/limits 验证实际生效上限。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么代理落地机日志报 Cannot assign requested address 错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这代表出向临时端口枯竭。当大量客户端通过落地机高频请求同一个上游目标 IP（例如同一个 CDN 或 AI API 接口）的 443 端口时，默认 ip_local_port_range 仅有两万八千多个本地端口，加上大量连接残留在 TIME_WAIT 状态 60 秒，很快耗尽可分配端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么网上很多教程教人开启 net.ipv4.tcp_tw_recycle，现在却报错或被禁止？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">tcp_tw_recycle 依赖严苛的单调递增 TCP 时间戳假设，在经过 NAT 网关的多用户并发环境中会误丢弃大量正常连接 SYN 包，Linux 4.12 内核已彻底移除该参数。现代内核安全复用出向端口应当使用 tcp_tw_reuse = 1 或 2，它仅作用于出向客户端侧。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：开启 tcp_tw_reuse 会影响入向用户连接吗？设成 1 和 2 有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">tcp_tw_reuse 完全不影响服务端被动接收的入向连接，只针对主机主动向外发起 connect 请求时复用超过 1 秒的 TIME_WAIT 端口。设为 1 表示全部出向连接均允许复用；设为 2 则限定仅对本地环回地址启用复用，对于高并发落地代理通常需要设为 1。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：调大 rmem_max 与 wmem_max 到 64MB 是不是就能让单线程跑满千兆？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不一定，盲目将缓冲区上限推高到数十兆在低内存 VPS 上反而极危险。单流所需缓冲上限遵循带宽延迟积 BDP 原则：千兆 200ms 链路约需 25MB；对于 512MB 至 1GB 内存机器，设定 16MB 或 32MB 配合 tcp_rmem 适中默认值更为稳妥，防止恶意慢速连接耗尽内存。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么开启了 BBR，但 ss -i 显示并没有使用 bbr 甚至 pacing 效果不佳？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">BBR 高度依赖公平队列算法 fq 实现精确的发包速率控制 Pacing。如果 net.core.default_qdisc 依然停留在 pfifo_fast 或 fq_codel，或者网卡处于某些虚拟化环境驱动下未能加载 fq，BBR 的延迟压制与抗丢包增益就会大打折扣。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：ip_local_port_range 扩宽到 1024 65535 会抢占本机监听服务的端口吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">普通情况下不会与已经提前绑定好的 443、80、22 等常见低位端口冲突，但如果你重启一个监听 8080 或 10000 以上端口的守护进程时，恰好有活跃出向连接临时占用了该端口，就会导致服务启动 bind 失败。因此必须把业务监听端口写入 ip_local_reserved_ports 保护清单。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：somaxconn 与 tcp_max_syn_backlog 过小在现象上有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">tcp_max_syn_backlog 控制三次握手半连接队列深度，溢出时客户端发送 SYN 得不到回音或触发 syncookies；somaxconn 则限制全连接 accept 队列上限，溢出时服务端直接丢弃最后的 ACK 或发 RST，在 netstat -s 中会记录 listen queue overflow 计数上升。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在单机多 IP 的服务器上，如何从根本上突破单 IP 六万端口物理天花板？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">TCP 五元组包含本地源 IP，如果出向对同一目的 IP 和端口的并发加 TIME_WAIT 总量突破六万，唯一解是给网卡绑定多个公网辅助 IP，并在代理核心如 Xray 或 sing-box 的出站设置路由负载均衡轮询多个本地 sendThrough 源地址，将可用端口池按 IP 数量成倍放大。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：修改了 sysctl 的 tcp_rmem 后，已经建立的长连接会立刻变快吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不会。TCP 窗口缩放因子 Window Scale 在三次握手建立连接的 SYN 和 SYN-ACK 报文中就已经协商锁定，并且套接字内存参数在 socket 创建时初始化。因此调优 sysctl 生效后，需要新发起的连接或重新建立的隧道才会享受到更新后的窗口与缓冲区上限。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="linux-conntrack-table-full-nf-conntrack-tuning.html" class="text-cyan-400 hover:underline">Linux nf_conntrack 连接追踪表满排查与 NOTRACK 调优 &rarr;</a>
+                            <a href="tcp-bbr-v1-v2-v3-pacing-congestion-tuning.html" class="text-cyan-400 hover:underline">TCP BBR v1/v2/v3 Pacing 与拥塞控制原理深入评测 &rarr;</a>
+                            <a href="systemd-cgroup-oom-killer-proxy-core-hardening.html" class="text-cyan-400 hover:underline">Go 代理内核 GOMEMLIMIT 与 systemd MemoryMax 防 OOM 指南 &rarr;</a>
+                            <a href="night-peak-anti-packet-loss-guide.html" class="text-emerald-400 hover:underline">晚高峰跨境抗丢包与链路稳定性指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

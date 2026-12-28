@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Android v2rayNG 分应用代理深度解析：VpnService 机制、Doze 保活、私网绕过与双核心调度 - 航线引航</title>
+    <meta name="description" content="深入剖析 Android 平台 v2rayNG 客户端的 VpnService 文件描述符劫持原理、addDisallowedApplication 分应用绕过机制、Doze 省电白名单保活、局域网私网路由排除以及 Xray-core 与 sing-box 引擎切换工程实践。">
+    <meta name="keywords" content="v2rayNG 分应用代理,Android VpnService,Doze 保活,绕过局域网,v2rayNG 双核心,sing-box Android,Xray Android 耗电优化">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/v2rayng-android-per-app-proxy-vpnservice-battery">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Android v2rayNG 分应用代理深度解析：VpnService 机制、Doze 保活、私网绕过与双核心调度 - 航线引航">
+    <meta property="og:description" content="从 Android VpnService.Builder 底层机制出发，详解 v2rayNG 分应用隔离、防 Doze 断流、绕过内网 CIDR 以及内核调度与续航调优方案。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/v2rayng-android-per-app-proxy-vpnservice-battery">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Android v2rayNG 分应用代理深度解析：VpnService 机制、Doze 保活、私网绕过与双核心调度",
+      "description": "深入剖析 Android 平台 v2rayNG 客户端的 VpnService 文件描述符劫持原理、addDisallowedApplication 分应用绕过机制、Doze 省电白名单保活、局域网私网路由排除以及 Xray-core 与 sing-box 引擎切换工程实践。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/v2rayng-android-per-app-proxy-vpnservice-battery"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "v2rayNG 在非 Root 手机上是如何拦截其他 App 流量的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "v2rayNG 通过调用 Android 系统提供的 VpnService 接口创建一块虚拟 TUN 网卡并取得其文件描述符，随后把默认路由 0.0.0.0/0 指向该虚拟网卡。所有未被排除的应用流量都会进入虚拟网卡队列，由 tun2socks 或 sing-box TUN 栈读出后再经由代理协议封装发出。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 v2rayNG 开启后自身的出站连接不会陷入死循环？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "VpnService 在底层允许调用 protect 方法对指定的 Socket 进行路由豁免，同时 v2rayNG 默认通过 addDisallowedApplication 将自身包名加入排除列表。这样代理核心向远端服务器发起的真实 TCP 或 UDP 连接会直接绑定物理网卡出站，不会再次回流到 TUN 虚拟网卡中。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "分应用代理的白名单模式（仅代理选中）和黑名单模式（绕过选中）如何选型？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "若主要诉求是省电与避免国内高频应用触发异常风控，推荐启用仅代理选中应用模式，仅勾选浏览器、海外社交和 AI 工具，其余应用彻底不经过本地 TUN 转发。若希望全局接管新装软件并单独放行银行、网银和本地投屏工具，则适合采用绕过选中模式。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启分应用代理后为什么系统 DNS 仍可能泄露或解析异常？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 9 及以上系统支持全局私人 DNS（DoT），部分手机厂商 ROM 还会由系统进程 netd 独立发起域名查询。若在分应用代理中未接管相关系统网络组件，或者开启了绕过局域网但路由表未正确匹配 DNS 劫持规则，就可能出现部分应用走本地运营商 DNS 的现象。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "手机息屏十几分钟后 v2rayNG 断网但状态栏图标还在是什么原因？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常是 Android Doze 深度打盹机制或国产厂商后台冻结策略触发所致。系统在息屏后限制了后台进程的网络访问和定时器唤醒，导致代理核心的心跳保活与旧连接回收失效，虽然 VpnService 界面常驻通知仍在，实际数据通道已处于半挂起状态。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在小米、OPPO、vivo 或华为等 ROM 上彻底保活 v2rayNG？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了在系统电池设置中将 v2rayNG 设为不受限制或允许后台高耗电外，还应在近期任务视图锁定卡片、关闭系统的睡眠待机优化与智能网络限制，并开启应用内的常驻前台通知。必要时可利用系统自带的自动启动权限防止进程被内存回收后无法拉起。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayNG 中开启绕过局域网和大陆地址与手动分流规则有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 端的绕过局域网通常体现在两层：一层是在 VpnService.Builder 层面直接排除 RFC 1918 私网网段路由，使内网流量连虚拟网卡都不进，性能损耗为零；另一层是核心内部的 geosite 和 geoip 分流规则，数据包依然先进入核心进程再判定直连，CPU 唤醒开销高于系统路由级排除。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayNG 的 TUN 转发组件 hev-socks5-tunnel 与内置 tun2socks 性能差异大吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "差异明显。早期基于用户态 Go 语言实现的 tun2socks 在高并发与大吞吐下载场景下更容易产生 GC 停顿和内存膨胀，而采用 C 语言编写的 hev-socks5-tunnel 具备更轻量的事件循环和零拷贝优化，在千兆 Wi-Fi 环境下能显著降低 CPU 占用并减少机身发热。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "v2rayNG 引入 sing-box 核心切换后，与原 Xray-core 该怎么选？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果订阅节点以 VLESS Reality、XHTTP 或传统 VMess 为主，原版 Xray-core 的兼容性与参数贴合度最直接。如果需要使用 Hysteria2、TUIC v5、WireGuard 或依赖 SRS 二进制规则集来压缩老旧手机内存占用，切换至 sing-box 核心往往能获得更低的内存峰值与更稳定的多协议表现。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启代理后 Android 局域网投屏（DLNA/AirPlay）或 SMB 访问会失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "局域网设备发现依赖组播与广播报文（如 mDNS 224.0.0.251 和 SSDP 239.255.255.250），这些报文若被默认全路由捕获进虚拟网卡就会丢失二层广播域上下文。在 v2rayNG 中开启绕过局域网选项，或将投屏 App 加入分应用绕过列表，即可恢复同一 Wi-Fi 下的设备发现能力。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">Android 客户端架构</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Android 架构深解 · 61</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Android VpnService / hev-socks5-tunnel / Doze</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Android v2rayNG 分应用代理深度解析：VpnService 机制、Doze 保活、私网绕过与双核心调度
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么同样挂着节点，有的 Android 手机亮屏三小时掉电 25%、息屏就断流，有的却能兼顾低功耗与内网互通？本文从 Android Framework 的 <code>VpnService</code> 策略路由出发，完整拆解 v2rayNG 的分应用隔离、TUN 转发链路、续航调优与双核心切换逻辑。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">核心工程结论速览</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            v2rayNG 之所以在 Android 端长期保持极高装机量，本质上在于它直接贴合系统原生的 <code>VpnService</code> 策略路由接口，而不是强行在应用层叠加过重的 GUI 渲染和外部插件。通过精细化配置 <code>addAllowedApplication</code> 与 <code>excludeRoute</code>，流量可以在 Linux 内核 <code>ip rule</code> 阶段就直接分流，从而大幅减少 Go 运行时在移动设备上的无效唤醒与 GC 发热。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 VpnService 底层数据面：虚拟网卡 fd、tun2socks 与防回环机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在未获取 Root 权限的 Android 设备上，应用无法操作 <code>iptables</code> 或 <code>nftables</code>。v2rayNG 必须向系统申请 <code>BIND_VPN_SERVICE</code> 权限，由 <code>ConnectivityService</code> 和 <code>netd</code> 协同在内核中创建一块虚拟 TUN 设备，并将文件描述符（FD）返回给用户态。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>[目标 App Socket]
+       │ (UID 匹配策略路由 ip rule)
+       ▼
+[Android 虚拟网卡 tun0] ──► [hev-socks5-tunnel (C 原生 LwIP 协议栈)]
+                                      │ (转换为本地 SOCKS5/UDP 流)
+                                      ▼
+                        [Xray-core / sing-box 本地入站 127.0.0.1:10808]
+                                      │ (Socket 调用 protect() 标记绕过 VPN)
+                                      ▼
+                        [物理网卡 wlan0 / rmnet_data0 加密出站]</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>hev-socks5-tunnel</code> 性能飞跃：</strong>v2rayNG 现代版本已默认用纯 C 编写的 <code>hev-socks5-tunnel</code> 替代早期 <code>badvpn-tun2socks</code> 或 Go 版转发器，直接对接内核 TUN FD 与本地 SOCKS5 端口，避免用户态频繁内存拷贝与 Go GC 抖动。</li>
+                            <li><strong>双向防死循环：</strong>核心发出的代理出站 Socket 必须经过 <code>VpnService.protect(fd)</code>，或由 v2rayNG 通过 <code>addDisallowedApplication</code> 将自身包名（<code>com.v2ray.ang</code>）完全从 VPN 策略路由表排除，使出站包直接走底层物理网卡路由表。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 分应用代理策略：UID 策略路由与白名单/黑名单选型
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Android 是多用户多 UID 架构，每个安装的 App 在系统内都有唯一的 Linux UID（如 <code>u0_a215</code>）。当 v2rayNG 启用分应用代理时，<code>netd</code> 会在内核策略路由表（<code>ip rule</code>）中生成精确的 <code>uidrange</code> 规则，决定哪些应用的数据包被送进 <code>tun0</code>，哪些应用直接进入物理接口。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理模式</th>
+                                        <th class="p-3 font-semibold">底层 Android API 调用</th>
+                                        <th class="p-3 font-semibold">续航与风控影响</th>
+                                        <th class="p-3 font-semibold">推荐适用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">白名单模式（仅代理选中）</td>
+                                        <td class="p-3"><code>builder.addAllowedApplication(pkg)</code></td>
+                                        <td class="p-3">未勾选应用完全零感知、零内核拦截，续航损耗最低；国内支付 App 不会触发 IP 异地风控</td>
+                                        <td class="p-3">日常主力机：仅勾选浏览器、Telegram、X、YouTube、Claude/ChatGPT</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">黑名单模式（绕过选中）</td>
+                                        <td class="p-3"><code>builder.addDisallowedApplication(pkg)</code></td>
+                                        <td class="p-3">新装境外应用默认全接管，但国内后台高频心跳进程会持续唤醒代理核心</td>
+                                        <td class="p-3">测试机或重度出海设备，手动排除网银、外卖与局域网工具</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">全局接管（未启用分应用）</td>
+                                        <td class="p-3">仅排除自身包名</td>
+                                        <td class="p-3">全部流量进入虚拟网卡经核心规则分流，高并发游戏与视频流对 CPU 压力最大</td>
+                                        <td class="p-3">需要严格审计全局 DNS、或对终端所有进程强制走加密通道</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-xs sm:text-sm text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-xl p-4">
+                            <strong>工程注意：</strong>在部分深度定制系统上，使用白名单模式后若发现 Play 商店或系统 WebView 更新异常，需要连同 <code>com.google.android.gms</code>（Google Play Services）与 <code>com.android.vending</code> 一并纳入允许列表，同时不要遗漏 <code>Google Services Framework</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 绕过私网与路由级排除：让局域网流量零开销直通
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在内网使用 NAS、打印机、局域网投屏（DLNA/Cast）或访问路由器管理后台 <code>192.168.1.1</code> 时，开启代理即断连。核心原因在于默认路由 <code>0.0.0.0/0</code> 吞噬了本该直达二层交换的局域网单播与组播报文。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Android 13（API 33）引入原生 <code>VpnService.Builder.excludeRoute(IpPrefix)</code> 之前，客户端只能通过手工计算“除去私有网段后的公网 CIDR 补集路由表”来绕过内网（因此会在设置界面看到一长串密集路由段）。而在 Android 13+ 系统中，v2rayNG 可以直接声明排除标准 RFC 1918 / RFC 4193 网段：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">使用 adb 核查 Android 实时 VPN 策略路由与排除网段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 查看当前生效的多表策略路由（含 uidrange 与 fwmark）
+adb shell ip rule show
+
+# 查看 VPN 专属路由表（通常对应 tun0 接口表名）
+adb shell ip route show table tun0
+
+# 验证某内网 IP（如 192.168.31.1）实际走的出口网卡与网关
+adb shell ip route get 192.168.31.1</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            必须区分<strong>系统路由级绕过</strong>与<strong>内核规则级直连</strong>：若只在 Xray/sing-box 配置里写 <code>geoip:private -> direct</code>，流量依然要先经历 <code>App -> tun0 -> hev-socks5-tunnel -> Core -> Socket</code> 这一整套用户态折返；而启用客户端设置中的“绕过局域网地址”由 <code>VpnService</code> 直接在内核层放行，延迟与 CPU 损耗均为零，也能保留广播与组播发现能力。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 Doze 打盹机制、厂商后台杀进程与长连接续航调优
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Android 移动网络下最大的痛点不是连不上，而是<strong>“息屏断流、亮屏假死”</strong>。Android 原生从 6.0 开始引入 Doze 模式，在手机静止且息屏一段时间内限制后台网络与唤醒锁；而国内主流定制 ROM（MIUI/HyperOS、ColorOS、OriginOS、HarmonyOS）还叠加了应用睡眠冻结、墓碑机制与夜间流量清洗。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>电池优化白名单：</strong>在系统应用管理中将 v2rayNG 设为“无限制”（Unrestricted），跳过 Doze 网络阻断。</li>
+                            <li><strong>禁用“休眠时断开网络”与“智能省电网络策略”：</strong>防止系统在锁屏后掐断 <code>wlan0</code> 或强制回收未活跃的后台长连接句柄。</li>
+                            <li><strong>启用核心 Sniffing 与合理设置 Mux/Keepalive：</strong>对于移动蜂窝网络频繁切换基站（4G/5G/Wi-Fi 漫游）的场景，不建议激进开启长周期 Mux 复用。一旦底层 TCP 因基站切换失联，Mux 内承载的数十个并发流会集体卡死等待超时；单流直连配合较低的 <code>idle_timeout</code>（如 60 秒）反而能更迅速完成网络切换重连。</li>
+                            <li><strong>关闭不必要的实时网速悬浮窗与高频日志：</strong><code>loglevel: debug</code> 配合状态栏每秒刷新的流量统计会阻止 CPU 进入低功耗 C-state，日常稳定使用应调回 <code>warning</code>。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Xray-core 与 sing-box 双核心切换与规则集内存控制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            2025–2026 年的 v2rayNG 新版本架构已支持在核心调度层集成 Xray-core 与 sing-box 引擎（视构建变体及配置偏好而定），解决了单一内核在协议覆盖面与老旧手机内存占用上的瓶颈。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">对比维度</th>
+                                        <th class="p-3 font-semibold">Xray-core 引擎</th>
+                                        <th class="p-3 font-semibold">sing-box 引擎</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">协议生态强项</td>
+                                        <td class="p-3">VLESS + Reality + Vision、XHTTP (SplitHTTP) 原生参考实现</td>
+                                        <td class="p-3">Hysteria2、TUIC v5、WireGuard、AnyTLS 与通用 Rule-Set 整合</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">规则加载内存峰值</td>
+                                        <td class="p-3">加载完整 <code>geosite.dat</code> + <code>geoip.dat</code> 时常驻内存易升至 70–110 MB</td>
+                                        <td class="p-3">采用按需加载的二进制 <code>.srs</code> 规则集，内存常驻可压低至 35–55 MB</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Android 分流调试</td>
+                                        <td class="p-3">配合自定义路由规则 GUI 直观，适合手工微调域名列表</td>
+                                        <td class="p-3">需要严格区分 FakeIP/Redir DNS 管道与 <code>route.rules</code> 顺序</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于 6 GB 或 8 GB 内存的中低端 Android 设备，若经常因同时开启大型游戏与浏览器导致后台代理被系统 <code>lmkd</code>（Low Memory Killer Daemon）强杀，除了升级至精简版 <code>.srs</code> 规则库或缩小 <code>geosite</code> 体积外，更有效的方法是在 v2rayNG 的分应用白名单中剔除全部国产大型娱乐软件，并关闭不必要的本地 DNS 巨型缓存，将核心 RSS 内存稳定压制在 50 MB 以内。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 v2rayNG 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：v2rayNG 在非 Root 手机上是如何拦截其他 App 流量的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">v2rayNG 通过调用 Android 系统提供的 VpnService 接口创建一块虚拟 TUN 网卡并取得其文件描述符，随后把默认路由 0.0.0.0/0 指向该虚拟网卡。所有未被排除的应用流量都会进入虚拟网卡队列，由 tun2socks 或 sing-box TUN 栈读出后再经由代理协议封装发出。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么 v2rayNG 开启后自身的出站连接不会陷入死循环？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">VpnService 在底层允许调用 protect 方法对指定的 Socket 进行路由豁免，同时 v2rayNG 默认通过 addDisallowedApplication 将自身包名加入排除列表。这样代理核心向远端服务器发起的真实 TCP 或 UDP 连接会直接绑定物理网卡出站，不会再次回流到 TUN 虚拟网卡中。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：分应用代理的白名单模式（仅代理选中）和黑名单模式（绕过选中）如何选型？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">若主要诉求是省电与避免国内高频应用触发异常风控，推荐启用仅代理选中应用模式，仅勾选浏览器、海外社交和 AI 工具，其余应用彻底不经过本地 TUN 转发。若希望全局接管新装软件并单独放行银行、网银和本地投屏工具，则适合采用绕过选中模式。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：开启分应用代理后为什么系统 DNS 仍可能泄露或解析异常？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 9 及以上系统支持全局私人 DNS（DoT），部分手机厂商 ROM 还会由系统进程 netd 独立发起域名查询。若在分应用代理中未接管相关系统网络组件，或者开启了绕过局域网但路由表未正确匹配 DNS 劫持规则，就可能出现部分应用走本地运营商 DNS 的现象。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：手机息屏十几分钟后 v2rayNG 断网但状态栏图标还在是什么原因？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常是 Android Doze 深度打盹机制或国产厂商后台冻结策略触发所致。系统在息屏后限制了后台进程的网络访问和定时器唤醒，导致代理核心的心跳保活与旧连接回收失效，虽然 VpnService 界面常驻通知仍在，实际数据通道已处于半挂起状态。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何在小米、OPPO、vivo 或华为等 ROM 上彻底保活 v2rayNG？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了在系统电池设置中将 v2rayNG 设为不受限制或允许后台高耗电外，还应在近期任务视图锁定卡片、关闭系统的睡眠待机优化与智能网络限制，并开启应用内的常驻前台通知。必要时可利用系统自带的自动启动权限防止进程被内存回收后无法拉起。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：v2rayNG 中开启绕过局域网和大陆地址与手动分流规则有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 端的绕过局域网通常体现在两层：一层是在 VpnService.Builder 层面直接排除 RFC 1918 私网网段路由，使内网流量连虚拟网卡都不进，性能损耗为零；另一层是核心内部的 geosite 和 geoip 分流规则，数据包依然先进入核心进程再判定直连，CPU 唤醒开销高于系统路由级排除。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：v2rayNG 的 TUN 转发组件 hev-socks5-tunnel 与内置 tun2socks 性能差异大吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">差异明显。早期基于用户态 Go 语言实现的 tun2socks 在高并发与大吞吐下载场景下更容易产生 GC 停顿和内存膨胀，而采用 C 语言编写的 hev-socks5-tunnel 具备更轻量的事件循环和零拷贝优化，在千兆 Wi-Fi 环境下能显著降低 CPU 占用并减少机身发热。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：v2rayNG 引入 sing-box 核心切换后，与原 Xray-core 该怎么选？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果订阅节点以 VLESS Reality、XHTTP 或传统 VMess 为主，原版 Xray-core 的兼容性与参数贴合度最直接。如果需要使用 Hysteria2、TUIC v5、WireGuard 或依赖 SRS 二进制规则集来压缩老旧手机内存占用，切换至 sing-box 核心往往能获得更低的内存峰值与更稳定的多协议表现。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么开启代理后 Android 局域网投屏（DLNA/AirPlay）或 SMB 访问会失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">局域网设备发现依赖组播与广播报文（如 mDNS 224.0.0.251 和 SSDP 239.255.255.250），这些报文若被默认全路由捕获进虚拟网卡就会丢失二层广播域上下文。在 v2rayNG 中开启绕过局域网选项，或将投屏 App 加入分应用绕过列表，即可恢复同一 Wi-Fi 下的设备发现能力。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="nekobox-sing-box-android-tun-mtu-plugin.html" class="text-cyan-400 hover:underline">NekoBox Android TUN、MTU 与插件生态 &rarr;</a>
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box SRS 规则集内存优化架构 &rarr;</a>
+                            <a href="v2rayn-multi-core-routing-xray-singbox-guide.html" class="text-cyan-400 hover:underline">桌面端 v2rayN 多核心路由对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

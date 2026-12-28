@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mihomo smart 策略组深度解析：LightGBM 推理、Model.bin 权重与 prefer-asn 调度机制 - 航线引航</title>
+    <meta name="description" content="全面拆解 Mihomo（Clash.Meta）type: smart 智能策略组的评分算法、uselightgbm 机器学习模型推理、Model.bin 训练采集、policy-priority 权重加权及 prefer-asn 同自治域粘性调度。">
+    <meta name="keywords" content="Mihomo smart,uselightgbm,Model.bin,policy-priority,prefer-asn,Clash Meta 智能策略组,LightGBM 代理调度">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/mihomo-smart-group-lightgbm-usability-weight">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Mihomo smart 策略组深度解析：LightGBM 推理、Model.bin 权重与 prefer-asn 调度机制 - 航线引航">
+    <meta property="og:description" content="解析 Mihomo smart 策略组如何结合历史成功率、LightGBM 推理模型 Model.bin、policy-priority 与 prefer-asn 解决传统 url-test 震荡切换痛点。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/mihomo-smart-group-lightgbm-usability-weight">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Mihomo smart 策略组深度解析：LightGBM 推理、Model.bin 权重与 prefer-asn 调度机制",
+      "description": "全面拆解 Mihomo（Clash.Meta）type: smart 智能策略组的评分算法、uselightgbm 机器学习模型推理、Model.bin 训练采集、policy-priority 权重加权及 prefer-asn 同自治域粘性调度。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/mihomo-smart-group-lightgbm-usability-weight"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Mihomo 的 smart 策略组与传统 url-test、fallback 有什么核心差异？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "传统 url-test 仅依据单次主动 HTTP 测速 RTT 挑选最低值，极易在晚高峰因偶然抖动频繁切换节点，且无法感知真实下载带宽与断流率；fallback 则是机械按列表顺序故障转移。smart 策略组将节点历史连接成功率、首包响应时间、传输吞吐表现以及目标站点的亲和度纳入综合评分，在稳定可用与低延迟之间动态寻优。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 uselightgbm 后，Mihomo 的 Model.bin 文件是从哪里来的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启 uselightgbm 需配合外部或官方预训练的 LightGBM 决策树模型文件 Model.bin，该文件必须放置在 Mihomo 的工作配置目录下（或通过配置中的 lgbm-auto-update 与 lgbm-url 参数自动拉取更新）。若未找到合法的 Model.bin 文件，smart 策略组会自动退化为内置的传统启发式权重公式继续工作。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "collectdata 参数开启后会消耗大量磁盘或导致内存泄露吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "collectdata 用于在本地收集节点连接耗时、成功率与吞吐采样，以便导出用于重新训练或微调个性化 Model.bin。Mihomo 对采样缓冲设置了上限（可通过 sample-rate 调节采样比例，如 0.2 表示 20% 采样率），并在内存中通过环形缓冲与持久化限额控制体积。日常无需微调模型时关闭 collectdata 即可进一步降低零星 I/O 开销。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "policy-priority 字段的正则倍率应该如何设定才不会适得其反？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "policy-priority 支持使用正则表达式匹配节点名称并赋予优先级倍率，例如给低倍率专线或香港节点设置 1.3，给高倍率或不稳定实验节点设置 0.5。注意倍率实质是对节点综合评分做加权或折减，切忌将某个节点权重拉高到 5.0 以上，否则即便该节点晚高峰已严重拥堵，仍可能压制其他健康节点而导致卡顿。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "prefer-asn 参数在实际访问 AI 工具和海外银行时起什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "prefer-asn: true 会结合本地 GeoLite2-ASN 数据库记录目标 IP 所属的自治系统编号，并记忆先前成功连接该 ASN 的最优节点。在后续访问同一 ASN（例如 OpenAI、Claude 或某家金融平台所在的云网段）时，调度器会优先延续相同出口节点，从而避免多条线路来回横跳触发账号风控或 Cookie 失效。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么路由器端（如 OpenWrt MIPS/ARM 小内存设备）开启 smart + LightGBM 前需要谨慎评估？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "第一，并非所有架构的预编译二进制文件都默认内置 LightGBM（CGO/纯 Go 编译变体差异），需确认内核带 smart/lgbm 支持；第二，Model.bin 加载与连接历史统计字典（smart cache）会占用额外数十 MB 内存及少量 CPU 推理周期。百兆内存级别的老旧路由器建议关闭 uselightgbm，改用轻量 heuristic 算法或标准 url-test。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "smart 策略组需要搭配手动测速 interval 吗，它还会定时发包测速吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "smart 策略组依然支持配置 interval 和 url 字段用于后台周期性探活（或配合 lazy: true 仅在有真实流量时触发探测），但它的主决策依据并非单一的 url-test 瞬时结果，而是融合了真实用户流量的被动遥测反馈。即使某节点探活 RTT 略高 15ms，只要真实流下载稳定无丢包，smart 也不会盲目切换。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "strategy 参数中的 sticky-sessions 与 round-robin 该怎么选？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "默认及 sticky-sessions（会话粘性）会尽量把同一目标主机或同源会话锁定在得分最高的同一节点上，适合登录态网页、SSH、AI 对话与流媒体；round-robin 则更偏向在多个高分可用节点之间轮询分摊流量，适合多并发 API 爬取或大文件分片下载加速场景，但容易引起 IP 跳变风控。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "smart 组里的节点一直切不到低延迟节点，通常是什么原因？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "首先检查是否存在全局 cache（cache-db）残留了早期错误的历史惩罚评分，或者 policy-priority 正则误把高延迟节点权重设为过高；其次检查 lazy 模式下是否在空闲期节点尚未重新测速。通过 Mihomo API 或面板手动清理 smart 缓存并触发一次主动测速即可观察新权重收敛。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "机场订阅原生的 url-test 组能否用覆写脚本无损替换为 type: smart？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "完全可以。在 Clash Verge Rev、Mihomo Party 等现代客户端的 JavaScript 覆写脚本中，只需遍历 config[proxy-groups]，将原 type 为 url-test 或 load-balance 的自动调度组改为 type: smart，并注入 uselightgbm: true、prefer-asn: true 以及合适的 policy-priority 字符串即可无缝接管。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">核心调度引擎</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Mihomo 架构 · 52</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心特性：type: smart / LightGBM / Model.bin / prefer-asn</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Mihomo smart 策略组深度解析：LightGBM 推理、Model.bin 权重与 prefer-asn 调度机制
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么简单的 url-test 测速在晚高峰反而容易选出“低延迟但高丢包”的拥塞节点？本文深入剖析 Mihomo（Clash.Meta）分支中引入的 smart 智能策略组，解析其被动遥测评分、LightGBM 梯度提升树模型（Model.bin）、policy-priority 加权及 prefer-asn 粘性调度的完整闭环。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：从“盲人摸象式测速”迈向“历史质量驱动调度”</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            正如我们在 <a href="proxy-latency-testing-url-test-tcp-ping-flaws.html" class="text-cyan-400 hover:underline">代理延迟测试（URL-Test 与 TCP Ping）常见缺陷</a> 中指出的，传统 <code>url-test</code> 策略组只看每隔 300 秒发往固定小页面的单次 RTT，完全忽略了真实 TCP 大流下载时的吞吐崩塌、SSL 握手超时或某类目标网站对特定机房 IP 的限流。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            Mihomo 在特定优化分支与官方演进路线中引入了 <code>type: smart</code> 策略组：它将每一次真实代理请求的连接建立耗时、首字节响应时间、传输字节速率及失败率直接喂入评分引擎，并支持载入 <code>Model.bin</code> 机器学习模型做非线性打分，使节点调度第一次具备了“记住历史痛点”的能力。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 smart 与传统策略组的决策维度对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在决定采用哪种自动策略组之前，必须清楚 <code>url-test</code>、<code>fallback</code>、<code>load-balance</code> 与 <code>smart</code> 在状态感知、容错敏感度及风控友好度上的本质差异：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">策略组类型</th>
+                                        <th class="p-3 font-semibold">核心决策信号</th>
+                                        <th class="p-3 font-semibold">真实流量反馈</th>
+                                        <th class="p-3 font-semibold">切换震荡风险</th>
+                                        <th class="p-3 font-semibold">典型适用场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-300"><code>url-test</code></td>
+                                        <td class="p-3">周期性主动 HTTP 测速延迟</td>
+                                        <td class="p-3 text-rose-300">无反馈（真实断流不触发切线）</td>
+                                        <td class="p-3 text-amber-300">中到高（受 <code>tolerance</code> 限制）</td>
+                                        <td class="p-3">同地区多条低差异专线快速择优</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>fallback</code></td>
+                                        <td class="p-3">固定顺序 + 存活状态</td>
+                                        <td class="p-3 text-rose-300">仅靠超时判断存活</td>
+                                        <td class="p-3 text-emerald-300">极低（主节点恢复即切回）</td>
+                                        <td class="p-3">主备容灾（如主力专线配低价备份）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300"><code>load-balance</code></td>
+                                        <td class="p-3">轮询或一致哈希</td>
+                                        <td class="p-3 text-rose-300">无性能优劣区分</td>
+                                        <td class="p-3 text-rose-300">轮询模式易引发 IP 跳变风控</td>
+                                        <td class="p-3">多节点高并发爬虫或下载聚合</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>smart</code></td>
+                                        <td class="p-3">历史成功率、吞吐、ASN 亲和、LightGBM 分数</td>
+                                        <td class="p-3 text-emerald-300">全量被动遥测实时修正权重</td>
+                                        <td class="p-3 text-emerald-300">极低（支持会话与 ASN 粘性）</td>
+                                        <td class="p-3">AI 工具、多地区复杂节点池自动托管</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 LightGBM 推理引擎（uselightgbm）与 Model.bin 工作流
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在早期的启发式版本中，<code>smart</code> 策略组采用固定线性加权公式计算节点得分（例如结合连接延迟指数衰减、最近 N 分钟成功次数与下载速率对数）。但现实网络呈现高度非线性特征：例如一条 20ms 延迟、带宽 10Mbps 的中转节点，与一条 65ms 延迟、带宽 500Mbps 的直连节点，在浏览网页与观看 4K 视频时的体验阈值完全不同。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            启用 <code>uselightgbm: true</code> 后，Mihomo 在每次需要为新连接或目标域名打分时，不再依赖死板的线性公式，而是从运行目录加载预训练的 <code>Model.bin</code>（基于 LightGBM 梯度提升决策树训练的二进制模型）。输入特征向量通常涵盖：节点历史平均延迟、最近窗口抖动方差、TCP 建连成功率、近端上传/下载吞吐均值、目标域名/ASN 历史命中记录以及当前策略权重倍数。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>新连接进入 smart 策略组
+   |
+   +--&gt; [提取上下文特征] 目标域名 / GeoLite2-ASN / 候选节点历史遥测统计
+   |
+   +--&gt; [模型是否存在且 uselightgbm: true?]
+   |      |-- 是 --&gt; 载入 Model.bin 执行决策树推理 --&gt; 输出节点预期可用性得分
+   |      |-- 否 --&gt; 回落内置启发式数学公式计算得分
+   |
+   +--&gt; [叠加策略修正] 乘以 policy-priority 倍率 + 检查 prefer-asn 粘性加分
+   |
+   +--&gt; [执行选路与遥测回写] 记录真实连接握手耗时/吞吐，更新本地统计缓存</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果你的场景拥有独特的节点池分布，还可以临时打开 <code>collectdata: true</code>（配合 <code>sample-rate</code> 控制采样率），将真实使用期间的样本写入本地统计数据集，后续结合公开训练脚本导出专属的 <code>Model.bin</code> 替换默认模型。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 关键参数拆解：policy-priority、prefer-asn 与 strategy
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            要让 <code>smart</code> 策略组既不浪费低倍率专线，又能避免 AI 服务和金融页面频繁风控，必须精准调教以下四大核心控制参数：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">配置字段</th>
+                                        <th class="p-3 font-semibold">语法格式与示例</th>
+                                        <th class="p-3 font-semibold">底层调控语义与调优边界</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>policy-priority</code></td>
+                                        <td class="p-3"><code>"香港:1.3;新加坡:1.1;0.2x:1.4;3x:0.5"</code></td>
+                                        <td class="p-3">基于正则匹配节点名称赋予权重倍率。大于 1 优先倾向使用，小于 1 压低选中概率；建议控制在 0.4 到 1.6 之间，避免高权重屏蔽故障惩罚</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>prefer-asn</code></td>
+                                        <td class="p-3"><code>true</code> / <code>false</code></td>
+                                        <td class="p-3">结合 ASN 库记忆目标自治域最佳出口节点。开启后访问同一家云厂商或 AI 服务时始终粘性复用同一节点，大幅减少风控跳验证码</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>strategy</code></td>
+                                        <td class="p-3"><code>sticky-sessions</code> / <code>round-robin</code></td>
+                                        <td class="p-3"><code>sticky-sessions</code> 将相同目标域名和源会话锁定同一高分节点；<code>round-robin</code> 则在优质节点间轮流分发并发连接</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-purple-300"><code>collectdata</code> / <code>sample-rate</code></td>
+                                        <td class="p-3"><code>collectdata: false</code> / <code>sample-rate: 0.2</code></td>
+                                        <td class="p-3">控制是否落盘收集训练样本及采样比率。日常生产环境建议关闭数据收集以减少磁盘写入与内存驻留</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 生产级 YAML 配置与多场景分流整合
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际配置中，切勿将全球所有节点一股脑塞进同一个 <code>smart</code> 策略组（否则访问 ChatGPT 可能被随机路由到香港节点而被拒）。最佳实践是先通过 <code>filter</code> 划分区域组或功能组（例如“AI 专用组”、“港台日低延迟组”、“下载高带宽组”），再在组内使用 <code>type: smart</code>。参考 <a href="load-balancing-fallback-url-test-strategy-guide.html" class="text-cyan-400 hover:underline">负载均衡与高可用策略组编排指南</a> 进行分层设计：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo smart 策略组与 Model.bin 自动更新完整配置段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 全局启用 LightGBM 模型自动更新与 GeoIP ASN 识别
+lgbm-auto-update: true
+lgbm-update-interval: 72
+lgbm-url: "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin"
+geodata-mode: true
+geoip-format: mmdb
+
+proxy-groups:
+  - name: "AI-Smart"
+    type: smart
+    uselightgbm: true
+    collectdata: false
+    strategy: sticky-sessions
+    prefer-asn: true
+    interval: 300
+    lazy: true
+    url: "https://cp.cloudflare.com/generate_204"
+    policy-priority: "新加坡:1.2;日本:1.15;美国:1.0"
+    include-all: true
+    filter: "(?i)(新加坡|日本|美国|SG|JP|US)"
+
+  - name: "Auto-Daily"
+    type: smart
+    uselightgbm: true
+    collectdata: false
+    strategy: sticky-sessions
+    prefer-asn: true
+    interval: 300
+    lazy: true
+    policy-priority: "香港:1.3;台湾:1.1;IEPL:1.25;倍率|3x|5x:0.4"
+    include-all: true
+    exclude-filter: "(?i)(官网|流量|重置|到期)"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于已经习惯使用官方标准订阅的用户，也可以在 Clash Verge Rev 等桌面客户端里通过覆写脚本自动替换现有 <code>url-test</code>，详细核心迁移规则可对照 <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Mihomo 配置规范与迁移手册</a>。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 嵌入式设备边界、缓存干扰与故障排错
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            虽然 <code>smart</code> 组能显著平滑晚高峰体验，但在路由器部署与日常运维中仍有三类高频踩坑点需要注意：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>内存与二进制变体限制：</strong>在 OpenWrt 旁路由或 256MB 内存硬路由（参考 <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt 下 Mihomo TPROXY 与 TUN 内存对比</a>）上，部分精简构建并未包含 LightGBM 支持，启动日志会提示忽略或回落启发式模式；即便支持，<code>Model.bin</code> 常驻与历史特征哈希表也会多消耗 20MB–50MB 内存，低配设备建议设 <code>uselightgbm: false</code>。</li>
+                            <li><strong>Model.bin 拉取失败导致卡死：</strong>国内网络直接拉取 GitHub Releases 的 <code>lgbm-url</code> 极易超时，首次部署建议通过代理先手动下载 <code>Model.bin</code> 放到 Mihomo 配置根目录，或将 <code>lgbm-url</code> 替换为可控镜像源。</li>
+                            <li><strong>历史惩罚缓存（smart cache）固化错判：</strong>如果某主力专线因机场临时维护挂了半小时，<code>smart</code> 会给该节点打上极低的可用性历史分，哪怕维护恢复后短期内也不愿切回。通过控制面板查看节点权重分，或者删除运行目录下的缓存状态数据库并重载核心，即可立即洗白重新参与竞争。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">验证 Mihomo 是否真正加载 Model.bin 与 smart 调度状态</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 检查工作目录下是否存在 Model.bin 以及内核版本是否含 smart 支持
+ls -lh /etc/mihomo/Model.bin
+mihomo -v
+
+# 2. 观察日志中是否输出 LightGBM 模型加载成功信息
+journalctl -u mihomo -n 100 --no-pager | grep -iE "smart|lgbm|model"
+
+# 3. 通过 RESTful API 查询当前 smart 策略组实时选中节点及历史记录
+curl -s -H "Authorization: Bearer YOUR_SECRET" http://127.0.0.1:9090/proxies/Auto-Daily</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Mihomo smart 策略组常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Mihomo 的 smart 策略组与传统 url-test、fallback 有什么核心差异？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">传统 url-test 仅依据单次主动 HTTP 测速 RTT 挑选最低值，极易在晚高峰因偶然抖动频繁切换节点，且无法感知真实下载带宽与断流率；fallback 则是机械按列表顺序故障转移。smart 策略组将节点历史连接成功率、首包响应时间、传输吞吐表现以及目标站点的亲和度纳入综合评分，在稳定可用与低延迟之间动态寻优。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：开启 uselightgbm 后，Mihomo 的 Model.bin 文件是从哪里来的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启 uselightgbm 需配合外部或官方预训练的 LightGBM 决策树模型文件 Model.bin，该文件必须放置在 Mihomo 的工作配置目录下（或通过配置中的 lgbm-auto-update 与 lgbm-url 参数自动拉取更新）。若未找到合法的 Model.bin 文件，smart 策略组会自动退化为内置的传统启发式权重公式继续工作。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：collectdata 参数开启后会消耗大量磁盘或导致内存泄露吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">collectdata 用于在本地收集节点连接耗时、成功率与吞吐采样，以便导出用于重新训练或微调个性化 Model.bin。Mihomo 对采样缓冲设置了上限（可通过 sample-rate 调节采样比例，如 0.2 表示 20% 采样率），并在内存中通过环形缓冲与持久化限额控制体积。日常无需微调模型时关闭 collectdata 即可进一步降低零星 I/O 开销。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：policy-priority 字段的正则倍率应该如何设定才不会适得其反？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">policy-priority 支持使用正则表达式匹配节点名称并赋予优先级倍率，例如给低倍率专线或香港节点设置 1.3，给高倍率或不稳定实验节点设置 0.5。注意倍率实质是对节点综合评分做加权或折减，切忌将某个节点权重拉高到 5.0 以上，否则即便该节点晚高峰已严重拥堵，仍可能压制其他健康节点而导致卡顿。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：prefer-asn 参数在实际访问 AI 工具和海外银行时起什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">prefer-asn: true 会结合本地 GeoLite2-ASN 数据库记录目标 IP 所属的自治系统编号，并记忆先前成功连接该 ASN 的最优节点。在后续访问同一 ASN（例如 OpenAI、Claude 或某家金融平台所在的云网段）时，调度器会优先延续相同出口节点，从而避免多条线路来回横跳触发账号风控或 Cookie 失效。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么路由器端（如 OpenWrt MIPS/ARM 小内存设备）开启 smart + LightGBM 前需要谨慎评估？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">第一，并非所有架构的预编译二进制文件都默认内置 LightGBM（CGO/纯 Go 编译变体差异），需确认内核带 smart/lgbm 支持；第二，Model.bin 加载与连接历史统计字典（smart cache）会占用额外数十 MB 内存及少量 CPU 推理周期。百兆内存级别的老旧路由器建议关闭 uselightgbm，改用轻量 heuristic 算法或标准 url-test。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：smart 策略组需要搭配手动测速 interval 吗，它还会定时发包测速吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">smart 策略组依然支持配置 interval 和 url 字段用于后台周期性探活（或配合 lazy: true 仅在有真实流量时触发探测），但它的主决策依据并非单一的 url-test 瞬时结果，而是融合了真实用户流量的被动遥测反馈。即使某节点探活 RTT 略高 15ms，只要真实流下载稳定无丢包，smart 也不会盲目切换。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：strategy 参数中的 sticky-sessions 与 round-robin 该怎么选？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">默认及 sticky-sessions（会话粘性）会尽量把同一目标主机或同源会话锁定在得分最高的同一节点上，适合登录态网页、SSH、AI 对话与流媒体；round-robin 则更偏向在多个高分可用节点之间轮询分摊流量，适合多并发 API 爬取或大文件分片下载加速场景，但容易引起 IP 跳变风控。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：smart 组里的节点一直切不到低延迟节点，通常是什么原因？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">首先检查是否存在全局 cache（cache-db）残留了早期错误的历史惩罚评分，或者 policy-priority 正则误把高延迟节点权重设为过高；其次检查 lazy 模式下是否在空闲期节点尚未重新测速。通过 Mihomo API 或面板手动清理 smart 缓存并触发一次主动测速即可观察新权重收敛。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：机场订阅原生的 url-test 组能否用覆写脚本无损替换为 type: smart？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">完全可以。在 Clash Verge Rev、Mihomo Party 等现代客户端的 JavaScript 覆写脚本中，只需遍历 config[proxy-groups]，将原 type 为 url-test 或 load-balance 的自动调度组改为 type: smart，并注入 uselightgbm: true、prefer-asn: true 以及合适的 policy-priority 字符串即可无缝接管。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="load-balancing-fallback-url-test-strategy-guide.html" class="text-cyan-400 hover:underline">负载均衡、Fallback 与 URL-Test 策略编排 &rarr;</a>
+                            <a href="proxy-latency-testing-url-test-tcp-ping-flaws.html" class="text-cyan-400 hover:underline">为什么延迟测速常常误导节点选择 &rarr;</a>
+                            <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Mihomo 核心配置迁移指南 &rarr;</a>
+                            <a href="../rankings.html" class="text-emerald-400 hover:underline">2026 专线实测稳定天梯榜 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

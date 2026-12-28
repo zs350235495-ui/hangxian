@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>iOS Loon 进阶工程指南：Plugin 插件生命周期、Script 发起请求防死循环与本地 DNS 覆写 - 航线引航</title>
+    <meta name="description" content="深入剖析 iOS 平台 Loon 客户端的 Plugin (.lpx / .plugin) 模块体系、http-request 与 cron 脚本中通过 node 策略或标志位防止递归死循环机制、MITM 白名单精确隔离以及本地 Host 与 DNS 覆写工程实践。">
+    <meta name="keywords" content="Loon Plugin 教程,Loon 脚本防死循环,Loon MITM 绕过,Loon 本地 DNS 覆写,iOS Loon 分流规则,Loon lpx 插件">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/loon-ios-plugin-script-mitm-bypass-rules">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="iOS Loon 进阶工程指南：Plugin 插件生命周期、Script 发起请求防死循环与本地 DNS 覆写 - 航线引航">
+    <meta property="og:description" content="详解 iOS Loon 插件格式结构、Script 网络请求防止自触发递归的工程手段、MITM 证书排除策略与本地 DNS 劫持覆写技巧。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/loon-ios-plugin-script-mitm-bypass-rules">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "iOS Loon 进阶工程指南：Plugin 插件生命周期、Script 发起请求防死循环与本地 DNS 覆写",
+      "description": "深入剖析 iOS 平台 Loon 客户端的 Plugin (.lpx / .plugin) 模块体系、http-request 与 cron 脚本中通过 node 策略或标志位防止递归死循环机制、MITM 白名单精确隔离以及本地 Host 与 DNS 覆写工程实践。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/loon-ios-plugin-script-mitm-bypass-rules"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Loon 的 Plugin（.lpx）与常规分流规则集（Rule）有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Rule 规则集文件只包含域名或 IP 匹配条目，而 Loon Plugin（.lpx / .plugin）是一个完整的独立功能包，能够同时打包参数表单 [Argument]、分流规则 [Rule]、重写 [Rewrite]、脚本 [Script] 与需要解密的 [Mitm] hostname。用户只需在软件内打开或关闭对应插件开关，所有关联条目便会自动注入或卸载。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Loon 脚本中用 $httpClient 发起请求为什么容易引起死循环？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当一个 http-request 脚本匹配了某域名 A 的全部请求，而该脚本内部又通过 $httpClient 向同一个域名 A 发起二次校验或伪装请求时，由于脚本发出的子请求默认仍要经过 Loon 引擎，就会再次触发这个脚本，导致无限递归耗尽 iOS 扩展的 50 MB 内存并卡死网络。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "编写 Loon 脚本时有哪些工程方法可以彻底防止请求死循环？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常用的工程防线有三种：第一，在脚本发送自定义内部请求时注入专属请求头标识，在脚本入口第一时间检查该标识若存在则直接调用完成回调放行；第二，收紧脚本触发正则匹配的具体路径而不是全站拦截；第三，在 Loon 参数中合理设置 node 策略参数使脚本探测请求走直连或指定出口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Loon 如何在全局开启 MITM 的同时把特定 App 或敏感域名排除在解密之外？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Loon 的 MITM 配置中支持前缀减号或绕过主机名机制（如在跳过列表或绕过字段添加对应域名），或者遵循反向白名单原则：绝不在 hostname 中填写通配符星号，仅写入需要执行脚本重写的目标 API 域名。一旦某个银行或社交软件因证书固定出现白屏，立即排查相关域名并从 MITM 列表移除。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Loon 的本地 DNS 覆写和系统默认 DNS 解析有什么优先级关系？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Loon 启用后通过虚拟网卡接管系统 DNS 查询。如果在配置文件的 [Host] 段定义了静态域名映射（如 *.internal = 192.168.1.50），或者设置了特定域名的指定解析服务器（如某域名指定 223.5.5.5 或 DoH），Loon 会优先命中 [Host] 与分流 DNS 表，无需经过公共运营商 DNS 即可瞬间返回结果。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么有些 Loon 插件开启了脚本仍然不生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最常见的四个原因依次是：第一，未开启 Loon 全局 MITM 总开关，或虽安装了描述文件但忘记去 iOS 设置里信任根证书；第二，对应域名未自动合并进 MITM hostname 列表；第三，该应用开启了强制 QUIC（UDP 443），导致流量未经过 HTTP/HTTPS 解密管线；第四，脚本所需的参数表单未填写。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Loon 怎么解决部分应用走 HTTP/3 QUIC 导致重写和抓包失败的问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为传统的 MITM 重写仅作用于 TCP 之上的 TLS/HTTP 1.1 与 HTTP/2 流量，对基于 UDP 的 HTTP/3 QUIC 无法直接拆包重写。遇到此类 App 时，可在 Loon 规则顶部增加一条规则，对目标域名的 UDP 443 端口执行 REJECT 拒绝策略，强制应用降级回传统的 HTTPS TCP 通道后再执行 MITM 解密。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "iOS 端在后台运行大量 Loon 插件会增加掉电或引发断网吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "纯规则和简单 URL 重写几乎不增加耗电；但如果在 [Script] 中挂载了需要读取大体积 HTTP 响应体（requires-body=true）的脚本，且匹配了高频 CDN 或资讯列表接口，就会反复拉起 JavaScriptCore 解析 JSON 并逼近 iOS 50 MB 内存阈值。定期精简不用的带响应体脚本是保持续航和稳定性的关键。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Loon 中的 Mock 响应和 Rewrite 重定向有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Rewrite 中的 302 或 307 重定向依然需要客户端顺着新地址重新建立网络连接，而 Mock（或 script-response-body / mock-response-body）可以直接在本地由 Loon 构造完整的 HTTP 状态码、响应头和本地静态正文（如空 JSON 对象或 200 OK）即时响应，零外部网络往返延迟。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Loon、Shadowrocket 与 Quantumult X 三者之间，Loon 的主要定位优势是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Loon 以极佳的移动端交互 UI、完善的 .lpx 可视化参数表单插件生态以及丰富的策略路由（支持域名与 IP 分流、多节点测速组和本地脚本调试控制台）著称，插件导入体验比 Shadowrocket 更结构化，学习曲线又比需要复杂正则嵌套的 Quantumult X 更直观。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">iOS 网络脚本与插件</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">iOS 客户端深解 · 66</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Loon .lpx Plugin / JavaScriptCore / DNS Host</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        iOS Loon 进阶工程指南：Plugin 插件生命周期、Script 发起请求防死循环与本地 DNS 覆写
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        在 iOS 代理生态中，Loon 凭借直观的 <code>.lpx</code> 插件可视化表单和强大的脚本执行引擎积累了庞大开发者社区。但如果插件编写不规范或脚本内部发出未隔离的 HTTP 请求，极易触发无限递归死循环并耗尽 NE 50 MB 内存。本文详解其工程规范与排障手段。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">插件化哲学的核心：参数分离与运行时隔离</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            Loon 的插件体系将“规则注入、MITM 主机名声明、URL 重写与 JS 脚本执行”打包为一个独立启用单元，并借助 <code>[Argument]</code> 段将敏感 Token、开关选项暴露成原生 iOS 表单控件，彻底杜绝普通用户去修改复杂 JavaScript 代码引入语法错误的风险。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Loon Plugin（.lpx / .plugin）全段解剖与执行顺序
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            一个标准的 Loon 插件由声明元信息与多个功能区段组成。Loon 解析引擎加载配置文件时，会先合并启用的各个 Plugin，并把它们包含的规则与重写置入主配置的匹配管道前端。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Loon .lpx 插件标准结构示例（含 Argument 参数与 QUIC 降级拦截）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>#!name = API 调试与 QUIC 降级插件
+#!desc = 为指定域名降级 HTTP/3 并在本地注入调试标头
+#!author = AirRoute Lab
+#!icon = https://example.invalid/icons/api-debug.png
+
+[Argument]
+enable_trace = switch, true, false, tag = 启用请求追踪头
+trace_id = input, "airroute-dev", tag = 自定义追踪标识
+
+[Rule]
+# 阻止目标域名的 UDP 443 QUIC 流量，强制客户端回落至可被 MITM 解密的 TCP TLS
+AND, ((PROTOCOL, UDP), (DST-PORT, 443), (DOMAIN-SUFFIX, api.example.org)), REJECT
+
+[Rewrite]
+^https:\/\/api\.example\.org\/v1\/legacy redirect 307 https://api.example.org/v2/active
+
+[Script]
+http-request ^https:\/\/api\.example\.org\/v2\/ script-path=https://example.invalid/scripts/inject_trace.js, requires-body=false, tag=注入追踪标识, enable={enable_trace}
+
+[Mitm]
+hostname = api.example.org</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 Script 发起 <code>$httpClient</code> 请求的死循环成因与四重防御
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在编写 Loon <code>http-request</code> 或 <code>http-response</code> 脚本时，最危险的工程 Bug 是<strong>脚本递归死循环（Infinite Recursion Loop）</strong>。假设脚本挂载在正则 <code>^https://api.example.com/</code> 上，而脚本代码内部又通过 <code>$httpClient.get('https://api.example.com/token')</code> 发起异步鉴权请求，该内部子请求依然会再次穿越 Loon 核心并命中同一条脚本触发规则。短短一秒内可衍生出上千次递归调用，直接冲破 iOS 50 MB Jetsam 红线导致 VPN 进程崩溃。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">安全防递归脚本写法：自定义防重入标头 + 出口策略隔离</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>const REENTRY_HEADER = "X-Loon-Internal-Call";
+
+// 第一重防线：如果请求头已携带内部标记，立即无条件放行！
+const req = $request;
+const hdr = req ? req.headers : null;
+if (hdr && (hdr[REENTRY_HEADER] || hdr[REENTRY_HEADER.toLowerCase()])) {
+  $done({});
+} else {
+  // 第二重防线：发送子请求时显式注入内部标记，并指定 node 策略避免盲目回环
+  $httpClient.get(
+    {
+      url: "https://api.example.com/token",
+      headers: {
+        [REENTRY_HEADER]: "1",
+        "User-Agent": "Loon-Script-Safe/1.0"
+      },
+      node: "DIRECT"
+    },
+    function (error, response, data) {
+      if (error || !response || response.status !== 200) {
+        $done({});
+        return;
+      }
+      const headers = Object.assign({}, $request.headers, {
+        "X-Session-Token": data.trim()
+      });
+      $done({ headers });
+    }
+  );
+}</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>最小化正则作用域：</strong>不要图省事写 <code>^https://api.example.com/.*</code>，而应精确锚定需要处理的具体 Path，将用于获取 Token 的路径天然排除在匹配正则之外。</li>
+                            <li><strong>严格控制超时与重入锁：</strong>在高频触发路径下通过持久化存储接口缓存 Token 与过期时间戳，避免每个并发请求都触发一次重复外部异步请求。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 MITM 绕过（Bypass）规则矩阵与证书固定保护
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            并非所有 HTTPS 流量都能安全地经过本地代理证书重签。部分金融、社交和苹果原生系统服务强制校验服务器证书公钥哈希（SSL Pinning）或使用客户端双向 mTLS 认证，一旦误入 MITM 解密队列就会报网络异常。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">隔离对象类型</th>
+                                        <th class="p-3 font-semibold">误解密后果</th>
+                                        <th class="p-3 font-semibold">Loon 正确处理方案</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">银行 / 支付 / Apple 认证域</td>
+                                        <td class="p-3">触发 SSL Pinning 拒绝握手，App 白屏报错“无网络连接”</td>
+                                        <td class="p-3">严禁加入通配符 <code>*</code>；使用跳过 MITM 列表明确排除敏感域名</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">高码率音视频流 CDN</td>
+                                        <td class="p-3">加解密大块媒体字节耗尽 CPU，导致手机发烫及断流</td>
+                                        <td class="p-3">仅解密接口域名（如 <code>api.*</code>），媒体分片域名（如 <code>cdn.*</code>）保持直通</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">局域网 WebSocket / 内网 HTTPS</td>
+                                        <td class="p-3">自签证书或内网 CA 校验冲突导致控制台失联</td>
+                                        <td class="p-3">配合跳过代理列表与 <code>skip-proxy</code> 保持物理直连</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 本地 DNS 覆写、<code>[Host]</code> 映射与防 DNS 泄漏策略
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Loon 的本地 DNS 解析管线允许对特定域名实施精准覆写，无需远端查询或绕开默认公共解析器，常用于公司内网域名解析、加速本地 NAS 域名回流，以及解决海外服务在境内 DNS 返回脏 IP 的问题。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">Loon 本地 DNS 配置语法</th>
+                                        <th class="p-3 font-semibold">解析生效时机</th>
+                                        <th class="p-3 font-semibold">应用场景示例</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>dev.home = 192.168.50.10</code></td>
+                                        <td class="p-3">在本地静态 <code>[Host]</code> 段直接命中返回，零网络延迟</td>
+                                        <td class="p-3">家里 NAS、HomeAssistant、路由器管理域名内网直连映射</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300"><code>*.corp.net = server:10.10.0.2</code></td>
+                                        <td class="p-3">将匹配域名的 DNS 查询定向转发到指定内网/加密 DNS 服务器</td>
+                                        <td class="p-3">移动办公时强制公司内部后缀走内网权威解析或特定 DoH</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>dns-server = system, 223.5.5.5</code> + DoH</td>
+                                        <td class="p-3">国内直连规则域名走高可用阿里/腾讯 DoH，代理规则域名走节点远端解析</td>
+                                        <td class="p-3">彻底避免把境外网站域名泄露给运营商本地 DNS 引发抢答污染</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 iOS 50MB 扩展内存巡检与性能调优实战
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了避免同时加载十几个社区插件后引发 <code>NetworkExtension</code> 频繁崩溃重启，建议遵循以下性能巡检准则：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>用 Rewrite 替代无脑挂载 Script：</strong>只是删改请求头或拦截广告接口返回 204/REJECT，优先采用声明式 <code>[Rewrite]</code>，不要为了简单替换去启动 JavaScriptCore。</li>
+                            <li><strong>按需开启 <code>requires-body</code>：</strong>仅当脚本确实需要修改 HTTP 响应 JSON 时才设置 <code>requires-body=true</code>，对视频分段或大图片接口启用该选项会瞬间吃满 50 MB 扩展内存限制。</li>
+                            <li><strong>定期清理无用远程订阅规则：</strong>部分冗余去广告列表动辄包含十万条正则表达式，将其合并或替换为轻量 SRS/Domain-Set 后，Loon 启动耗时与内存峰值能直接下降一半以上。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 iOS Loon 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：Loon 的 Plugin（.lpx）与常规分流规则集（Rule）有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Rule 规则集文件只包含域名或 IP 匹配条目，而 Loon Plugin（.lpx / .plugin）是一个完整的独立功能包，能够同时打包参数表单 [Argument]、分流规则 [Rule]、重写 [Rewrite]、脚本 [Script] 与需要解密的 [Mitm] hostname。用户只需在软件内打开或关闭对应插件开关，所有关联条目便会自动注入或卸载。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：在 Loon 脚本中用 $httpClient 发起请求为什么容易引起死循环？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当一个 http-request 脚本匹配了某域名 A 的全部请求，而该脚本内部又通过 $httpClient 向同一个域名 A 发起二次校验或伪装请求时，由于脚本发出的子请求默认仍要经过 Loon 引擎，就会再次触发这个脚本，导致无限递归耗尽 iOS 扩展的 50 MB 内存并卡死网络。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：编写 Loon 脚本时有哪些工程方法可以彻底防止请求死循环？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常用的工程防线有三种：第一，在脚本发送自定义内部请求时注入专属请求头标识，在脚本入口第一时间检查该标识若存在则直接调用完成回调放行；第二，收紧脚本触发正则匹配的具体路径而不是全站拦截；第三，在 Loon 参数中合理设置 node 策略参数使脚本探测请求走直连或指定出口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Loon 如何在全局开启 MITM 的同时把特定 App 或敏感域名排除在解密之外？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Loon 的 MITM 配置中支持前缀减号或绕过主机名机制（如在跳过列表或绕过字段添加对应域名），或者遵循反向白名单原则：绝不在 hostname 中填写通配符星号，仅写入需要执行脚本重写的目标 API 域名。一旦某个银行或社交软件因证书固定出现白屏，立即排查相关域名并从 MITM 列表移除。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：Loon 的本地 DNS 覆写和系统默认 DNS 解析有什么优先级关系？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Loon 启用后通过虚拟网卡接管系统 DNS 查询。如果在配置文件的 [Host] 段定义了静态域名映射（如 *.internal = 192.168.1.50），或者设置了特定域名的指定解析服务器（如某域名指定 223.5.5.5 或 DoH），Loon 会优先命中 [Host] 与分流 DNS 表，无需经过公共运营商 DNS 即可瞬间返回结果。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：为什么有些 Loon 插件开启了脚本仍然不生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最常见的四个原因依次是：第一，未开启 Loon 全局 MITM 总开关，或虽安装了描述文件但忘记去 iOS 设置里信任根证书；第二，对应域名未自动合并进 MITM hostname 列表；第三，该应用开启了强制 QUIC（UDP 443），导致流量未经过 HTTP/HTTPS 解密管线；第四，脚本所需的参数表单未填写。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：Loon 怎么解决部分应用走 HTTP/3 QUIC 导致重写和抓包失败的问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为传统的 MITM 重写仅作用于 TCP 之上的 TLS/HTTP 1.1 与 HTTP/2 流量，对基于 UDP 的 HTTP/3 QUIC 无法直接拆包重写。遇到此类 App 时，可在 Loon 规则顶部增加一条规则，对目标域名的 UDP 443 端口执行 REJECT 拒绝策略，强制应用降级回传统的 HTTPS TCP 通道后再执行 MITM 解密。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：iOS 端在后台运行大量 Loon 插件会增加掉电或引发断网吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">纯规则和简单 URL 重写几乎不增加耗电；但如果在 [Script] 中挂载了需要读取大体积 HTTP 响应体（requires-body=true）的脚本，且匹配了高频 CDN 或资讯列表接口，就会反复拉起 JavaScriptCore 解析 JSON 并逼近 iOS 50 MB 内存阈值。定期精简不用的带响应体脚本是保持续航和稳定性的关键。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：Loon 中的 Mock 响应和 Rewrite 重定向有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Rewrite 中的 302 或 307 重定向依然需要客户端顺着新地址重新建立网络连接，而 Mock（或 script-response-body / mock-response-body）可以直接在本地由 Loon 构造完整的 HTTP 状态码、响应头和本地静态正文（如空 JSON 对象或 200 OK）即时响应，零外部网络往返延迟。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在 Loon、Shadowrocket 与 Quantumult X 三者之间，Loon 的主要定位优势是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Loon 以极佳的移动端交互 UI、完善的 .lpx 可视化参数表单插件生态以及丰富的策略路由（支持域名与 IP 分流、多节点测速组和本地脚本调试控制台）著称，插件导入体验比 Shadowrocket 更结构化，学习曲线又比需要复杂正则嵌套的 Quantumult X 更直观。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="surge-macos-ios-module-mitm-vif-architecture.html" class="text-cyan-400 hover:underline">Surge VIF、Module 与 MITM 架构深解 &rarr;</a>
+                            <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket 按需连接与场景 DNS 分流 &rarr;</a>
+                            <a href="quantumult-x-rewrite-mitm-scripting-guide.html" class="text-cyan-400 hover:underline">Quantumult X 脚本与重写工程解析 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海安全配置与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

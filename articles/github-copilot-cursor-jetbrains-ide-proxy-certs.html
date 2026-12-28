@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VS Code / Cursor / JetBrains IDE 代理与自签名 CA NODE_EXTRA_CA_CERTS / JVM TrustStore - 航线引航</title>
+    <meta name="description" content="深入解析 VS Code、Cursor、GitHub Copilot 与 JetBrains IDE 在代理与企业审计环境下的 TLS 校验架构，覆盖 NODE_EXTRA_CA_CERTS 注入、JVM keytool cacerts 导入与 Remote-SSH 代理穿透方案。">
+    <meta name="keywords" content="Cursor 代理设置,GitHub Copilot 证书错误,NODE_EXTRA_CA_CERTS,JetBrains JVM TrustStore,VS Code 自签名 CA,UNABLE_TO_VERIFY_LEAF_SIGNATURE,PKIX path building failed">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/github-copilot-cursor-jetbrains-ide-proxy-certs">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="VS Code / Cursor / JetBrains IDE 代理与自签名 CA NODE_EXTRA_CA_CERTS / JVM TrustStore - 航线引航">
+    <meta property="og:description" content="解决 AI 编程 IDE 在代理与企业根证书环境下的 TLS 握手中断、流式补全卡死与 Remote-SSH 插件联网难题。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/github-copilot-cursor-jetbrains-ide-proxy-certs">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "VS Code / Cursor / JetBrains IDE 代理与自签名 CA NODE_EXTRA_CA_CERTS / JVM TrustStore",
+      "description": "深入解析 VS Code、Cursor、GitHub Copilot 与 JetBrains IDE 在代理与企业审计环境下的 TLS 校验架构，覆盖 NODE_EXTRA_CA_CERTS 注入、JVM keytool cacerts 导入与 Remote-SSH 代理穿透方案。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/github-copilot-cursor-jetbrains-ide-proxy-certs"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么操作系统已经导入了公司根证书、浏览器也正常，VS Code 或 Cursor 却依然报证书不可信？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "浏览器通常直接读取操作系统的根证书存储，而 VS Code 和 Cursor 的插件宿主（Extension Host）以及内置语言服务器运行在独立的 Node.js 进程中。Node.js 编译时内置了一套静态 Mozilla CA 证书束，默认并不自动信任系统证书库中新增的企业自签根证书。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NODE_EXTRA_CA_CERTS 环境变量的作用原理是什么？应该指向哪类文件格式？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "NODE_EXTRA_CA_CERTS 是 Node.js 官方提供的扩展信任链变量，它会让 Node.js 在保留内置 Mozilla CA 的基础上，额外加载指定路径里的根证书。该文件必须是标准 PEM 格式文本文件（可包含单个或多个 BEGIN CERTIFICATE 块），不能直接传入 DER 二进制或 PFX 文件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 VS Code 中开启 http.proxyStrictSSL: false 有什么风险？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "将 http.proxyStrictSSL 设为 false 会彻底跳过 TLS 服务器证书校验，这虽然能临时绕开报错，但同时让所有代码片段补全、API Token 和 GitHub 登录凭证暴露在中间人窃听风险之下。生产及研发环境应始终保持严格校验，并通过导入正规企业 CA 解决信任问题。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 Cursor 的 Tab 补全和 Chat 面板在开代理后一直提示 Connection failed？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Cursor 的部分流式补全与对话接口默认使用 HTTP/2 与 gRPC 长连接协议。当某些旧版 HTTP 代理客户端不支持完整的 HTTP/2 CONNECT 隧道转发、或者对未启用 TUN 模式的客户端启用了有缺陷的中间代理时，就会直接中断流式响应。开启代理核心的 TUN 虚拟网卡或关闭 HTTP/2 降级通常可恢复。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "JetBrains IDE（IntelliJ IDEA / PyCharm）报 PKIX path building failed 该怎么导入 CA？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "JetBrains 系列 IDE 基于内置的 JetBrains Runtime（JBR / OpenJDK）运行，它不看 NODE_EXTRA_CA_CERTS，而是校验自身 JDK 目录下的 cacerts 密钥库。最直观的方式是在 IDE 设置中打开 Server Certificates 勾选自动接受，或使用 keytool 命令把企业根证书导入 JBR 的 cacerts 文件。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "连接 Remote-SSH 远程开发服务器时，Copilot 扩展运行在本地还是远端？代理如何配置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "包括 GitHub Copilot 在内的绝大多数语言与 AI 扩展默认运行在远程 Linux 服务器的 Extension Host 上，这意味着插件直接从远程服务器发起外网请求。如果远程服务器无法直连海外 AI 接口，需在远程端配置环境变量或利用 SSH RemoteForward 隧道将本地代理端口映射到远端。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "GitHub Copilot 在插件日志中提示 self-signed certificate in certificate chain 的常见原因有哪些？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "主要有两种原因：一是公司内网或校园网开启了基于中间人解密（TLS Inspection）的出口防火墙，下发了内网自签根证书；二是本地开启了某些带抓包调试功能（MITM）的代理软件（如 Charles、Fiddler 或开启了 HTTPS 解密模式的 Surge），却未向 Node.js 注入对应 CA。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "VS Code 的 http.proxySupport 设置为 override、on 与 fallback 有何不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "on（默认）表示优先尝试代理设置并在部分内置网络库下回退到系统配置；override 会强制所有底层扩展和命令行模块使用显式配置的 http.proxy，并覆盖系统环境变量；fallback 仅在未检测到系统代理时启用配置。在复杂代理下设为 override 或配合 TUN 模式最可控。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Windows 下配置了系统环境变量后，为什么从桌面快捷方式点开 VS Code 还是不生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Windows 在用户级或系统级添加新环境变量后，已运行的资源管理器（explorer.exe）进程不会自动刷新自己的环境变量副本，通过开始菜单或桌面图标启动的 IDE 会继承旧环境。必须注销重登或重启资源管理器，或者直接从已刷新变量的新终端里执行 code 命令启动。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "JetBrains IDE 配置了 HTTP Proxy 后，为什么内置的 Git 工具或 Terminal 还是连不上网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "JetBrains 的 Appearance & Behavior 中配置的 HTTP Proxy 仅作用于 IDE 自身的插件市场、JVM HTTP 客户端和内置 AI 助手；内置 Terminal 继承系统 Shell 环境，而 Git 进程独立读取 gitconfig 中的代理配置。三者需要分别对齐或由系统级 TUN 网卡统一接管。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">开发环境网络与证书</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">研发网络工程 · 07</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">涉及栈：Node.js CA / JVM TrustStore / HTTP2</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        VS Code / Cursor / JetBrains IDE 代理与自签名 CA：NODE_EXTRA_CA_CERTS 与 JVM TrustStore 详解
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        为什么浏览器早已导入公司证书且畅通无阻，IDE 里的 GitHub Copilot 与 Cursor 却依然报证书链验证失败、流式补全转圈或 Remote-SSH 失联？本质原因是现代 IDE 多进程架构下的网络栈与证书信任库完全割裂。
+                    </p>
+                </header>
+
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- Chapter 1 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 AI 编程 IDE 的网络多进程分层：为什么系统代理管不住所有插件
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你打开 VS Code、Cursor 或 IntelliJ IDEA 时，背后并非只有一个单一程序在发网络请求，而是至少三个独立运行时同时运行：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>渲染主进程（Electron Chromium / Swing GUI）：</strong>这部分相对听话，通常会继承系统代理与系统根证书。</li>
+                            <li><strong>扩展宿主与语言服务器（Node.js Extension Host / Copilot Agent）：</strong>以独立的 <code>node</code> 子进程运行，使用 Node.js 内置静态编译的 Mozilla CA 根证书表，且不同插件采用的底层 HTTP 客户端（<code>undici</code>、<code>axios</code>、<code>node-fetch</code>、<code>got</code>）对系统代理环境变量的支持程度参差不齐。</li>
+                            <li><strong>JetBrains Runtime（JBR / OpenJDK JVM）：</strong>JetBrains 全家桶（IDEA、PyCharm、GoLand 等）完全独立于 Node.js 和系统库，由 Java 虚拟机内的 <code>SSLContext</code> 与本地 <code>cacerts</code> TrustStore 控制 TLS 校验。</li>
+                        </ul>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">IDE / 扩展组件</th>
+                                        <th class="p-3 font-semibold">底层网络运行时</th>
+                                        <th class="p-3 font-semibold">默认信任的 CA 仓库</th>
+                                        <th class="p-3 font-semibold">流式传输依赖特征</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">VS Code / Copilot 插件</td>
+                                        <td class="p-3">Electron + Node.js Extension Host</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">Node 内置 Mozilla CA + NODE_EXTRA_CA_CERTS</td>
+                                        <td class="p-3">HTTPS SSE 流式补全 + WebSocket</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Cursor IDE</td>
+                                        <td class="p-3">Electron + 自研后台同步守护进程</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">Node CA + 系统证书(部分场景需显式注入)</td>
+                                        <td class="p-3">强依赖 HTTP/2 与 gRPC 双向流</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">JetBrains 系列 IDE</td>
+                                        <td class="p-3">JetBrains Runtime (OpenJDK JVM)</td>
+                                        <td class="p-3 font-mono text-xs text-cyan-300">JBR jbr/lib/security/cacerts</td>
+                                        <td class="p-3">Java HttpClient / OkHttp + 插件独立进程</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 2 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 VS Code 与 Cursor 代理调优：<code>http.proxySupport</code> 与 HTTP/2 陷阱
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在启用本地代理工具时，Cursor 用户最常遇到的故障是代码索引正常但 Chat / Composer 报 <code>ConnectError</code> 或无限重连。这往往因为 Cursor 默认启用 HTTP/2 请求，而部分传统本地 HTTP 代理端口未能完整转发 HTTP/2 帧或中途被某些杀毒/抓包规则降级。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">VS Code / Cursor settings.json 标准化代理与 HTTP/2 兼容配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "http.proxy": "http://127.0.0.1:7890",
+  "http.proxySupport": "override",
+  "http.proxyStrictSSL": true,
+  "http.experimental.systemCertificatesV2": true,
+  "cursor.general.disableHttp2": true
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若系统已开启 Mihomo/sing-box 的全局 TUN 虚拟网卡，通常建议将 <code>http.proxy</code> 留空并将 <code>http.proxySupport</code> 维持为 <code>on</code>，让三层网卡直接接管底层套接字；若处于不支持 TUN 的受限办公电脑，则务必将 <code>http.proxySupport</code> 设为 <code>override</code> 并在 Cursor 勾选禁用 HTTP/2（回退到 HTTP/1.1 SSE）以消除长连接握手报错。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 3 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 企业审计与自签名 CA 报错根因及正确信任注入
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在校园网、研发内网或开启了本地 HTTPS 抓包解密（MITM）的工作站上，出口网关会动态签发一张以企业自建 CA 为根的中间证书。此时如果不做安全信任链补充，直接关闭校验（<code>proxyStrictSSL: false</code>）等于在开发机上敞开中间人攻击大门；正确工程做法是分别向 Node.js 与 JVM 的信任库注册该 PEM 根证书。
+                        </p>
+
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">典型报错信息</th>
+                                        <th class="p-3 font-semibold">触发层级</th>
+                                        <th class="p-3 font-semibold">安全合规修复路径</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-xs text-rose-300">UNABLE_TO_VERIFY_LEAF_SIGNATURE / SELF_SIGNED_CERT_IN_CHAIN</td>
+                                        <td class="p-3">Node.js (Copilot / Cursor 插件)</td>
+                                        <td class="p-3 text-emerald-300">设置 <code>NODE_EXTRA_CA_CERTS</code> 指向 PEM 根证书，并开启 systemCertificatesV2</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-xs text-rose-300">sun.security.validator.ValidatorException: PKIX path building failed</td>
+                                        <td class="p-3">JetBrains JVM (IDEA / PyCharm)</td>
+                                        <td class="p-3 text-emerald-300">通过 <code>keytool -importcert</code> 将 CA 导入 JBR 的 <code>cacerts</code> 密钥库</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-xs text-amber-300">ERR_PROXY_CONNECTION_FAILED / ECONNREFUSED 127.0.0.1</td>
+                                        <td class="p-3">代理端口未启动或残留旧环境变量</td>
+                                        <td class="p-3 text-cyan-300">核对 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code> 与当前客户端真实监听端口是否一致</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- Chapter 4 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 双轨证书实操命令：<code>NODE_EXTRA_CA_CERTS</code> 与 <code>keytool</code> 导入 <code>cacerts</code>
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            请先从公司 IT 部门或本地抓包工具导出标准的 Base64 编码 PEM 格式根证书（例如保存为 <code>corp-root-ca.pem</code>），切勿使用二进制 DER 或带私钥的 P12。随后按操作系统和 IDE 类型执行对应注入命令：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">1. macOS / Linux 为 VS Code &amp; Cursor 注入 NODE_EXTRA_CA_CERTS</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 验证证书文件确为标准 PEM 格式（应包含 -----BEGIN CERTIFICATE-----）
+openssl x509 -in /etc/ssl/certs/corp-root-ca.pem -text -noout | head -n 5
+
+# 在 ~/.zshrc 或 ~/.bashrc 中持久化（Windows 请在系统环境变量中新增同名项）
+export NODE_EXTRA_CA_CERTS="/etc/ssl/certs/corp-root-ca.pem"
+
+# 重要：修改后彻底退出 IDE 主进程，并从新终端验证启动
+code --status</code></pre>
+                            <p class="text-xs font-semibold text-cyan-300 pt-2">2. 为 JetBrains IDE 内置 JBR 导入自签名 CA 到 JVM TrustStore</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 定位 IntelliJ IDEA 内置 JBR 的 cacerts 路径（macOS 示例）
+JBR_HOME="/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home"
+
+# 使用 keytool 导入企业根证书（OpenJDK cacerts 默认初始口令为 changeit）
+sudo "${JBR_HOME}/bin/keytool" -importcert -noprompt \
+  -alias corp-proxy-root-ca \
+  -file /etc/ssl/certs/corp-root-ca.pem \
+  -keystore "${JBR_HOME}/lib/security/cacerts" \
+  -storepass changeit</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            此外，在 JetBrains IDE 设置的 <code>Tools &rarr; Server Certificates</code> 中勾选 <em>Accept non-trusted certificates automatically</em> 仅建议在内部测试环境临时使用；在日常高安全环境下，通过 <code>keytool</code> 精准导入单一受信任根 CA 并重启 IDE 才是符合审计规范的解法。
+                        </p>
+                    </section>
+
+                    <!-- Chapter 5 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Remote-SSH、WSL2 与 DevContainer 远程扩展的代理穿透
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当开发者使用 VS Code 或 Cursor 的 Remote-SSH 连接到远程 Linux 开发机时，插件架构发生了关键翻转：<strong>Copilot 与各类语言扩展是直接在远端服务器上启动的</strong>，本地的代理端口（<code>127.0.0.1:7890</code>）在远端机上并不存在。如果远端开发机处于严格隔离的内网或没有外网权限，可以通过 SSH 反向端口转发（<code>RemoteForward</code>）把本地代理安全借给远端插件进程：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">~/.ssh/config 配合 SSH RemoteForward 将本地代理映射至远端服务器</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>Host dev-gpu-box
+  HostName 10.20.30.40
+  User developer
+  # 将本地 7890 代理安全映射至远端回环端口 17890（仅限本机回环访问）
+  RemoteForward 127.0.0.1:17890 127.0.0.1:7890</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            建立连接后，只需在远程服务器的 VS Code Remote 设置（Remote Settings JSON）中将 <code>http.proxy</code> 指向 <code>http://127.0.0.1:17890</code>，并在远端用户的 shell profile 同步注入 <code>NODE_EXTRA_CA_CERTS</code>，远端 Copilot 扩展即可丝滑穿透。更多终端、Git、Docker 与跳板机代理联动实战，请参阅 <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI、Git、SSH 与 Docker 代理全配置</a>、<a href="ssh-bastion-shadowsocks-wireguard-dev-remote.html" class="text-cyan-400 hover:underline">SSH 跳板机与远程开发代理架构</a>，以及企业内网与云桌面避坑指南 <a href="2026-airport-ladder-cloud-workspace-guide.html" class="text-cyan-400 hover:underline">云工作站网络优化实践</a> 和 <a href="2026-airport-ladder-campus-enterprise-guide.html" class="text-emerald-400 hover:underline">校园网与企业内网网络环境兼容指南</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 IDE 代理与自签名证书常见问题（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么操作系统已经导入了公司根证书、浏览器也正常，VS Code 或 Cursor 却依然报证书不可信？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">浏览器通常直接读取操作系统的根证书存储，而 VS Code 和 Cursor 的插件宿主（Extension Host）以及内置语言服务器运行在独立的 Node.js 进程中。Node.js 编译时内置了一套静态 Mozilla CA 证书束，默认并不自动信任系统证书库中新增的企业自签根证书。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：NODE_EXTRA_CA_CERTS 环境变量的作用原理是什么？应该指向哪类文件格式？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">NODE_EXTRA_CA_CERTS 是 Node.js 官方提供的扩展信任链变量，它会让 Node.js 在保留内置 Mozilla CA 的基础上，额外加载指定路径里的根证书。该文件必须是标准 PEM 格式文本文件（可包含单个或多个 BEGIN CERTIFICATE 块），不能直接传入 DER 二进制或 PFX 文件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在 VS Code 中开启 http.proxyStrictSSL: false 有什么风险？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">将 http.proxyStrictSSL 设为 false 会彻底跳过 TLS 服务器证书校验，这虽然能临时绕开报错，但同时让所有代码片段补全、API Token 和 GitHub 登录凭证暴露在中间人窃听风险之下。生产及研发环境应始终保持严格校验，并通过导入正规企业 CA 解决信任问题。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么 Cursor 的 Tab 补全和 Chat 面板在开代理后一直提示 Connection failed？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Cursor 的部分流式补全与对话接口默认使用 HTTP/2 与 gRPC 长连接协议。当某些旧版 HTTP 代理客户端不支持完整的 HTTP/2 CONNECT 隧道转发、或者对未启用 TUN 模式的客户端启用了有缺陷的中间代理时，就会直接中断流式响应。开启代理核心的 TUN 虚拟网卡或关闭 HTTP/2 降级通常可恢复。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：JetBrains IDE（IntelliJ IDEA / PyCharm）报 PKIX path building failed 该怎么导入 CA？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">JetBrains 系列 IDE 基于内置的 JetBrains Runtime（JBR / OpenJDK）运行，它不看 NODE_EXTRA_CA_CERTS，而是校验自身 JDK 目录下的 cacerts 密钥库。最直观的方式是在 IDE 设置中打开 Server Certificates 勾选自动接受，或使用 keytool 命令把企业根证书导入 JBR 的 cacerts 文件。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：连接 Remote-SSH 远程开发服务器时，Copilot 扩展运行在本地还是远端？代理如何配置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">包括 GitHub Copilot 在内的绝大多数语言与 AI 扩展默认运行在远程 Linux 服务器的 Extension Host 上，这意味着插件直接从远程服务器发起外网请求。如果远程服务器无法直连海外 AI 接口，需在远程端配置环境变量或利用 SSH RemoteForward 隧道将本地代理端口映射到远端。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：GitHub Copilot 在插件日志中提示 self-signed certificate in certificate chain 的常见原因有哪些？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">主要有两种原因：一是公司内网或校园网开启了基于中间人解密（TLS Inspection）的出口防火墙，下发了内网自签根证书；二是本地开启了某些带抓包调试功能（MITM）的代理软件（如 Charles、Fiddler 或开启了 HTTPS 解密模式的 Surge），却未向 Node.js 注入对应 CA。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：VS Code 的 http.proxySupport 设置为 override、on 与 fallback 有何不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">on（默认）表示优先尝试代理设置并在部分内置网络库下回退到系统配置；override 会强制所有底层扩展和命令行模块使用显式配置的 http.proxy，并覆盖系统环境变量；fallback 仅在未检测到系统代理时启用配置。在复杂代理下设为 override 或配合 TUN 模式最可控。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 Windows 下配置了系统环境变量后，为什么从桌面快捷方式点开 VS Code 还是不生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Windows 在用户级或系统级添加新环境变量后，已运行的资源管理器（explorer.exe）进程不会自动刷新自己的环境变量副本，通过开始菜单或桌面图标启动的 IDE 会继承旧环境。必须注销重登或重启资源管理器，或者直接从已刷新变量的新终端里执行 code 命令启动。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：JetBrains IDE 配置了 HTTP Proxy 后，为什么内置的 Git 工具或 Terminal 还是连不上网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">JetBrains 的 Appearance & Behavior 中配置的 HTTP Proxy 仅作用于 IDE 自身的插件市场、JVM HTTP 客户端和内置 AI 助手；内置 Terminal 继承系统 Shell 环境，而 Git 进程独立读取 gitconfig 中的代理配置。三者需要分别对齐或由系统级 TUN 网卡统一接管。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI、Git、SSH 与 Docker 终端代理全配置 &rarr;</a>
+                            <a href="ssh-bastion-shadowsocks-wireguard-dev-remote.html" class="text-cyan-400 hover:underline">SSH 跳板机与远程开发链路规划 &rarr;</a>
+                            <a href="2026-airport-ladder-cloud-workspace-guide.html" class="text-cyan-400 hover:underline">云桌面工作站与开发网络配置 &rarr;</a>
+                            <a href="2026-airport-ladder-campus-enterprise-guide.html" class="text-emerald-400 hover:underline">校园网与企业内网网络兼容指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>
