@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>代理服务端 Docker 容器升级与回滚规范：锁定镜像版本、禁用盲目 Watchtower :latest 与配置兼容性迁移 - 航线引航</title>
+    <meta name="description" content="解释 sing-box / Mihomo 大版本迭代（如 1.11 语法变更）配合无限制自动拉取 :latest 镜像导致凌晨全网瘫痪的案例与双版本热切换策略。">
+    <meta name="keywords" content="Docker 升级回滚,Watchtower latest 风险,sing-box 1.11 迁移,Mihomo 容器规范,镜像版本锁定,sing-box check,蓝绿切换">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/docker-watchtower-auto-update-rollback-risk">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="代理服务端 Docker 容器升级与回滚规范：锁定镜像版本、禁用盲目 Watchtower :latest 与配置兼容性迁移 - 航线引航">
+    <meta property="og:description" content="解释 sing-box / Mihomo 大版本迭代（如 1.11 语法变更）配合无限制自动拉取 :latest 镜像导致凌晨全网瘫痪的案例与双版本热切换策略。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/docker-watchtower-auto-update-rollback-risk">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "代理服务端 Docker 容器升级与回滚规范：锁定镜像版本、禁用盲目 Watchtower :latest 与配置兼容性迁移",
+      "description": "解释 sing-box / Mihomo 大版本迭代（如 1.11 语法变更）配合无限制自动拉取 :latest 镜像导致凌晨全网瘫痪的案例与双版本热切换策略。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/docker-watchtower-auto-update-rollback-risk"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么在生产代理容器上运行 Watchtower 跟踪 latest 标签是极其危险的做法？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "代理核心与普通静态 Web 应用不同，其配置语法随大版本演进频繁调整。Watchtower 在深夜自动拉取 latest 镜像并重建容器后，如果新版本废弃了旧配置字段，容器进程会在启动瞬间校验失败直接退出并陷入无限重启循环，造成整条代理链路和网关同时失联。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 1.11 及后续版本升级时，最容易引发启动崩溃的语法破坏性变更有哪些？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最具代表性的变更是路由规则动作体系的重构：传统配置在 inbound 中编写 sniff 或 domain_strategy，在 outbound 中定义 block 或 dns 类型出站；而新版架构逐步废弃并移除了这些写法，要求统一改写为路由规则内的 action 动作（如 sniff、resolve、reject 与 hijack-dns）。未提前迁移的旧配置在新版镜像下会直接报错退出。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果机器上已经装了 Watchtower 管理其他服务，如何单独豁免代理容器？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最安全的方法是在 Watchtower 启动参数中启用只读监控模式，只发更新提醒而不执行容器替换；或者在编排文件中为代理核心容器显式添加 Watchtower 禁用标签，并将所有关键基础设施容器排除在自动升级范围之外。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 docker-compose 中锁定代理镜像版本时，锁小版本号够用还是需要锁到 Digest 摘要？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于个人与中小团队日常维护，锁定明确的三段语义化版本标签（例如 v1.11.4 而不是 v1.11 或 latest）已能有效防止跨大版本突变；如果是多节点集群或对不可变基础设施要求极高的生产环境，则建议进一步在镜像标签后追加不可变的 sha256 摘要，杜绝上游重新覆盖推送同版本号镜像带来的漂移。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "升级前如何在不中断现有代理流量的前提下验证新版本配置文件是否兼容？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "利用 Docker 的一次性临时容器机制即可实现零影响预检。先拉取目标新版本镜像，通过 docker run 挂载现有配置目录并执行核心自带的校验子命令（如 sing-box 的 check 命令或 Mihomo 的 -t 测试参数），确认返回退出码为 0 且无废弃警告后，再正式执行替换。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "一旦容器升级后发现断流或性能异常，如何在 30 秒内完成无损回滚？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "前提是配置文件必须与镜像版本同步纳入 Git 版本控制。回滚时只需将 Git 仓库中的配置目录还原到升级前提交，并在编排文件中把镜像标签改回已缓存的旧版本，接着执行 compose 重建命令即可瞬间恢复；若旧镜像已提前保留在本地缓存，整个切换过程甚至不依赖公网拉取。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么不建议容器内自行内置自动更新脚本去替换二进制文件？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在容器内部原地覆盖二进制违背了容器不可变原则：一方面重启后如果发生镜像重建，手工替换的变更会丢失；另一方面容器内直接覆盖文件一旦校验失败，无法利用 Docker 镜像层缓存实现秒级回滚。所有升级都应通过更换标准镜像版本来驱动。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "执行 docker system prune 清理磁盘空间时为什么会影响紧急回滚能力？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当使用包含清理全部未使用镜像的参数时，上一个刚刚被替换下来的旧版本镜像也会从本地磁盘删除。万一新版本在半小时后暴露出内存泄漏或连接异常，且此时节点出海网络已因代理故障中断，就会陷入拉不回旧镜像的尴尬局面。升级后至少保留上一个可用版本镜像三天以上。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "客户端订阅或面板规则与服务端版本不一致时，需要一起升级吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果升级仅涉及安全补丁或路由语法重构，通常只需确保对应一侧的配置同步适配；但若启用了新版传输特性或抗量子握手指纹等跨端协商能力，则服务端与客户端核心版本必须成对验证。建议先在单台测试节点完成双端联调，再批量推广。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "对于长期运行的代理网关，除了核心二进制升级，还有哪些文件也应该纳入版本锁死？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "除了镜像标签与主配置文件外，环境变量文件、systemd 守护配置、自定义规则集清单以及宿主机网络参数文件都应统一放入同一套 Git 配置仓库中管理。此外，对于外部自动拉取的 SRS 或 MRS 规则集，也应保留一份本地备份防止远程源站失效导致容器启动拉取超时。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">出海避坑与容器运维</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">容器运维 · 139</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：Docker Compose / Watchtower / sing-box / Mihomo</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        代理服务端 Docker 容器升级与回滚规范：锁定镜像版本、禁用盲目 Watchtower :latest 与配置兼容性迁移
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解释 sing-box / Mihomo 大版本迭代（如 1.11 语法变更）配合无限制自动拉取 :latest 镜像导致凌晨全网瘫痪的案例与双版本热切换策略。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：凌晨 4 点的“静默断网”是怎么发生的？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在无数 Homelab 与自建节点玩家的灾难复盘里，“昨晚睡前一切正常，清晨全家人/全团队一起断网”的元凶高度一致：Docker 容器拉取了 <code>:latest</code> 标签，同时宿主机上跑着定时全自动更新容器的 <strong>Watchtower</strong>。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            当上游 <code>sing-box</code>（例如 1.11 架构重构）或 <code>Mihomo</code> 发布包含破坏性配置变更的新版本时，Watchtower 会在凌晨悄无声息地用新镜像覆盖运行中的容器——新内核校验旧配置文件直接报错退出，容器陷入 <code>Restarting</code> 死循环，而你甚至失去了通过代理出门查阅文档和拉取镜像的通道。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 复盘故障链：为什么 :latest + Watchtower 是代理网关的头号禁忌？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            代理核心与静态博客容器最大的区别在于：<strong>代理服务承担着底层网络出口职责，一旦启动失败，往往伴随宿主机或内网失去下载新镜像、读取远程规则与通知告警的网络能力</strong>。其典型崩盘路径如下：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>上游发布 Breaking Change：</strong>例如 <code>sing-box 1.11.0</code> 起对规则动作（Rule Actions）进行彻底重构，逐步废弃 <code>inbound</code> 层的 <code>sniff</code> / <code>domain_strategy</code> 与传统 <code>block</code> / <code>dns</code> 出站；未迁移的配置在新版本中会直接拒绝启动。</li>
+                            <li><strong>无感知自动重建：</strong>Watchtower 在默认配置下不检查容器内配置文件的语法兼容性，直接拉取 <code>:latest</code> 并销毁旧容器，同时部分用户还顺手开启了 <code>--cleanup</code> 自动删除旧版镜像。</li>
+                            <li><strong>死锁与无法自救：</strong>新容器因配置解析错误秒退（Exit Code 1），依赖该网关的手机与电脑全数断网，连回滚都因为本地旧镜像已被清理而不得不临时切流量救援。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 常见破坏性配置变更对照（以 sing-box 1.11+ 与 Mihomo 为例）
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在规划跨版本升级前，必须先对照上游 Release Notes 检查以下高频失效字段，切勿直接将旧配置文件喂给新版本镜像：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理核心</th>
+                                        <th class="p-3 font-semibold">旧版写法（面临废弃/报错）</th>
+                                        <th class="p-3 font-semibold">新版合规迁移写法</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">sing-box (1.11+)</td>
+                                        <td class="p-3"><code>inbound</code> 内写 <code>sniff: true</code>、<code>sniff_override_destination</code></td>
+                                        <td class="p-3">移除入站嗅探开关，改为在 <code>route.rules</code> 顶部添加 <code>{"action": "sniff"}</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">sing-box (1.11+)</td>
+                                        <td class="p-3">定义 <code>type: "block"</code> 或 <code>type: "dns"</code> 出站节点</td>
+                                        <td class="p-3">删去对应出站，在路由规则中使用 <code>"action": "reject"</code> 与 <code>"action": "hijack-dns"</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Mihomo</td>
+                                        <td class="p-3">旧 Clash 遗留 <code>geodata-mode: false</code> 与非规范 <code>RULE-SET</code></td>
+                                        <td class="p-3">统一使用 <code>mrs</code> 二进制规则集，并核对 <code>sniffer</code> 与 <code>tun</code> 堆栈参数</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 镜像版本锁定与 Watchtower 安全隔离配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在生产环境的 <code>compose.yml</code> 中，代理核心必须严格使用精确的三段语义化版本（甚至 <code>sha256</code> Digest）锁死镜像，并显式禁止 Watchtower 对核心网关执行无人值守替换。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">compose.yml — 锁定 sing-box 版本并显式禁用 Watchtower 自动重建</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>services:
+  sing-box:
+    # 严禁使用 :latest；务必锁定具体 SemVer 标签
+    image: ghcr.io/sagernet/sing-box:v1.11.4
+    container_name: sing-box-gateway
+    restart: unless-stopped
+    network_mode: host
+    labels:
+      # 若宿主机运行 Watchtower，显式将其排除在自动更新之外
+      - "com.centurylinklabs.watchtower.enable=false"
+    volumes:
+      - ./sing-box:/etc/sing-box:ro
+    command: -D /var/lib/sing-box -C /etc/sing-box run</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果 Watchtower 本身用于提醒更新，请为其加上 <code>WATCHTOWER_MONITOR_ONLY=true</code> 与通知 Webhook：让它只充当“版本发布哨兵”，由工程师在人工确认 Release Notes 后主动执行灰度升级。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 零中断预检流程：先校验配置，再切换容器
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在真正停掉线上容器之前，完全可以利用 Docker 一次性临时容器（<code>--rm</code>）把即将上线的新版镜像与新配置文件挂载运行校验命令，零风险暴露所有语法弃用与错误：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">升级前一次性临时容器预检脚本（sing-box &amp; Mihomo）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 预先拉取目标新版本镜像（此时线上旧容器仍在正常转发流量）
+docker pull ghcr.io/sagernet/sing-box:v1.11.4
+
+# 2. 使用只读挂载执行配置检查，确认退出码为 0 且无废弃警告
+docker run --rm -v "$(pwd)/sing-box:/etc/sing-box:ro" \
+  ghcr.io/sagernet/sing-box:v1.11.4 check -C /etc/sing-box
+
+# 3. 若使用 Mihomo，同样在临时容器中执行 -t 测试参数
+docker run --rm -v "$(pwd)/mihomo:/root/.config/mihomo:ro" \
+  metacubex/mihomo:v1.19.0 -t -d /root/.config/mihomo</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 双版本热切换与 30 秒极速回滚机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便静态语法检查通过，新版本在真实流量下仍可能存在内存上涨、特定协议断流或客户端兼容异常。因此必须建立“Git 配置快照 + 本地双版本镜像留存”的回滚兜底方案：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">运维阶段</th>
+                                        <th class="p-3 font-semibold">关键操作</th>
+                                        <th class="p-3 font-semibold">核心保障目标</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">升级前打标</td>
+                                        <td class="p-3">对当前 <code>compose.yml</code> 与配置目录执行 <code>git commit</code> 留档，绝不清理旧版镜像</td>
+                                        <td class="p-3">确保断网环境下无需访问外网即可恢复旧二进制与旧语法</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">双版本热切换</td>
+                                        <td class="p-3">测试新版本时可先起独立 <code>compose</code> 备用栈监听备选端口，验证通过后再切换主端口</td>
+                                        <td class="p-3">将单机业务中断窗口压缩至秒级</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">30 秒极速回滚</td>
+                                        <td class="p-3">执行 <code>git checkout HEAD~1 -- .</code> 并立即 <code>docker compose up -d</code></td>
+                                        <td class="p-3">直接复用本地缓存的旧版镜像，瞬间回退全部服务与配置</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            此外，升级完成后配合 <a href="prometheus-grafana-mihomo-singbox-telemetry.html" class="text-cyan-400 hover:underline">Prometheus + Grafana 可观测性面板</a> 连续观察 24 小时内存与连接数曲线，确认无内存爬坡与异常报错后，再定期清理更早以前的冗余历史镜像。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 容器升级与版本回滚常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么在生产代理容器上运行 Watchtower 跟踪 latest 标签是极其危险的做法？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">代理核心与普通静态 Web 应用不同，其配置语法随大版本演进频繁调整。Watchtower 在深夜自动拉取 latest 镜像并重建容器后，如果新版本废弃了旧配置字段，容器进程会在启动瞬间校验失败直接退出并陷入无限重启循环，造成整条代理链路和网关同时失联。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：sing-box 1.11 及后续版本升级时，最容易引发启动崩溃的语法破坏性变更有哪些？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最具代表性的变更是路由规则动作体系的重构：传统配置在 inbound 中编写 sniff 或 domain_strategy，在 outbound 中定义 block 或 dns 类型出站；而新版架构逐步废弃并移除了这些写法，要求统一改写为路由规则内的 action 动作（如 sniff、resolve、reject 与 hijack-dns）。未提前迁移的旧配置在新版镜像下会直接报错退出。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：如果机器上已经装了 Watchtower 管理其他服务，如何单独豁免代理容器？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最安全的方法是在 Watchtower 启动参数中启用只读监控模式，只发更新提醒而不执行容器替换；或者在编排文件中为代理核心容器显式添加 Watchtower 禁用标签，并将所有关键基础设施容器排除在自动升级范围之外。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在 docker-compose 中锁定代理镜像版本时，锁小版本号够用还是需要锁到 Digest 摘要？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于个人与中小团队日常维护，锁定明确的三段语义化版本标签（例如 v1.11.4 而不是 v1.11 或 latest）已能有效防止跨大版本突变；如果是多节点集群或对不可变基础设施要求极高的生产环境，则建议进一步在镜像标签后追加不可变的 sha256 摘要，杜绝上游重新覆盖推送同版本号镜像带来的漂移。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：升级前如何在不中断现有代理流量的前提下验证新版本配置文件是否兼容？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">利用 Docker 的一次性临时容器机制即可实现零影响预检。先拉取目标新版本镜像，通过 docker run 挂载现有配置目录并执行核心自带的校验子命令（如 sing-box 的 check 命令或 Mihomo 的 -t 测试参数），确认返回退出码为 0 且无废弃警告后，再正式执行替换。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：一旦容器升级后发现断流或性能异常，如何在 30 秒内完成无损回滚？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">前提是配置文件必须与镜像版本同步纳入 Git 版本控制。回滚时只需将 Git 仓库中的配置目录还原到升级前提交，并在编排文件中把镜像标签改回已缓存的旧版本，接着执行 compose 重建命令即可瞬间恢复；若旧镜像已提前保留在本地缓存，整个切换过程甚至不依赖公网拉取。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么不建议容器内自行内置自动更新脚本去替换二进制文件？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在容器内部原地覆盖二进制违背了容器不可变原则：一方面重启后如果发生镜像重建，手工替换的变更会丢失；另一方面容器内直接覆盖文件一旦校验失败，无法利用 Docker 镜像层缓存实现秒级回滚。所有升级都应通过更换标准镜像版本来驱动。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：执行 docker system prune 清理磁盘空间时为什么会影响紧急回滚能力？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当使用包含清理全部未使用镜像的参数时，上一个刚刚被替换下来的旧版本镜像也会从本地磁盘删除。万一新版本在半小时后暴露出内存泄漏或连接异常，且此时节点出海网络已因代理故障中断，就会陷入拉不回旧镜像的尴尬局面。升级后至少保留上一个可用版本镜像三天以上。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：客户端订阅或面板规则与服务端版本不一致时，需要一起升级吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果升级仅涉及安全补丁或路由语法重构，通常只需确保对应一侧的配置同步适配；但若启用了新版传输特性或抗量子握手指纹等跨端协商能力，则服务端与客户端核心版本必须成对验证。建议先在单台测试节点完成双端联调，再批量推广。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：对于长期运行的代理网关，除了核心二进制升级，还有哪些文件也应该纳入版本锁死？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">除了镜像标签与主配置文件外，环境变量文件、systemd 守护配置、自定义规则集清单以及宿主机网络参数文件都应统一放入同一套 Git 配置仓库中管理。此外，对于外部自动拉取的 SRS 或 MRS 规则集，也应保留一份本地备份防止远程源站失效导致容器启动拉取超时。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="docker-compose-macvlan-host-network-proxy-router.html" class="text-cyan-400 hover:underline">Docker Macvlan 与 Host 网络模式代理网关指南 &rarr;</a>
+                            <a href="mihomo-clash-meta-core-config-migration-guide.html" class="text-cyan-400 hover:underline">Clash 到 Mihomo 核心配置迁移与兼容要点 &rarr;</a>
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box 二进制 SRS 规则集路由架构 &rarr;</a>
+                            <a href="prometheus-grafana-mihomo-singbox-telemetry.html" class="text-cyan-400 hover:underline">接入 Prometheus + Grafana 监控升级后稳定性 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海服务运维与避坑总览 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

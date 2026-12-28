@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HuggingFace、Ollama 与 Git LFS 百 GB 权重下载工程指南：断点续传、并发限制与防流量熔断架构 - 航线引航</title>
+    <meta name="description" content="针对 AI 开发者拉取大模型权重极易爆掉月度流量包或中断重置的问题，提供 hf_transfer、aria2 分片续传、本地镜像协同与客户端带宽限额实践。">
+    <meta name="keywords" content="HuggingFace 下载加速,Git LFS 断点续传,Ollama 代理分流,hf_transfer 配置,大模型权重下载防爆流量,aria2 多线程下载,AI 工程代理">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/git-lfs-huggingface-ollama-large-model-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="HuggingFace、Ollama 与 Git LFS 百 GB 权重下载工程指南：断点续传、并发限制与防流量熔断架构 - 航线引航">
+    <meta property="og:description" content="针对 AI 开发者拉取大模型权重极易爆掉月度流量包或中断重置的问题，提供 hf_transfer、aria2 分片续传、本地镜像协同与客户端带宽限额实践。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/git-lfs-huggingface-ollama-large-model-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "HuggingFace、Ollama 与 Git LFS 百 GB 权重下载工程指南：断点续传、并发限制与防流量熔断架构",
+      "description": "针对 AI 开发者拉取大模型权重极易爆掉月度流量包或中断重置的问题，提供 hf_transfer、aria2 分片续传、本地镜像协同与客户端带宽限额实践。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/git-lfs-huggingface-ollama-large-model-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么直接用 git clone 拉取 HuggingFace 大模型经常中断且把机场流量刷爆？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HuggingFace 仓库内数 GB 级的 safetensors 权重文件托管在 Git LFS 对象存储中。原生的 git lfs 客户端在面对高并发大文件分块时默认缺乏精细的全局断点续传与单节点并发控制，一旦跨境长连接遭遇抖动或超时的 504 断开，容易触发重复拉取大文件块，不仅耗时翻倍，还会让机场按量计费的配额在几分钟内直接耗尽。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何将 HuggingFace 的网页索引访问与百 GB 模型权重下载进行分流分离？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HuggingFace 的元数据、模型卡片与 API 请求走 huggingface.co 主域，而实际重量级权重下载会被 302 重定向到 cdn-lfs.huggingface.co、cdn-lfs-us-1.hf.co 或 XetHub 对象存储边缘域名。工程上可以在代理规则里让主域走常规高速节点，把 LFS 对象域名路由到独立的低倍率不限流量节点，或结合镜像站环境变量全走国内直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 hf_transfer 加速后，为什么有时会报代理环境变量不生效或 TLS 错误？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "hf_transfer 底层由 Rust 编写的 reqwest 客户端驱动，与标准 Python requests 库存在差异。早期版本对带有用户名密码或非标准 SOCKS5 协议的代理环境变量支持有限，建议统一暴露 HTTP 代理地址，并在高丢包链路中显式配置合理的并发分片上限，避免同时建立上百条并发 TLS 握手把代理进程打挂。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Ollama 执行 pull 拉取几十 GB 模型时，为什么经常卡在最后 1% 或速度越来越慢？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Ollama 守护进程在后台以服务形式运行，它并不自动继承当前终端窗口临时设置的 HTTP_PROXY 变量，除非写进 systemd 环境变量覆盖配置。另外 Ollama 从 registry.ollama.ai 拉取镜像层时，由于长连接未及时清理或负载均衡组在下载途中切换了出口 IP，极易触发远端 Cloudflare R2 对象存储的分片校验重置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何利用 aria2 对 HuggingFace 单个超大权重文件进行稳妥的断点续传？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于单个超过 10 GB 的 GGUF 或 safetensors 文件，可先通过浏览器或 curl 获取真实直链，再用 aria2c 开启 -c 断点续传与 -x 8 线程分片下载，同时通过 --max-overall-download-limit 限速，确保不会因为跑满本地宽带或机场单用户阈值而触发服务商风控断流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在代理服务端或 Mihomo 客户端如何防止大文件拉取把其他网页和 SSH 业务卡死？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "核心思路是把高并发大流量出站与低延迟交互出站彻底隔离。在客户端为 LFS 与镜像存储域名单独设立低倍率或大带宽节点组，切勿复用日常网页与 SSH 所在的负载均衡组；若在服务端自建网关，可配合 Linux tc 或单线程并发限制防止缓冲区膨胀导致的延迟飙升。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 HF_ENDPOINT 国内镜像站拉取权重，还需要注意哪些安全与代理冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "设置镜像站变量后，拉取流量会直接打向国内加速镜像节点。如果此时你同时在本地开着全局代理或 TUN 模式，又没有把对应镜像域名加入直连列表，流量就会先飞到境外节点再绕回国内镜像站拉取权重，不仅浪费翻倍的机场配额，往返延迟也会瞬间恶化。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Git LFS 为什么在公司内网或 Docker 容器里经常报错找不到代理或证书校验失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Git 默认读取自身全局配置文件中的 http.proxy，但它有时会忽略系统环境里的 ALL_PROXY 大小写变量，或者当容器内缺失最新 CA 根证书时拒绝与重定向后的 CDN 节点握手。排查时应当检查 git config 的代理设置，并确认镜像内的 ca-certificates 包处于最新状态。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "拉取到一半断网后，HuggingFace CLI 的缓存目录会残留大量损坏垃圾吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "新版本 huggingface_hub 在缓存目录中会将未下完的文件暂存为带有 incomplete 后缀的临时块文件，并记录已校验字节偏移。只要后续重新执行相同的下载命令且参数一致，它能够自动续传已有进度而无需推倒重来；唯有长时间放弃下载的残留才需要定期用缓存清理命令回收磁盘空间。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么不建议通过机场的自动测速 url-test 节点组来下载百 GB 大模型？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "url-test 策略组每隔几分钟就会重新评估节点延迟，一旦正在全速拉取权重时触发了链路抖动并切换到另一台出口节点，不但当前正在传输的数十条 TCP 长连接会全部强制复位重传，远端对象存储的带签名临时链接也可能因为请求来源 IP 变更而返回 403 拒绝。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">AI 大模型工程流控</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">AI 工程 · 144</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心议题：HuggingFace / Ollama / Git LFS / hf_transfer / aria2</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        HuggingFace、Ollama 与 Git LFS 百 GB 权重下载工程指南：断点续传、并发限制与防流量熔断架构
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        针对 AI 开发者拉取大模型权重极易爆掉月度流量包或中断重置的问题，提供 hf_transfer、aria2 分片续传、本地镜像协同与客户端带宽限额实践。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-sm font-bold text-cyan-300">导读：拉取一个 70B 模型权重为什么能在一夜之间打穿 500 GB 专线账户？</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            随着开源大模型参数量迈入 70B 乃至 405B 级别，单次 <code>huggingface-cli download</code>、<code>git lfs pull</code> 或 <code>ollama pull</code> 的数据传输量动辄在 40 GB 到 250 GB 之间。如果直接使用高倍率机场的默认测速代理组硬拉，不仅极易遭遇机场单用户峰值限速或节点中途切换导致的 403 重传死循环，还会瞬间把整个团队的月度代理配额耗尽。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            构建稳健的 AI 模型拉取管线，必须把“索引鉴权流量”与“权重对象存储流量”拆开：前端 API 走稳定代理，后端大块权重通过直连镜像、<code>hf_transfer</code> 与 <code>aria2</code> 限流续传或独立 0.1x 大带宽落地节点完成吞吐隔离。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 权重下载流量拓扑拆解：主站 API 与 LFS/R2 对象存储分离
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论是 HuggingFace Hub 还是 Ollama Registry，都没有把上百 GB 的二进制权重塞在主站网关里，而是采用“302 重定向到全球对象存储边缘”的架构：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">平台 / 工具</th>
+                                        <th class="p-3 font-semibold">控制与索引域（小流量）</th>
+                                        <th class="p-3 font-semibold">权重数据域（百 GB 级重定向目标）</th>
+                                        <th class="p-3 font-semibold">工程路由策略建议</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">HuggingFace Hub</td>
+                                        <td class="p-3 font-mono text-xs">huggingface.co</td>
+                                        <td class="p-3 font-mono text-xs">cdn-lfs.huggingface.co, cdn-lfs-us-1.hf.co, cas-bridge.xethub.hf.co</td>
+                                        <td class="p-3">主域走常规代理；LFS 数据域走专用低倍率节点，或切换镜像站直连</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Ollama Registry</td>
+                                        <td class="p-3 font-mono text-xs">registry.ollama.ai</td>
+                                        <td class="p-3 font-mono text-xs">dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com</td>
+                                        <td class="p-3">固定单一稳定节点（严禁 url-test），防止中断重传</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">国内镜像协同</td>
+                                        <td class="p-3 font-mono text-xs">hf-mirror.com</td>
+                                        <td class="p-3 font-mono text-xs">cdn-lfs.hf-mirror.com 等国内 CDN 节点</td>
+                                        <td class="p-3 text-emerald-300 font-semibold">必须配置 DIRECT 直连与本地 DNS 解析</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 淘汰原生 git clone：HuggingFace CLI、hf_transfer 与并发护栏
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            用 <code>git clone</code> 下载大模型是最常见的工程误区——Git 会在 <code>.git/lfs/objects</code> 额外保留一份历史对象副本，直接导致磁盘占用翻倍，且 <code>git-lfs</code> 进程对复杂代理环境下的分片重连非常脆弱。正确做法是使用官方 <code>huggingface-cli</code> 并搭配镜像站或受控的 Rust 加速引擎 <code>hf_transfer</code>：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">生产级 HuggingFace 模型断点续传与镜像加速指令</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 方案 A：国内服务器/开发机通过镜像站直连（注意关闭全局代理或直连 hf-mirror.com）
+pip install -U huggingface_hub hf_transfer
+export HF_ENDPOINT=https://hf-mirror.com
+export HF_HUB_ENABLE_HF_TRANSFER=1
+huggingface-cli download Qwen/Qwen2.5-72B-Instruct --local-dir ./qwen-72b
+
+# 方案 B：必须走官方源代理时，限制并发工人数防止挤爆节点（不启用无上限并发）
+export HTTP_PROXY=http://127.0.0.1:7890
+export HTTPS_PROXY=http://127.0.0.1:7890
+huggingface-cli download meta-llama/Llama-3.3-70B-Instruct \
+  --max-workers 4 --local-dir ./llama-70b</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注：<code>hf_transfer</code> 默认开启极高的内部并发分段下载，跑在百兆出口的自建 VPS 或限速代理节点上时，很容易把单节点内存或并发句柄打穿从而反而掉线。走普通代理链路时建议关闭 <code>HF_HUB_ENABLE_HF_TRANSFER</code>，通过 <code>--max-workers 2~4</code> 稳妥续传。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 Ollama 守护进程代理注入与防中断死循环处理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Linux 上运行 <code>export HTTPS_PROXY=... &amp;&amp; ollama pull qwen2.5:72b</code> 往往毫无效果，因为 CLI 只是通过 <code>11434</code> 端口通知后台 <code>ollama.service</code> 去拉取权重，而后台 systemd 服务根本读不到你的 shell 环境变量。同时，Ollama 拉取 Cloudflare R2 分片时经常在长连接空闲或速率骤降后“假死”。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">systemd 注入 Ollama 代理环境与防卡死限速配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 创建 systemd drop-in 覆盖文件
+sudo mkdir -p /etc/systemd/system/ollama.service.d
+cat &lt;&lt;'EOF' | sudo tee /etc/systemd/system/ollama.service.d/proxy.conf
+[Service]
+Environment="HTTP_PROXY=http://127.0.0.1:7890"
+Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+Environment="NO_PROXY=localhost,127.0.0.1"
+EOF
+
+sudo systemctl daemon-reload && sudo systemctl restart ollama</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果遭遇 Ollama 拉取大层反复降速到 KB/s，不要反复重跑整个 pull，建议在本地客户端为 <code>r2.cloudflarestorage.com</code> 锁定单一高带宽固定节点，或者先通过脚本从浏览器/aria2 下载独立的 <code>.gguf</code> 文件再用 <code>Modelfile</code> 本地导入，彻底摆脱其内置单流下载器对超时重连的脆弱性。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 aria2 分片限速实战与客户端规则防熔断架构
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当需要从海外模型库或私有对象存储精确拉取某个 40 GB 的单文件 GGUF 权重，同时又要严格控制机场流量消耗速率（避免触发机场“瞬时大流量高并发封号保护”）时，<code>aria2c</code> 是最可靠的工程利器：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">aria2 断点续传 + 全局限速防风控命令</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 限制总下载速率为 15MB/s，单文件 4 连接，断线自动等待 5 秒续传
+aria2c -c -x 4 -s 4 --retry-wait=5 --max-tries=0 \
+  --all-proxy="http://127.0.0.1:7890" \
+  --max-overall-download-limit=15M \
+  "https://huggingface.co/bartowski/Llama-3.3-70B-Instruct-GGUF/resolve/main/Llama-3.3-70B-Instruct-Q4_K_M.gguf"</code></pre>
+                        </div>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">流控防熔断维度</th>
+                                        <th class="p-3 font-semibold">典型风险场景</th>
+                                        <th class="p-3 font-semibold">推荐工程配置参数</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">节点策略组绑定</td>
+                                        <td class="p-3">url-test 自动切换节点导致 403 断流重传</td>
+                                        <td class="p-3">LFS/R2 域名单独绑定至固定 <code>select</code> 低倍率大带宽节点组</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">镜像站回环防扣</td>
+                                        <td class="p-3">开了全局代理却连国内 hf-mirror，流量双倍绕路</td>
+                                        <td class="p-3">置顶 <code>DOMAIN-SUFFIX,hf-mirror.com,DIRECT</code> 规则</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">并发与带宽上限</td>
+                                        <td class="p-3">16 线程跑满千兆把小内存软路由 OOM 崩掉</td>
+                                        <td class="p-3">设置 <code>-x 4 -s 4</code> 并将限速设在网关带宽的 70% 以内</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Mihomo / Clash Meta 模型下载流量隔离 YAML 配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在开发主机或办公旁路由的 Mihomo 配置中，建议建立独立的 <code>LargeModelDownload</code>（大带宽固定手选节点组）与直连镜像规则，让日常 ChatGPT/Claude 编程助手与百 GB 模型拉取各行其道：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo AI 模型下载分流规则片段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>rules:
+  # 1. 国内加速镜像站强制直连，防止绕道机场白白扣流量
+  - DOMAIN-SUFFIX,hf-mirror.com,DIRECT
+
+  # 2. 模型大块二进制对象存储，路由至固定单选低倍率大带宽节点组（非 url-test）
+  - DOMAIN-SUFFIX,cdn-lfs.huggingface.co,LargeModelDownload
+  - DOMAIN-SUFFIX,cdn-lfs-us-1.hf.co,LargeModelDownload
+  - DOMAIN-SUFFIX,xethub.hf.co,LargeModelDownload
+  - DOMAIN-SUFFIX,r2.cloudflarestorage.com,LargeModelDownload
+
+  # 3. API 索引、模型主页与权重清单走常规低延迟代理组
+  - DOMAIN-SUFFIX,huggingface.co,AI-Proxy
+  - DOMAIN-SUFFIX,ollama.ai,AI-Proxy</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            关于开发终端中的 Git、SSH、Docker 与环境变量联动设置，请参考 <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI 与终端工具代理配置实战</a>；了解为什么不能对大文件下载启用自动测速切换策略，可阅读 <a href="load-balancing-fallback-url-test-strategy-guide.html" class="text-cyan-400 hover:underline">负载均衡与 url-test 策略组深度解析</a>；此外，防扣流量的思路也同样适用于 <a href="steam-workshop-ea-ubisoft-multiplayer-split.html" class="text-cyan-400 hover:underline">大型游戏库下载分离</a> 与 <a href="../guide.html" class="text-emerald-400 hover:underline">出海防坑总指南</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 大模型权重下载与流量管控常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么直接用 git clone 拉取 HuggingFace 大模型经常中断且把机场流量刷爆？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HuggingFace 仓库内数 GB 级的 safetensors 权重文件托管在 Git LFS 对象存储中。原生的 git lfs 客户端在面对高并发大文件分块时默认缺乏精细的全局断点续传与单节点并发控制，一旦跨境长连接遭遇抖动或超时的 504 断开，容易触发重复拉取大文件块，不仅耗时翻倍，还会让机场按量计费的配额在几分钟内直接耗尽。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：如何将 HuggingFace 的网页索引访问与百 GB 模型权重下载进行分流分离？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">HuggingFace 的元数据、模型卡片与 API 请求走 huggingface.co 主域，而实际重量级权重下载会被 302 重定向到 cdn-lfs.huggingface.co、cdn-lfs-us-1.hf.co 或 XetHub 对象存储边缘域名。工程上可以在代理规则里让主域走常规高速节点，把 LFS 对象域名路由到独立的低倍率不限流量节点，或结合镜像站环境变量全走国内直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：开启 hf_transfer 加速后，为什么有时会报代理环境变量不生效或 TLS 错误？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">hf_transfer 底层由 Rust 编写的 reqwest 客户端驱动，与标准 Python requests 库存在差异。早期版本对带有用户名密码或非标准 SOCKS5 协议的代理环境变量支持有限，建议统一暴露 HTTP 代理地址，并在高丢包链路中显式配置合理的并发分片上限，避免同时建立上百条并发 TLS 握手把代理进程打挂。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：Ollama 执行 pull 拉取几十 GB 模型时，为什么经常卡在最后 1% 或速度越来越慢？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Ollama 守护进程在后台以服务形式运行，它并不自动继承当前终端窗口临时设置的 HTTP_PROXY 变量，除非写进 systemd 环境变量覆盖配置。另外 Ollama 从 registry.ollama.ai 拉取镜像层时，由于长连接未及时清理或负载均衡组在下载途中切换了出口 IP，极易触发远端 Cloudflare R2 对象存储的分片校验重置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如何利用 aria2 对 HuggingFace 单个超大权重文件进行稳妥的断点续传？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于单个超过 10 GB 的 GGUF 或 safetensors 文件，可先通过浏览器或 curl 获取真实直链，再用 aria2c 开启 -c 断点续传与 -x 8 线程分片下载，同时通过 --max-overall-download-limit 限速，确保不会因为跑满本地宽带或机场单用户阈值而触发服务商风控断流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：在代理服务端或 Mihomo 客户端如何防止大文件拉取把其他网页和 SSH 业务卡死？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">核心思路是把高并发大流量出站与低延迟交互出站彻底隔离。在客户端为 LFS 与镜像存储域名单独设立低倍率或大带宽节点组，切勿复用日常网页与 SSH 所在的负载均衡组；若在服务端自建网关，可配合 Linux tc 或单线程并发限制防止缓冲区膨胀导致的延迟飙升。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：使用 HF_ENDPOINT 国内镜像站拉取权重，还需要注意哪些安全与代理冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">设置镜像站变量后，拉取流量会直接打向国内加速镜像节点。如果此时你同时在本地开着全局代理或 TUN 模式，又没有把对应镜像域名加入直连列表，流量就会先飞到境外节点再绕回国内镜像站拉取权重，不仅浪费翻倍的机场配额，往返延迟也会瞬间恶化。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Git LFS 为什么在公司内网或 Docker 容器里经常报错找不到代理或证书校验失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Git 默认读取自身全局配置文件中的 http.proxy，但它有时会忽略系统环境里的 ALL_PROXY 大小写变量，或者当容器内缺失最新 CA 根证书时拒绝与重定向后的 CDN 节点握手。排查时应当检查 git config 的代理设置，并确认镜像内的 ca-certificates 包处于最新状态。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：拉取到一半断网后，HuggingFace CLI 的缓存目录会残留大量损坏垃圾吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">新版本 huggingface_hub 在缓存目录中会将未下完的文件暂存为带有 incomplete 后缀的临时块文件，并记录已校验字节偏移。只要后续重新执行相同的下载命令且参数一致，它能够自动续传已有进度而无需推倒重来；唯有长时间放弃下载的残留才需要定期用缓存清理命令回收磁盘空间。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么不建议通过机场的自动测速 url-test 节点组来下载百 GB 大模型？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">url-test 策略组每隔几分钟就会重新评估节点延迟，一旦正在全速拉取权重时触发了链路抖动并切换到另一台出口节点，不但当前正在传输的数十条 TCP 长连接会全部强制复位重传，远端对象存储的带签名临时链接也可能因为请求来源 IP 变更而返回 403 拒绝。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">AI CLI、Git 与 Docker 代理配置 &rarr;</a>
+                            <a href="load-balancing-fallback-url-test-strategy-guide.html" class="text-cyan-400 hover:underline">负载均衡与 url-test 策略陷阱 &rarr;</a>
+                            <a href="steam-workshop-ea-ubisoft-multiplayer-split.html" class="text-cyan-400 hover:underline">大型游戏下载防扣流配置 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>iOS Wi-Fi 与蜂窝切换及锁屏待机断流机制：NEPacketTunnelProvider 生命周期与旧 Socket 静默清理 - 航线引航</title>
+    <meta name="description" content="分析移动设备跨基站或进出电梯切换 IP 后代理通道卡死的底层原因，对比 Shadowrocket / Surge / sing-box 的网络变化感知与连接断开重连策略。">
+    <meta name="keywords" content="iOS 代理断流,NEPacketTunnelProvider,Wi-Fi 蜂窝切换,NWPathMonitor,Shadowrocket 断网,Surge 锁屏重连,sing-box iOS">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/ios-control-center-wifi-cellular-handoff-drop">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="iOS Wi-Fi 与蜂窝切换及锁屏待机断流机制：NEPacketTunnelProvider 生命周期与旧 Socket 静默清理 - 航线引航">
+    <meta property="og:description" content="分析移动设备跨基站或进出电梯切换 IP 后代理通道卡死的底层原因，对比 Shadowrocket / Surge / sing-box 的网络变化感知与连接断开重连策略。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/ios-control-center-wifi-cellular-handoff-drop">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "iOS Wi-Fi 与蜂窝切换及锁屏待机断流机制：NEPacketTunnelProvider 生命周期与旧 Socket 静默清理",
+      "description": "分析移动设备跨基站或进出电梯切换 IP 后代理通道卡死的底层原因，对比 Shadowrocket / Surge / sing-box 的网络变化感知与连接断开重连策略。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/ios-control-center-wifi-cellular-handoff-drop"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 iPhone 从家出门离开 Wi-Fi 切到 5G，或者进出电梯后代理就卡死转圈？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当物理出口从家庭 Wi-Fi 切换为运营商 5G 蜂窝网络时，终端源 IP 会彻底改变。但代理内核里之前建立的出站 TCP 长连接、TLS 隧道或连接池还绑定在旧 Wi-Fi 网卡的源 IP 上，不会因为新网卡上线而瞬间收到报错。新数据包如果继续往这些僵尸 Socket 里写，只能苦等十几秒到几分钟的 TCP 重传超时，表现为网页和消息彻底卡死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "控制中心点一下关闭 Wi-Fi（图标变白），为什么有时候代理并没有立刻恢复？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "从 iOS 11 起，在控制中心点击 Wi-Fi 按钮只是暂时断开当前热点关联而非彻底关闭无线射频，底层网络接口的 defaultPath 变更事件触发时机与在系统设置里彻底关掉 Wi-Fi 略有差异。更重要的是，如果代理客户端的 Network Extension 没能及时清空旧隧道连接并向本地 App 返回 RST 重置信号，前台 App 仍会死等旧连接超时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "NEPacketTunnelProvider 在锁屏休眠时为什么会被系统暂停或杀掉？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Apple 对 iOS 的 Network Extension（NEPacketTunnelProvider）实施极其严苛的 50MB 内存硬上限（Jetsam）和休眠功耗管控。当手机锁屏进入低功耗待机阶段，系统会触发 sleep() 回调甚至挂起网络扩展进程；若代理内核此时缓存了过大规则集（如未优化的 GeoIP/Geosite）或存在大量僵尸连接占满内存，就极易在夜间或解锁瞬间被 Jetsam 直接强杀重启。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 iOS 锁屏久了再点亮，必须手动开关一次 VPN 才能重新上网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "主要有两个常见诱因：一是开启了锁屏省电或系统未收到及时的唤醒重建事件，导致旧出站隧道的 NAT 映射已在运营商 CGNAT 网关上超时过期（常见于 UDP/QUIC 协议如 Hysteria2 或 WireGuard），服务端丢包而客户端却仍以为隧道健康；二是部分客户端内存溢出被杀后，缺少完整的 On-Demand 按需连接规则去自动拉起隧道。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Shadowrocket、Surge 和 sing-box 分别是如何处理网络切换时的旧连接清理的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "三者都依赖苹果的网络路径监听器（NWPathMonitor 或观测 defaultPath）捕获物理接口变化。Surge 和 sing-box 会在感知接口切换或从休眠唤醒时主动关闭内部所有旧出站 Socket 连接池并复位 TUN 活跃会话；Shadowrocket 同样提供了“网络变化时自动关闭旧连接”或重建路由表的策略，帮助前台应用第一时间重新发起握手。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "相比普通 TCP 节点，Hysteria2 或 TUIC 等 UDP 协议在切换网络时更容易卡死吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "恰恰相反，只要客户端实现得当，QUIC/UDP 协议如果开启了连接迁移或快速重连检测，在 IP 改变后能比传统 TCP 更快重建；但在没有触发主动迁移、且运营商基站 NAT 会话失效的电梯弱网环境下，UDP 无连接状态特性会导致客户端长时间无法收到对方的 TCP RST 通知，因而更依赖 NWPathMonitor 的强制断链清理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "打开 iOS 的“无线局域网助理”（Wi-Fi Assist）对代理稳定性是好是坏？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "往往利弊参半甚至容易造成频繁震荡。在 Wi-Fi 信号临界边缘（如刚进电梯口或走到楼道），无线局域网助理会让系统在 Wi-Fi 与蜂窝之间反复横跳，每次跳变都会触发 Network Extension 的路径重建、DNS 缓存清空和旧 Socket 中断，反而让正在进行的语音通话或 SSH 会话连续掉线。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启“按需连接（Connect On Demand）”规则真的能避免 VPN 意外断开吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "是的，但前提是规则配置合理。当 NEOnDemandRuleConnect 处于开启状态时，即便 Network Extension 因内存超限被 Jetsam 强杀或网络波动中断，只要系统检测到有新的上网请求，iOS 守护进程就会自动在后台重新拉起代理扩展。这也是解决夜间锁屏掉线最核心的系统级保活兜底机制。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开了 Surge 或小火箭的“包含所有网络”或“Exclude Cellular”设置会影响 iMessage 和微信推送？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Apple 的 APNs 推送通道在系统底层运行，默认尽量绕过第三方 VPN 直连蜂窝或 Wi-Fi 以保持长连接省电。如果你强行开启了接管所有系统流量的激进模式（如开启 includeAllNetworks）但自身节点锁屏后休眠断流，就会连带把苹果系统推送通道一起拖入假死状态，导致微信和邮件无法及时唤醒提醒。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 iOS 上配置 sing-box 或 Mihomo 核心时，如何避免因内存超过 50MB 引发频繁断流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 iOS 扩展进程中切忌加载体积庞大的全量 dat 地理数据库或上万条纯文本正则规则。应当改用编译后的二进制规则集（如 sing-box 的 SRS 格式）、限制 DNS 缓存条目数量、避免开启高开销的脚本调试和冗余日志，把扩展进程常驻内存稳固压在 20MB 至 35MB 安全区间内。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">iOS 底层网络机制</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">iOS 底层 · 120</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：NEPacketTunnelProvider / NWPathMonitor / Jetsam 50MB</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        iOS Wi-Fi 与蜂窝切换及锁屏待机断流机制：NEPacketTunnelProvider 生命周期与旧 Socket 静默清理
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        分析移动设备跨基站或进出电梯切换 IP 后代理通道卡死的底层原因，对比 Shadowrocket / Surge / sing-box 的网络变化感知与连接断开重连策略。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：从“出电梯转圈半分钟”到“锁屏一夜断流”的底层真相</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            使用 iPhone 的重度代理用户几乎都体会过这种尴尬：在家里连着 Wi-Fi 刷网页非常流畅，一出门进电梯切到 5G 蜂窝网，或者早上唤醒锁屏了一夜的手机，状态栏上的 <code>VPN</code> 图标明明还亮着，Telegram 和浏览器却像断网了一样无限转圈，必须手动进控制中心关开一次代理开关才瞬间恢复。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这并非机场节点本身掉线，而是 iOS 沙盒网络扩展框架 <strong><code>NEPacketTunnelProvider</code></strong> 在面对<strong>物理出口 IP 跳变</strong>、<strong>休眠唤醒（Sleep/Wake）</strong>以及 <strong>50MB Jetsam 内存硬限制</strong>时，对旧 Socket 与虚拟网卡状态的处置机制差异所致。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 出口 IP 跳变后的“僵尸 Socket 黑洞”是怎么产生的？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在移动设备上，Wi-Fi（<code>en0</code>）与蜂窝数据（<code>pdp_ip0</code>）分别拥有完全独立的源 IP 与网关。当你挂着代理从 Wi-Fi 切到 5G 时，实际发生的是两条并发链路的断层：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>内层 App 毫无察觉：</strong>微信、Safari 或 X（Twitter）绑定在代理虚拟网卡 <code>utun</code> 上，它们的源地址依然是固定的虚拟内网 IP（例如 <code>198.18.0.1</code>）。由于 <code>utun</code> 本身没有销毁，上层 App 以为自己的 TCP 长连接依然完好。</li>
+                            <li><strong>外层隧道 Socket 变成黑洞：</strong>代理内核之前在 Wi-Fi 下向海外节点建立的所有 TCP / TLS / QUIC 出站套接字，都绑定着原来的家庭局域网源 IP。Wi-Fi 断开后，这些出站连接既无法收到对端发回的包，也不会立刻在本地产生硬错误，而是陷入漫长的 TCP 重传退避（往往卡死 15–60 秒），导致整条隧道进入“假活真死”的静默黑洞期。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 NEPacketTunnelProvider 生命周期、Sleep 回调与 Jetsam 50MB 红线
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            不同于桌面端电脑可以放任代理进程常驻几百兆内存不眠不休，iOS 系统把代理逻辑隔离在独立的 <strong>Network Extension（NEPacketTunnelProvider）</strong> 扩展进程内，并施加了两道硬约束：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">系统生命周期 / 机制</th>
+                                        <th class="p-3 font-semibold">触发时机与底层表现</th>
+                                        <th class="p-3 font-semibold">若代理内核处理不当引发的后果</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Jetsam 50MB 内存硬上限</td>
+                                        <td class="p-3">Network Extension 进程占用物理内存接近 <code>50 MB</code> 时被内核无警告强杀</td>
+                                        <td class="p-3">加载全量 <code>geosite.db</code> 或大缓存瞬间崩溃重启，图标闪烁甚至彻底断开</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>sleep(completionHandler:)</code></td>
+                                        <td class="p-3">设备锁屏熄灭屏幕一段时间后，基带与 CPU 进入低功耗挂起</td>
+                                        <td class="p-3">所有活跃 TCP/UDP 保活心跳停止；唤醒时 NAT 映射已过期却仍在复用旧通道</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>wake()</code> 与 <code>defaultPath</code> 变更</td>
+                                        <td class="p-3">亮屏解锁、进出电梯重获信号或 Wi-Fi/蜂窝切换瞬间</td>
+                                        <td class="p-3">若未调用 <code>reasserting</code> 或清理旧连接池，亮屏前 30 秒网页持续白屏</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 Shadowrocket / Surge / sing-box 的断链清理与恢复策略对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            要想让用户“切网无感、亮屏秒连”，现代 iOS 代理客户端普遍基于苹果官方的 <code>NWPathMonitor</code>（以及 <code>NEProvider.defaultPath</code> KVO 监听）实现了一套“感知网络切换 &rarr; 静默清理旧套接字 &rarr; 向内层发送 TCP RST”的快速自愈流程。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">iOS 客户端</th>
+                                        <th class="p-3 font-semibold">网络切换与睡眠感知策略</th>
+                                        <th class="p-3 font-semibold">推荐稳定性调优关键项</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Surge for iOS</td>
+                                        <td class="p-3">网络路径变化时自动中断旧出站连接池、刷新 DNS 并通过混合测速瞬间优选新出口</td>
+                                        <td class="p-3">保持“网络切换时重置连接”与按需连接开启，避免过度严苛的 <code>includeAllNetworks</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Shadowrocket（小火箭）</td>
+                                        <td class="p-3">内置隧道网络变更检测，支持在接口切换时主动关闭旧通道并触发重连</td>
+                                        <td class="p-3">在设置 &rarr; 隧道 中开启“按需连接”，并在“网络变化”选项启用关闭旧连接策略</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">sing-box (SFI)</td>
+                                        <td class="p-3">通过 Swift Extension 监听 <code>NWPathMonitor</code> 并向 Go 核心注入 <code>InterfaceUpdate</code> 与 <code>ResetNetwork</code></td>
+                                        <td class="p-3">务必启用精简 <code>SRS</code> 规则集压低内存至 30MB 以下，并配合 <code>auto_detect_interface</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 为什么“按需连接（On Demand）”与规则瘦身是防断流核心？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便网络切换逻辑写得再完美，也无法阻止某种极端情况：锁屏期间某一个突发任务让 Extension 内存瞬间冲破 50MB，被 iOS Jetsam 当场击杀。此时如果没有启用<strong>按需连接（NEOnDemandRuleConnect）</strong>，VPN 就会彻底掉线直到你手动打开 App 点开关。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">sing-box iOS 端控制内存防止 Jetsam 强杀与接口监听的关键配置片段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "route": {
+    "auto_detect_interface": true,
+    "rule_set": [
+      {
+        "tag": "geosite-cn",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://example.com/geosite-cn.srs"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "address": ["172.19.0.1/30"],
+      "mtu": 1400,
+      "auto_route": true,
+      "stack": "system"
+    }
+  ]
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            同时请注意 iOS 端的<strong>双端内存控制</strong>：在 sing-box 中务必使用体积和内存占用只有 <code>.db</code> 几分之一的 <code>.srs</code> 二进制规则集；在 Shadowrocket / Surge 中避免同时挂载十余个大体积去广告列表与复杂重写脚本，把常驻内存留出充足安全余量，是避免夜间断流最立竿见影的工程手段。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 iOS 稳定切换与省电保活的五步实操清单
+                        </h2>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>1. 开启系统级“按需连接（Connect On Demand）”：</strong>在客户端或 iOS <code>设置 &rarr; VPN &rarr; 对应配置详情</code> 中确保按需连接处于开启状态，确保异常重启或跨网切换后由系统主动唤醒隧道。</li>
+                            <li><strong>2. 关闭“无线局域网助理”（Wi-Fi Assist）：</strong>在 <code>设置 &rarr; 蜂窝网络</code> 最底部关闭该选项，防止信号边缘 Wi-Fi 与 5G 反复切换导致通道持续震荡重置。</li>
+                            <li><strong>3. 启用网络变化时清理旧连接：</strong>确保代理内核在接口变更时能向本地 <code>utun</code> 发送 TCP RST 或销毁连接池，逼迫前台 App 立即用新网关 IP 重新发起握手，避免苦等 60 秒超时。</li>
+                            <li><strong>4. 控制中心断 Wi-Fi 后的假死习惯排查：</strong>控制中心点击白色 Wi-Fi 只是断开当前关联；若需要彻底切换至纯蜂窝环境排障，应进入系统设置关闭 Wi-Fi 开关以触发完整接口下线事件。</li>
+                            <li><strong>5. 谨慎对待 <code>includeAllNetworks</code>：</strong>非强隐私隔离需求不要打开包含所有系统网络选项，避免锁屏期间误把 Apple APNs 推送长连接一并拖死。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 iOS 网络切换与锁屏断流常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 iPhone 从家出门离开 Wi-Fi 切到 5G，或者进出电梯后代理就卡死转圈？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当物理出口从家庭 Wi-Fi 切换为运营商 5G 蜂窝网络时，终端源 IP 会彻底改变。但代理内核里之前建立的出站 TCP 长连接、TLS 隧道或连接池还绑定在旧 Wi-Fi 网卡的源 IP 上，不会因为新网卡上线而瞬间收到报错。新数据包如果继续往这些僵尸 Socket 里写，只能苦等十几秒到几分钟的 TCP 重传超时，表现为网页和消息彻底卡死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：控制中心点一下关闭 Wi-Fi（图标变白），为什么有时候代理并没有立刻恢复？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">从 iOS 11 起，在控制中心点击 Wi-Fi 按钮只是暂时断开当前热点关联而非彻底关闭无线射频，底层网络接口的 defaultPath 变更事件触发时机与在系统设置里彻底关掉 Wi-Fi 略有差异。更重要的是，如果代理客户端的 Network Extension 没能及时清空旧隧道连接并向本地 App 返回 RST 重置信号，前台 App 仍会死等旧连接超时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：NEPacketTunnelProvider 在锁屏休眠时为什么会被系统暂停或杀掉？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Apple 对 iOS 的 Network Extension（NEPacketTunnelProvider）实施极其严苛的 50MB 内存硬上限（Jetsam）和休眠功耗管控。当手机锁屏进入低功耗待机阶段，系统会触发 sleep() 回调甚至挂起网络扩展进程；若代理内核此时缓存了过大规则集（如未优化的 GeoIP/Geosite）或存在大量僵尸连接占满内存，就极易在夜间或解锁瞬间被 Jetsam 直接强杀重启。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么 iOS 锁屏久了再点亮，必须手动开关一次 VPN 才能重新上网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">主要有两个常见诱因：一是开启了锁屏省电或系统未收到及时的唤醒重建事件，导致旧出站隧道的 NAT 映射已在运营商 CGNAT 网关上超时过期（常见于 UDP/QUIC 协议如 Hysteria2 或 WireGuard），服务端丢包而客户端却仍以为隧道健康；二是部分客户端内存溢出被杀后，缺少完整的 On-Demand 按需连接规则去自动拉起隧道。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：Shadowrocket、Surge 和 sing-box 分别是如何处理网络切换时的旧连接清理的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">三者都依赖苹果的网络路径监听器（NWPathMonitor 或观测 defaultPath）捕获物理接口变化。Surge 和 sing-box 会在感知接口切换或从休眠唤醒时主动关闭内部所有旧出站 Socket 连接池并复位 TUN 活跃会话；Shadowrocket 同样提供了“网络变化时自动关闭旧连接”或重建路由表的策略，帮助前台应用第一时间重新发起握手。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：相比普通 TCP 节点，Hysteria2 或 TUIC 等 UDP 协议在切换网络时更容易卡死吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">恰恰相反，只要客户端实现得当，QUIC/UDP 协议如果开启了连接迁移或快速重连检测，在 IP 改变后能比传统 TCP 更快重建；但在没有触发主动迁移、且运营商基站 NAT 会话失效的电梯弱网环境下，UDP 无连接状态特性会导致客户端长时间无法收到对方的 TCP RST 通知，因而更依赖 NWPathMonitor 的强制断链清理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：打开 iOS 的“无线局域网助理”（Wi-Fi Assist）对代理稳定性是好是坏？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">往往利弊参半甚至容易造成频繁震荡。在 Wi-Fi 信号临界边缘（如刚进电梯口或走到楼道），无线局域网助理会让系统在 Wi-Fi 与蜂窝之间反复横跳，每次跳变都会触发 Network Extension 的路径重建、DNS 缓存清空和旧 Socket 中断，反而让正在进行的语音通话或 SSH 会话连续掉线。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：开启“按需连接（Connect On Demand）”规则真的能避免 VPN 意外断开吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">是的，但前提是规则配置合理。当 NEOnDemandRuleConnect 处于开启状态时，即便 Network Extension 因内存超限被 Jetsam 强杀或网络波动中断，只要系统检测到有新的上网请求，iOS 守护进程就会自动在后台重新拉起代理扩展。这也是解决夜间锁屏掉线最核心的系统级保活兜底机制。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么开了 Surge 或小火箭的“包含所有网络”或“Exclude Cellular”设置会影响 iMessage 和微信推送？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Apple 的 APNs 推送通道在系统底层运行，默认尽量绕过第三方 VPN 直连蜂窝或 Wi-Fi 以保持长连接省电。如果你强行开启了接管所有系统流量的激进模式（如开启 includeAllNetworks）但自身节点锁屏后休眠断流，就会连带把苹果系统推送通道一起拖入假死状态，导致微信和邮件无法及时唤醒提醒。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在 iOS 上配置 sing-box 或 Mihomo 核心时，如何避免因内存超过 50MB 引发频繁断流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 iOS 扩展进程中切忌加载体积庞大的全量 dat 地理数据库或上万条纯文本正则规则。应当改用编译后的二进制规则集（如 sing-box 的 SRS 格式）、限制 DNS 缓存条目数量、避免开启高开销的脚本调试和冗余日志，把扩展进程常驻内存稳固压在 20MB 至 35MB 安全区间内。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="shadowrocket-ios-on-demand-dns-scene-rules.html" class="text-cyan-400 hover:underline">Shadowrocket 按需连接与场景 DNS 分流实战 &rarr;</a>
+                            <a href="surge-macos-ios-module-mitm-vif-architecture.html" class="text-cyan-400 hover:underline">Surge VIF 虚拟网卡与模块架构分析 &rarr;</a>
+                            <a href="ios-push-notifications-apns-fcm-proxy-drain-fix.html" class="text-cyan-400 hover:underline">iOS 推送通道（APNs）与代理耗电断流排查 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">移动端出海避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

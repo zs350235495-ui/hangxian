@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sing-box 1.11+ 路由 Action 架构重塑：action sniff、resolve 与 hijack-dns 流水线解析 - 航线引航</title>
+    <meta name="description" content="依据 sing-box 1.11.0+ 官方文档拆解入站嗅探弃用后的路线动作体系，解析 sniff、resolve、hijack-dns 的非终结与终结执行顺序。">
+    <meta name="keywords" content="sing-box 1.11,route action sniff,action resolve,hijack-dns,入站嗅探弃用,non-terminal action,sing-box 路由流水线">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/sing-box-route-sniff-override-protocol-detect">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="sing-box 1.11+ 路由 Action 架构重塑：action sniff、resolve 与 hijack-dns 流水线解析 - 航线引航">
+    <meta property="og:description" content="依据 sing-box 1.11.0+ 官方文档拆解入站嗅探弃用后的路线动作体系，解析 sniff、resolve、hijack-dns 的非终结与终结执行顺序。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/sing-box-route-sniff-override-protocol-detect">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "sing-box 1.11+ 路由 Action 架构重塑：action sniff、resolve 与 hijack-dns 流水线解析",
+      "description": "依据 sing-box 1.11.0+ 官方文档拆解入站嗅探弃用后的路线动作体系，解析 sniff、resolve、hijack-dns 的非终结与终结执行顺序。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/sing-box-route-sniff-override-protocol-detect"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "如果仍把旧版 sniff 字段留在入站配置中，sing-box 1.11+ 为什么会发出警告并在未来报错？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "1.11.0 开始 sing-box 将嗅探视为路由阶段的可条件化动作而非入站全局开关，避免所有入站流量无条件阻塞等待首包。残留的 inbound.sniff、sniff_override_destination 与 domain_strategy 在 1.11 系列仍暂保留兼容并输出 Deprecation 日志，但按官方路线图将在 1.12 至 1.13 移除解析，应当及早迁移至 route.rules 动作链。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是路由规则中的非终结动作与终结动作？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "终结动作如 route、reject 和 hijack-dns 在命中规则后会立即结束路由匹配并决定连接去向；非终结动作如 sniff 与 resolve 在执行完协议识别或 DNS 解析并回填连接元数据后，不会终止匹配，而是继续向下遍历后续的 route.rules 规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 action hijack-dns 建议放在 action sniff 规则之后？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于 TUN 或透明代理截获的流量，最初只有目标端口 53 的五元组信息，内核尚未确认载荷是否为合法 DNS 报文；也有部分客户端使用非标端口发送 DNS 请求。先执行 action sniff 识别出 protocol 为 dns 后，再由紧随其后的 protocol dns 规则触发 hijack-dns，既精准劫持 DNS 又避免误伤非 DNS 53 端口流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 route.rules 中配置 action sniff 时，override_destination 会产生什么副作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启 override_destination 后，嗅探到的 TLS SNI 或 HTTP Host 会直接覆盖连接原本的目标 IP 地址，导致出站代理直接按域名重新寻址。若遇到某些未在 SNI 填入真实后端域名的前置应用，或本地局域网使用自签 IP 访问却夹带了无关 Host 头，覆盖目标地址会引发连接错位或证书异常，应通过前置规则排除私网段或特定端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "action resolve 与旧版 inbound domain_strategy 的实际调度差异是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "旧版入站配置会对进入该入口的所有域名连接无差别执行 DNS 解析；而在 1.11+ 中，你可以先通过域名规则让明确走代理节点的域名直接路由，仅在进入 IP 规则（如 geoip 或 ip_cidr）前对尚未解析的连接插入一条 action resolve 规则，从而避免给本该远程解析的代理流量平白增加本地 DNS 查询耗时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 action resolve 时如何控制 IPv4 与 IPv6 优先级？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在 action 为 resolve 的规则对象中直接指定 strategy 字段（例如 prefer_ipv4、prefer_ipv6、ipv4_only 或 ipv6_only），并且支持搭配 server 字段指定特定 DNS 标签。这样便能针对流媒体域名或纯 IPv4 落地出口精准设定解析策略，无需全局一刀切。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "旧版配置中的 dns_out 出站类型在 1.11+ 还能继续使用吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "旧版通过 outbound 类型 dns 配合路由规则将 UDP 53 流量导向 dns-out 实现劫持，该模式在 1.11.0 已被标记为弃用，并在后续 1.12 至 1.13 系列中逐步移除。新配置应当删除多余的 dns 类型出站，改用 route.rules 内的 action hijack-dns 完成内嵌 DNS 引擎接管。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果一条连接既没匹配到任何显式 route 规则，也没命中 final，会发生什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "route.rules 按照自上而下顺序匹配。若遍历完全部规则仍未命中任何终结动作，核心会自动落入 route.final 指定的兜底出站；如果连 route.final 也未配置，则默认选取出站列表中的第一个 outbound 作为最终出口，因此生产环境务必显式定义 final。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么升级到 sing-box 1.11+ 后，局域网 SSH 或游戏语音出现首包卡顿？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通常是因为第一条 action sniff 规则未设定任何排除条件且设置了较大的 timeout（默认 300ms），而 SSH 或某些私有 UDP 游戏协议属于服务端先发包或非 TLS/HTTP 载荷。嗅探器会阻塞等待首包超时才放行。解决方法是在 sniff 规则之前或内部排除私网 CIDR、22 端口或将嗅探 timeout 合理调低。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在升级前验证包含 action 流水线的 sing-box 配置文件是否正确？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以使用官方提供的命令行工具执行 sing-box check -c config.json 进行静态语法与字段弃用校验，并通过 sing-box run 前台日志观察开启 debug 级别后每条连接的规则命中轨迹，确认 sniff、hijack-dns 与 resolve 的顺序符合预期。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">调度引擎深度解析</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">调度引擎 · 101</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：sing-box 1.11.0+ Route Action</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        sing-box 1.11+ 路由 Action 架构重塑：action sniff、resolve 与 hijack-dns 流水线解析
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        依据 sing-box 1.11.0+ 官方文档拆解入站嗅探弃用后的路线动作体系，解析 sniff、resolve、hijack-dns 的非终结与终结执行顺序。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：从“入站硬编码字段”到“路由流水线动作（Rule Actions）”</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在 sing-box 1.11.0 之前的版本里，协议嗅探（<code>sniff</code>、<code>sniff_override_destination</code>）与域名策略（<code>domain_strategy</code>）散落在各个 <code>inbound</code> 定义中，而 DNS 劫持则依赖专门的 <code>dns</code> 类型出站模块。这种旧模型最大的问题在于缺乏条件分支能力：一旦在 TUN 入站开启嗅探，所有内网 SSH、数据库长连接与外部 HTTPS 都会被同等拦截等待首包。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            sing-box 1.11.0 正式将 <code>route.rules</code> 升级为基于 <strong>Action（动作）</strong> 的流水线调度模型。规则不再只负责“分配出站”，还可以在流经过程中充当元数据加工站：先通过非终结动作修改连接上下文，再交由后续终结动作完成分流、劫持或拒绝。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 终结动作与非终结动作：理解流水线的执行语义
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            sing-box 1.11+ 路由引擎在接收到新连接（或数据包）时，会自上而下顺序评估 <code>route.rules</code>。理解新架构的首要前提，是严格区分规则的 <strong>终结（Terminal）</strong> 与 <strong>非终结（Non-terminal）</strong> 行为。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">Action 类型</th>
+                                        <th class="p-3 font-semibold">生命周期属性</th>
+                                        <th class="p-3 font-semibold">核心职责与对连接上下文的影响</th>
+                                        <th class="p-3 font-semibold">旧版对应迁移项</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">sniff</td>
+                                        <td class="p-3 font-semibold text-amber-300">非终结（继续向下匹配）</td>
+                                        <td class="p-3">读取首包识别协议（TLS/HTTP/QUIC/DNS/BitTorrent 等），填充 <code>protocol</code> 与 <code>domain</code></td>
+                                        <td class="p-3"><code>inbound.sniff</code> / <code>sniff_timeout</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">resolve</td>
+                                        <td class="p-3 font-semibold text-amber-300">非终结（继续向下匹配）</td>
+                                        <td class="p-3">按指定策略将目标域名解析为 IP，供后续 <code>ip_cidr</code> / <code>rule_set</code> IP 规则匹配</td>
+                                        <td class="p-3"><code>inbound.domain_strategy</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">hijack-dns</td>
+                                        <td class="p-3 font-semibold text-rose-300">终结（立即结束路由）</td>
+                                        <td class="p-3">将匹配为 DNS 协议的请求交由内置 DNS 路由引擎直接应答</td>
+                                        <td class="p-3"><code>outbound.type = "dns"</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">route</td>
+                                        <td class="p-3 font-semibold text-rose-300">终结（默认值可省略）</td>
+                                        <td class="p-3">将连接转发至 <code>outbound</code> 指定的代理、直连或隧道出口</td>
+                                        <td class="p-3">常规 <code>outbound</code> 规则</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">reject</td>
+                                        <td class="p-3 font-semibold text-rose-300">终结（立即结束路由）</td>
+                                        <td class="p-3">依据 <code>method</code>（default/drop）直接重置或静默丢弃连接</td>
+                                        <td class="p-3"><code>outbound.type = "block"</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            正因为 <code>sniff</code> 和 <code>resolve</code> 是非终结动作，它们修改的元数据（例如解析后的 IP 地址、嗅探到的真实域名与协议名称）会实时保存在当前请求的路由上下文中，供紧接其后的每一条规则立即读取。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 黄金流水线编排：sniff &rarr; hijack-dns &rarr; 域名分流 &rarr; resolve &rarr; IP 兜底
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在网关或桌面 TUN 模式下，最容易踩坑的是把 <code>resolve</code> 放在所有规则最顶部，或者把 <code>hijack-dns</code> 放在 <code>sniff</code> 之前。下面给出遵循 sing-box 1.11+ 最佳实践的标准流水线顺序：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">sing-box 1.11+ route.rules 标准流水线范式</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "route": {
+    "rules": [
+      {
+        "port": [22, 3389],
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "action": "sniff",
+        "sniffer": ["http", "tls", "quic", "dns"],
+        "timeout": "150ms"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "rule_set": ["geosite-cn"],
+        "outbound": "direct"
+      },
+      {
+        "rule_set": ["geosite-geolocation-!cn"],
+        "outbound": "proxy"
+      },
+      {
+        "action": "resolve",
+        "strategy": "prefer_ipv4"
+      },
+      {
+        "rule_set": ["geoip-cn"],
+        "outbound": "direct"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true
+  }
+}</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>步骤 1（前置豁免）：</strong>先将内网管理端口（如 22 SSH）或已知直连私网流量放行，防止服务端先发送 Banner 的协议卡在嗅探等待窗口。</li>
+                            <li><strong>步骤 2（非终结嗅探）：</strong>对剩余流量执行 <code>action: "sniff"</code>，识别出 <code>dns</code>、<code>tls</code>、<code>http</code>、<code>quic</code> 载荷并写入元数据。</li>
+                            <li><strong>步骤 3（终结劫持 DNS）：</strong>紧接着匹配 <code>protocol: "dns"</code> 并触发 <code>action: "hijack-dns"</code>，把 DNS 查询直接送进内置 DNS 模块。</li>
+                            <li><strong>步骤 4（先域名后解析）：</strong>优先让 <code>geosite</code> 域名规则完成判断。只有没命中任何域名规则的未知流量，才走到第 6 步触发 <code>action: "resolve"</code> 执行本地 DNS 查询，随后交由 <code>geoip-cn</code> 兜底。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 action: "sniff" 边界细节与 override_destination 取舍
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在默认情况下，<code>action: "sniff"</code> 仅读取连接首包并将识别到的域名写入元数据用于规则匹配，而<strong>不会擅自改写底层连接的原始目标地址</strong>。只有当某条规则涉及透明代理 FakeIP 以外的“纯 IP 入站需还原域名交由远程节点重新解析”时，才需要启用 <code>override_destination: true</code>（或保留在全局入站兼容需求中）。
+                        </p>
+                        <div class="p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2 text-xs sm:text-sm">
+                            <p class="font-bold text-amber-300">工程警示：盲目开启 override_destination 的两类典型故障</p>
+                            <p class="text-slate-300 leading-relaxed">
+                                1. <strong>本地 Nginx / 内网开发调试失灵：</strong>若本地测试脚本向 <code>127.0.0.1:8080</code> 发送带自定义 <code>Host: api.prod.com</code> 的请求，覆盖目标地址会导致代理核心将流量转发给公网真实服务器而非本地端口。<br>
+                                2. <strong>CDN 边缘节点优选失效：</strong>客户端已通过本地优选获取到延迟最低的 Cloudflare 节点 IP，若开启目标覆盖，远程代理端会重新解析该域名并连接到海外常规节点，破坏优选链路。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 action: "resolve" 与 DNS 死锁规避机制
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            将 <code>resolve</code> 拆分为独立动作后，工程上最大的收益是可以精细控制“何时解析、向谁解析、返回哪种协议族”。在配置 <code>action: "resolve"</code> 时，可结合以下关键参数实现按需解析：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">resolve 规则字段</th>
+                                        <th class="p-3 font-semibold">可选值 / 示例</th>
+                                        <th class="p-3 font-semibold">工程作用</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">strategy</td>
+                                        <td class="p-3"><code>prefer_ipv4</code> / <code>prefer_ipv6</code> / <code>ipv4_only</code> / <code>ipv6_only</code></td>
+                                        <td class="p-3">按规则动态控制 A/AAAA 查询策略，避开单栈代理节点无法访问 IPv6 报错</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">server</td>
+                                        <td class="p-3"><code>"dns-local"</code> / <code>"dns-remote"</code></td>
+                                        <td class="p-3">强制本条解析规则走特定 DNS Server 标签（如仅针对国内后缀走本地 DoH）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">disable_cache</td>
+                                        <td class="p-3"><code>true</code> / <code>false</code></td>
+                                        <td class="p-3">针对高频动态变化的内网域名或特定 DDNS 记录跳过内置缓存</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">rewrite_ttl</td>
+                                        <td class="p-3"><code>60</code>（秒）</td>
+                                        <td class="p-3">限制上游返回的超长或超短 TTL，保持分流列表与连接池时效平衡</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要特别留意的是：在 TUN 入站场景下，若客户端机器向系统 DNS 发起请求，该请求已先被 <code>action: "hijack-dns"</code> 捕获并返回结果（如真实 IP 或 FakeIP）；而对于通过 SOCKS5/HTTP 入站发送的带域名请求，则会一直保留域名状态直到触发 <code>action: "resolve"</code> 或最终进入代理出站（由远端节点解析）。因此把 <code>resolve</code> 放在海外域名直行规则之后，才能真正实现“海外域名零本地 DNS 泄漏与零额外 RTT”。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 迁移自检命令与旧版本配置降级排查清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            从 sing-box 1.10.x 迁移到 1.11.0+ 时，内核会在启动日志中打印黄色弃用警告（Deprecation Warning），提示某些旧字段将在 1.12/1.13 中失效。上线前务必通过以下检查流程确认配置完全符合新规范：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">sing-box 配置检查与规则轨迹调试指令</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 1. 验证配置文件语法及 1.11+ Action 合法性
+sing-box check -c /etc/sing-box/config.json
+
+# 2. 检索残留的旧版弃用字段（应全部返回空结果）
+grep -En '"sniff"|"sniff_override_destination"|"domain_strategy"|"type": "dns"' /etc/sing-box/config.json
+
+# 3. 临时以 debug 级别查看单条连接的规则动作跳转过程
+sing-box run -c /etc/sing-box/config.json</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            若在开启 <code>log.level: "debug"</code> 后发现日志出现 <code>match[1] =&gt; sniff</code> 紧接着 <code>match[2] =&gt; hijack-dns</code> 的输出，或常规网页流量依次经历 <code>sniff</code> &rarr; <code>resolve</code> &rarr; <code>route</code>，即表明整个 Action 流水线已在按照预期精确调度。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 sing-box 1.11+ 路由 Action 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：如果仍把旧版 sniff 字段留在入站配置中，sing-box 1.11+ 为什么会发出警告并在未来报错？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">1.11.0 开始 sing-box 将嗅探视为路由阶段的可条件化动作而非入站全局开关，避免所有入站流量无条件阻塞等待首包。残留的 inbound.sniff、sniff_override_destination 与 domain_strategy 在 1.11 系列仍暂保留兼容并输出 Deprecation 日志，但按官方路线图将在 1.12 至 1.13 移除解析，应当及早迁移至 route.rules 动作链。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：什么是路由规则中的非终结动作与终结动作？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">终结动作如 route、reject 和 hijack-dns 在命中规则后会立即结束路由匹配并决定连接去向；非终结动作如 sniff 与 resolve 在执行完协议识别或 DNS 解析并回填连接元数据后，不会终止匹配，而是继续向下遍历后续的 route.rules 规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么 action hijack-dns 建议放在 action sniff 规则之后？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于 TUN 或透明代理截获的流量，最初只有目标端口 53 的五元组信息，内核尚未确认载荷是否为合法 DNS 报文；也有部分客户端使用非标端口发送 DNS 请求。先执行 action sniff 识别出 protocol 为 dns 后，再由紧随其后的 protocol dns 规则触发 hijack-dns，既精准劫持 DNS 又避免误伤非 DNS 53 端口流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在 route.rules 中配置 action sniff 时，override_destination 会产生什么副作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启 override_destination 后，嗅探到的 TLS SNI 或 HTTP Host 会直接覆盖连接原本的目标 IP 地址，导致出站代理直接按域名重新寻址。若遇到某些未在 SNI 填入真实后端域名的前置应用，或本地局域网使用自签 IP 访问却夹带了无关 Host 头，覆盖目标地址会引发连接错位或证书异常，应通过前置规则排除私网段或特定端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：action resolve 与旧版 inbound domain_strategy 的实际调度差异是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">旧版入站配置会对进入该入口的所有域名连接无差别执行 DNS 解析；而在 1.11+ 中，你可以先通过域名规则让明确走代理节点的域名直接路由，仅在进入 IP 规则（如 geoip 或 ip_cidr）前对尚未解析的连接插入一条 action resolve 规则，从而避免给本该远程解析的代理流量平白增加本地 DNS 查询耗时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：使用 action resolve 时如何控制 IPv4 与 IPv6 优先级？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在 action 为 resolve 的规则对象中直接指定 strategy 字段（例如 prefer_ipv4、prefer_ipv6、ipv4_only 或 ipv6_only），并且支持搭配 server 字段指定特定 DNS 标签。这样便能针对流媒体域名或纯 IPv4 落地出口精准设定解析策略，无需全局一刀切。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：旧版配置中的 dns_out 出站类型在 1.11+ 还能继续使用吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">旧版通过 outbound 类型 dns 配合路由规则将 UDP 53 流量导向 dns-out 实现劫持，该模式在 1.11.0 已被标记为弃用，并在后续 1.12 至 1.13 系列中逐步移除。新配置应当删除多余的 dns 类型出站，改用 route.rules 内的 action hijack-dns 完成内嵌 DNS 引擎接管。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：如果一条连接既没匹配到任何显式 route 规则，也没命中 final，会发生什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">route.rules 按照自上而下顺序匹配。若遍历完全部规则仍未命中任何终结动作，核心会自动落入 route.final 指定的兜底出站；如果连 route.final 也未配置，则默认选取出站列表中的第一个 outbound 作为最终出口，因此生产环境务必显式定义 final。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么升级到 sing-box 1.11+ 后，局域网 SSH 或游戏语音出现首包卡顿？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通常是因为第一条 action sniff 规则未设定任何排除条件且设置了较大的 timeout（默认 300ms），而 SSH 或某些私有 UDP 游戏协议属于服务端先发包或非 TLS/HTTP 载荷。嗅探器会阻塞等待首包超时才放行。解决方法是在 sniff 规则之前或内部排除私网 CIDR、22 端口或将嗅探 timeout 合理调低。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何在升级前验证包含 action 流水线的 sing-box 配置文件是否正确？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以使用官方提供的命令行工具执行 sing-box check -c config.json 进行静态语法与字段弃用校验，并通过 sing-box run 前台日志观察开启 debug 级别后每条连接的规则命中轨迹，确认 sniff、hijack-dns 与 resolve 的顺序符合预期。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="sing-box-rule-set-srs-routing-architecture.html" class="text-cyan-400 hover:underline">sing-box rule_set 二进制规则集架构 &rarr;</a>
+                            <a href="mihomo-sniffer-force-dns-mapping-override.html" class="text-cyan-400 hover:underline">Mihomo Sniffer 协议嗅探边界对比 &rarr;</a>
+                            <a href="dns-split-horizon-doh-bootstrap-loop-fix.html" class="text-cyan-400 hover:underline">加密 DNS Bootstrap Loop 环路排查 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海网络架构与客户端避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

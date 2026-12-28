@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>软路由双 WAN 备线切换（光纤主线 + 5G CPE/USB 网卡）下的代理高可用工程：conntrack 清理与策略平滑收敛 - 航线引航</title>
+    <meta name="description" content="解决光纤主线中断切换至 5G 备线后，已有连接仍卡在失效旧 NAT 表项上的故障，配置 mwan3/netifd 热插拔钩子脚本触发 conntrack -F 与核心重载。">
+    <meta name="keywords" content="软路由双 WAN,mwan3 故障转移,5G CPE 备线,USB 网卡热插拔,conntrack -F,netifd hotplug,代理高可用切换">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/router-usb-eth-dongle-backup-wan-failover">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="软路由双 WAN 备线切换（光纤主线 + 5G CPE/USB 网卡）下的代理高可用工程：conntrack 清理与策略平滑收敛 - 航线引航">
+    <meta property="og:description" content="解决光纤主线中断切换至 5G 备线后，已有连接仍卡在失效旧 NAT 表项上的故障，配置 mwan3/netifd 热插拔钩子脚本触发 conntrack -F 与核心重载。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/router-usb-eth-dongle-backup-wan-failover">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "软路由双 WAN 备线切换（光纤主线 + 5G CPE/USB 网卡）下的代理高可用工程：conntrack 清理与策略平滑收敛",
+      "description": "解决光纤主线中断切换至 5G 备线后，已有连接仍卡在失效旧 NAT 表项上的故障，配置 mwan3/netifd 热插拔钩子脚本触发 conntrack -F 与核心重载。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/router-usb-eth-dongle-backup-wan-failover"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么光纤断线并自动切到 5G 备线后，手机和电脑依然无法打开外网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常是因为 Linux 内核的 conntrack 连接跟踪表里仍然保留着断线前通过光纤 WAN 建立的旧 NAT 映射表项。对于长连接或高并发 UDP 流量（如代理隧道本身与 QUIC 连接），只要源端口和目的地址不变，内核仍会按旧路由与旧源地址（SNAT）发送报文，导致数据包卡死在已断开的光纤口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "直接执行 conntrack -F 会不会影响局域网内正在进行的所有连接？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "conntrack -F 会清空整张连接跟踪表，导致短暂的存量连接中断并重建。在生产环境如果只想清除卡在失效主线上的连接，可以使用 conntrack -D -r 或结合旧 WAN IP 的源地址条件精准删除（例如按 reply-dst 精确清理），从而保住内网管理和局部不相关的会话。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么切换成 5G 蜂窝备线后，原本正常的代理客户端却频繁出现 TLS 超时或断流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "5G 蜂窝网络与家用光纤相比，普遍存在 CGNAT 大内网、更小的链路 MTU（常见 1400 至 1440 字节）以及运营商对单端口 UDP 的限速与老化策略。当代理连接沿用主线的 1492 或 1500 字节分片假设，或者长连接未重拨时，极易在 5G 链路发生 PMTU 黑洞导致卡死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "OpenWrt 下使用 USB 手机热点、随身 WiFi 网卡还是外接 5G CPE 做备线更稳定？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "外接独立 5G CPE 通过千兆网口接入软路由副 WAN 口最为稳定，不受主机 USB 供电波动和 RNDIS/CDC_NCM 驱动断连影响；若应急使用 USB 4G/5G 网卡或手机共享网络，务必使用带独立供电的扩展坞并配合 netifd 的接口热插拔监测。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "mwan3 切换备线时，为什么还要调用代理内核 API 断开存量出站连接？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为代理内核（如 Mihomo 或 sing-box）自身维护了到远端机场节点的长连接池、Mux 多路复用或 UDP 会话。即使底层路由器切换了默认网关，代理内核如果不主动关闭旧的出站连接或刷新选路缓存，已有的长连接仍可能尝试沿着旧套接字重传直到超时。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何避免光纤恢复上线瞬间（Failback）再次造成业务剧烈闪断？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在 mwan3 配置中适当调大主线的 up 恢复连续成功次数和检测间隔（例如连续 5 次成功才回切），避免光纤刚重拨时链路尚不稳导致主备反复横跳；并在回切脚本中采用先放行新连接走主线、按需延时清理备线残留的平滑策略。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "双 WAN 场景下，mwan3 的连通性探测目标应该如何挑选才不会误判？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不要只配置单一探测 IP，建议同时填写真实多运营商公共 DNS（如 223.5.5.5 和 119.29.29.29）以及一个海外可达的 TCP/ICMP 地址，并将故障判定阈值设为连续丢包 3 到 5 次。单目标偶尔抽风或禁 Ping 会引起误切换，浪费宝贵的 5G 备线流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 5G 备线按流量计费时，怎样防止软路由后台应用偷跑备线流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在触发切至 5G 备线的 hotplug 钩子脚本中，除了清理 conntrack 之外，还可以同步通过代理内核 API 将自动测速间隔拉长或切换至精简省流策略组，同时暂停路由器上的 PT 下载、Docker 镜像拉取与网盘同步任务。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "mwan3 与代理内核的透明代理（TPROXY / TUN）在路由表上会有冲突吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会有潜在冲突。mwan3 依赖 fwmark 防火墙标记和 ip rule 策略路由决定出站 WAN 口，而 TPROXY 或 TUN 同样会使用防火墙标记或路由表接管局域网流量。工程上必须为两者分配互不重叠的 fwmark 掩码位，并让代理内核自身的出站流量显式由 mwan3 管理出口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "除了双 WAN 故障切换，有没有必要直接用双线路负载均衡提高总带宽？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于跨境代理和办公登录场景，不建议把光纤和 5G 设为同权重的源进源出负载均衡。同一账号或同一次 TLS 会话如果出口公网 IP 在光纤和 5G 之间频繁跳变，极易触发银行、AI 平台与游戏服务器的异地风控拦截，主备容灾模式才是稳妥首选。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">多网容灾与旁路工程</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">多网容灾 · 147</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心栈：OpenWrt / mwan3 / conntrack / netifd</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        软路由双 WAN 备线切换（光纤主线 + 5G CPE/USB 网卡）下的代理高可用工程：conntrack 清理与策略平滑收敛
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解决光纤主线中断切换至 5G 备线后，已有连接仍卡在失效旧 NAT 表项上的故障，配置 mwan3/netifd 热插拔钩子脚本触发 conntrack -F 与核心重载。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么“备线已亮灯，代理却依然全红超时”？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于远程开发、量化交易或居家办公环境，一条光纤宽带加上一台 5G CPE（或应急 USB 网卡）构成的双 WAN 软路由看似已经具备硬件级冗余。然而在实际演练“拔掉光猫网线”时，多数人会遇到一个令人困惑的现象：路由器后台明明显示已切换至 5G 备线，国内 Ping 测试正常，但浏览器打开海外网站、Git 推送以及 SSH 却卡死长达数分钟才恢复。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            造成切换黑洞的核心原因并非备线速度慢，而是<strong>内核连接跟踪表（nf_conntrack）的旧 NAT 粘滞</strong>，叠加<strong>代理内核长连接池与策略路由标记（fwmark）未联动刷新</strong>。本文将拆解双 WAN 故障转移时数据包的真实流向，并给出基于 OpenWrt mwan3 与 netifd 热插拔事件的完整收敛方案。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 双 WAN 切换卡死的根因：conntrack 旧 NAT 粘滞与代理长连接池
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Linux/OpenWrt 路由器上，状态防火墙与 NAT（MASQUERADE）高度依赖 <code>nf_conntrack</code> 表记录五元组状态。当一条流量经由光纤主线（比如 PPPoE 口 <code>pppoe-wan</code>，公网 IP 为 <code>114.x.x.1</code>）建立连接时，内核会在 conntrack 中写入一条预期源地址转换表项，并缓存路由出口信息。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            一旦光纤中断、<code>mwan3</code> 把默认路由与策略权重切到 5G 备线（比如网口 <code>eth2</code>，内网段 <code>192.168.8.100</code>），以下三个层面会同时阻止连接立即恢复：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>已建立的 UDP 与 TCP 隧道表项滞留：</strong>若客户端或代理内核通过 QUIC（Hysteria2 / TUIC）或长连接 TLS 与机场中转机保持高频心跳包，只要应用层持续发包，conntrack 表项的超时计时器就会被不断重置，数据包继续带着旧的 SNAT 源地址或路由缓存试图从已断开或无回程的端口发出，形成长达数分钟的“僵尸流”。</li>
+                            <li><strong>代理内核内部连接池与状态未感知：</strong>Mihomo 或 sing-box 内部的 <code>connections</code> 管理着客户端与落地节点之间的复用隧道。即使主线网卡 Down，应用层的 TCP 超时重传（RTO）可能需要数十秒甚至两分钟才会主动报错关闭。</li>
+                            <li><strong>5G 蜂窝网络物理特性突变：</strong>切到 5G 备线后，链路不仅经历了从有线宽带到无线空口的跳变，还立刻面临 CGNAT、更低的链路 MTU（常为 1400–1440 字节）与运营商 UDP QoS 限制，如果代理未重置 MTU 探测与首选协议，极易发生握手黑洞。相关蜂窝网络 MTU 修复细节可参考 <a href="mobile-cellular-cgnat-mtu-464xlat-ipv6-only-fix.html" class="text-cyan-400 hover:underline">蜂窝网络 CGNAT 与 MTU/464XLAT 适配指南</a>。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 硬件备线接入拓扑选型：5G CPE vs USB 随身网卡
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在软路由环境下，备线接入方式直接决定热插拔事件（hotplug）的可靠性与驱动稳定性。常见三种方案的工程对比如下：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">备线接入形态</th>
+                                        <th class="p-3 font-semibold">接口驱动与协议栈</th>
+                                        <th class="p-3 font-semibold">常见隐患</th>
+                                        <th class="p-3 font-semibold">推荐场景</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">独立 5G CPE（以太网口直连）</td>
+                                        <td class="p-3">标准以太网 NIC（建议 CPE 设为 IP 透传 / Bridge 模式）</td>
+                                        <td class="p-3">若未开桥接会多一层 NAT，但网口物理稳定性极高</td>
+                                        <td class="p-3">工作室、全天候主力软路由首选</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">USB 网卡 / 随身 WiFi（CDC_NCM/QMI）</td>
+                                        <td class="p-3"><code>usb0</code> / <code>wwan0</code>（依赖内核驱动与 ModemManager）</td>
+                                        <td class="p-3">USB 供电不足或过热掉线后接口名可能变化或假死</td>
+                                        <td class="p-3">轻量软路由或出差便携路由器</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">手机 USB 网络共享（RNDIS / iOS）</td>
+                                        <td class="p-3"><code>usbmuxd</code> + <code>ipheth</code> 或 <code>rndis_host</code></td>
+                                        <td class="p-3">手机熄屏休眠可能断供，插拔瞬间触发 netifd 接口重建</td>
+                                        <td class="p-3">临时应急抢修接入</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果采用 USB 网卡或手机共享接入，务必在 <code>/etc/config/network</code> 中配合 <code>option metric '20'</code>（主线设为 <code>10</code>）管理路由优先级，并确保关闭 USB 端口的自动挂起省电模式，防止空闲时网卡被内核休眠。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 mwan3 与透明代理（TPROXY / TUN）的防冲突边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            许多双 WAN 用户遇到“开代理后备线完全不生效”的问题，本质上是 <strong>mwan3 与透明代理各自争夺 fwmark 标记与策略路由表（ip rule）</strong>。两者的流量流向必须清晰解耦：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理接管模式</th>
+                                        <th class="p-3 font-semibold">与 mwan3 的交互路径</th>
+                                        <th class="p-3 font-semibold">关键避坑配置</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">TUN 虚拟网卡模式</td>
+                                        <td class="p-3">局域网流量先入 TUN，再由代理内核自身 socket 发起出站连接</td>
+                                        <td class="p-3">需将代理进程自身的 <code>routing-mark</code> 避开 mwan3 的标记掩码（如 <code>0x3f00</code>），让出站连接正常匹配 mwan3 主路由表切换</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">nftables fw4 TPROXY 模式</td>
+                                        <td class="p-3">防火墙预路由链（prerouting）直接打标记劫持送入代理监听端口</td>
+                                        <td class="p-3">必须确保 TPROXY 规则优先级高于 mwan3 标记链，否则直连/代理分流错乱；同时避免 mwan3 覆盖代理发往节点 IP 的标记</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            有关 OpenWrt 下 fw4 与透明代理劫持链路的底层逻辑，建议结合 <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt Mihomo TPROXY 与 TUN 模式对比</a> 以及 <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">nftables fw4 透明代理劫持工程指南</a> 进行排查。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 精准触发 conntrack 清理与 mwan3 热插拔联动脚本
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在配置好主备成员与策略后，实现“秒级无卡顿切换”的核心在于两个动作：第一，利用 <code>/etc/mwan3.user</code> 或 <code>/etc/hotplug.d/iface/</code> 在主线 <code>disconnected</code> / 备线 <code>connected</code> 事件发生时，立即清理失效旧路由上的 conntrack 状态表；第二，通知本机代理内核主动断开滞留的旧出站会话并刷新节点测速。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">OpenWrt mwan3 事件钩子脚本：/etc/mwan3.user</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>#!/bin/sh
+# OpenWrt mwan3 状态变更触发脚本
+# 系统传入环境变量：ACTION (ifup/ifdown/connected/disconnected), INTERFACE, DEVICE
+
+logger -t mwan3-failover "mwan3 action: $ACTION"
+logger -t mwan3-failover "mwan3 interface: $INTERFACE"
+
+# 仅在主线断线(disconnected)或备线接管(connected)时收敛状态
+case "$ACTION" in
+    disconnected|connected)
+        # 1. 强制清理内核连接跟踪表，解除旧 WAN SNAT 粘滞（按需可加 -s/-d 缩小范围）
+        if command -v conntrack &gt;/dev/null 2&gt;&amp;1; then
+            conntrack -F
+            logger -t mwan3-failover "Flushed nf_conntrack table on $INTERFACE"
+        fi
+
+        # 2. 通过 Mihomo / Clash REST API 断开所有存量活跃出站隧道，迫使新连接立即走新路由
+        API_SECRET="YOUR_API_SECRET"
+        if command -v curl &gt;/dev/null 2&gt;&amp;1; then
+            curl -s -X DELETE "http://127.0.0.1:9090/connections" \
+                -H "Authorization: Bearer $API_SECRET" &gt;/dev/null 2&gt;&amp;1
+            logger -t mwan3-failover "Closed stale proxy connections via Clash API"
+        fi
+        ;;
+esac</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果备线使用的是 USB 网卡且平时可能处于插拔状态，<code>netifd</code> 的接口事件往往早于 <code>mwan3</code> 探测周期响应。此时可以补充一份轻量 <code>/etc/hotplug.d/iface/99-usb-wan-sync</code> 脚本，在主线（<code>wan</code>）出现 <code>ifdown</code> 或 USB 网卡（<code>usbwan</code>）出现 <code>ifup</code> 时，同步下发默认路由刷新与 <code>conntrack</code> 清理指令，从而把断网感知时间压缩到 2 秒以内。关于 <code>nf_conntrack</code> 表本身的参数调优与表满隐患，可参阅 <a href="linux-conntrack-table-full-nf-conntrack-tuning.html" class="text-cyan-400 hover:underline">Linux conntrack 连接跟踪表调优指南</a>。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 主线恢复平滑回切与 5G 备线流量保护策略
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            故障转移（Failover）解决了“不断网”，但工程设计如果忽略了<strong>故障回切（Failback）的防抖动与备线防偷跑</strong>，反而会在主线恢复时制造二次中断，或者在夜间不知不觉耗尽 5G 流量套餐。建议落实以下四项收敛基线：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>拉长主线恢复确认窗口：</strong>在 <code>/etc/config/mwan3</code> 中，把主线成员的 <code>down</code> 设为连续失败 <code>3</code> 次（约 9–15 秒快速切备线），而把 <code>up</code> 设为连续成功 <code>6</code> 到 <code>8</code> 次（约 30–60 秒确认光纤真正稳定再回切），防止光猫重新拨号震荡期导致主备反复切换。</li>
+                            <li><strong>启用多目标探测防止单点误切：</strong>探测地址至少包含 2 个国内权威公共 IP（如 <code>223.5.5.5</code>、<code>119.29.29.29</code>）和 1 个海外节点，并设置 <code>reliability '1'</code>，只要任意 1 个目标可达即视为线路存活。</li>
+                            <li><strong>备线期降级测速与协议切换：</strong>在 <code>mwan3.user</code> 检测到主线 <code>disconnected</code> 进入 5G 备线阶段时，可以通过 API 自动将自动测速组切换为低带宽消耗的 TCP 单通道节点，避免 Hysteria2 等高并发 UDP 协议在 5G CGNAT 下触发运营商限速，同时暂停下载机（Aria2 / qBittorrent）任务。</li>
+                            <li><strong>保留精细化定向删表能力：</strong>若软路由同时承载内网 NAS 持久化管理会话，不希望 <code>conntrack -F</code> 一刀切中断内网 SSH，可用定向命令仅清除发往旧 WAN 口源地址的流表项。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">精准按接口/旧公网 IP 清理 conntrack 而不影响内网会话</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 仅删除所有走旧公网 IP (假设为 114.240.10.25) 出去的 NAT 连接表项，保留局域网内网互访会话
+OLD_WAN_IP="114.240.10.25"
+conntrack -D --reply-dst "${OLD_WAN_IP}" 2&gt;/dev/null
+
+# 查看 mwan3 当前各接口健康状态与路由追踪摘要
+mwan3 status</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            通过“低延迟断线检测 + 定向 conntrack 清理 + 代理 API 会话重置 + 稳健回切防抖”四层闭环，即使在物理光纤意外被挖断或光猫重拨期间，局域网内的跨境办公、AI 对话与代码推送也能在数秒内完成平滑收敛，同时把 5G 备线流量损耗控制在最小范围。更多全局网关拓扑与多线灾备设计可继续阅读 <a href="2027-long-term-proxy-stack-architecture-blueprint.html" class="text-cyan-400 hover:underline">2027 高可用跨境网络分层架构蓝图</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 双 WAN 容灾与 conntrack 清理常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么光纤断线并自动切到 5G 备线后，手机和电脑依然无法打开外网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常是因为 Linux 内核的 conntrack 连接跟踪表里仍然保留着断线前通过光纤 WAN 建立的旧 NAT 映射表项。对于长连接或高并发 UDP 流量（如代理隧道本身与 QUIC 连接），只要源端口和目的地址不变，内核仍会按旧路由与旧源地址（SNAT）发送报文，导致数据包卡死在已断开的光纤口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：直接执行 conntrack -F 会不会影响局域网内正在进行的所有连接？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">conntrack -F 会清空整张连接跟踪表，导致短暂的存量连接中断并重建。在生产环境如果只想清除卡在失效主线上的连接，可以使用 conntrack -D -r 或结合旧 WAN IP 的源地址条件精准删除（例如按 reply-dst 精确清理），从而保住内网管理和局部不相关的会话。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么切换成 5G 蜂窝备线后，原本正常的代理客户端却频繁出现 TLS 超时或断流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">5G 蜂窝网络与家用光纤相比，普遍存在 CGNAT 大内网、更小的链路 MTU（常见 1400 至 1440 字节）以及运营商对单端口 UDP 的限速与老化策略。当代理连接沿用主线的 1492 或 1500 字节分片假设，或者长连接未重拨时，极易在 5G 链路发生 PMTU 黑洞导致卡死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：OpenWrt 下使用 USB 手机热点、随身 WiFi 网卡还是外接 5G CPE 做备线更稳定？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">外接独立 5G CPE 通过千兆网口接入软路由副 WAN 口最为稳定，不受主机 USB 供电波动和 RNDIS/CDC_NCM 驱动断连影响；若应急使用 USB 4G/5G 网卡或手机共享网络，务必使用带独立供电的扩展坞并配合 netifd 的接口热插拔监测。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：mwan3 切换备线时，为什么还要调用代理内核 API 断开存量出站连接？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为代理内核（如 Mihomo 或 sing-box）自身维护了到远端机场节点的长连接池、Mux 多路复用或 UDP 会话。即使底层路由器切换了默认网关，代理内核如果不主动关闭旧的出站连接或刷新选路缓存，已有的长连接仍可能尝试沿着旧套接字重传直到超时。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何避免光纤恢复上线瞬间（Failback）再次造成业务剧烈闪断？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在 mwan3 配置中适当调大主线的 up 恢复连续成功次数和检测间隔（例如连续 5 次成功才回切），避免光纤刚重拨时链路尚不稳导致主备反复横跳；并在回切脚本中采用先放行新连接走主线、按需延时清理备线残留的平滑策略。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：双 WAN 场景下，mwan3 的连通性探测目标应该如何挑选才不会误判？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不要只配置单一探测 IP，建议同时填写真实多运营商公共 DNS（如 223.5.5.5 和 119.29.29.29）以及一个海外可达的 TCP/ICMP 地址，并将故障判定阈值设为连续丢包 3 到 5 次。单目标偶尔抽风或禁 Ping 会引起误切换，浪费宝贵的 5G 备线流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 5G 备线按流量计费时，怎样防止软路由后台应用偷跑备线流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在触发切至 5G 备线的 hotplug 钩子脚本中，除了清理 conntrack 之外，还可以同步通过代理内核 API 将自动测速间隔拉长或切换至精简省流策略组，同时暂停路由器上的 PT 下载、Docker 镜像拉取与网盘同步任务。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：mwan3 与代理内核的透明代理（TPROXY / TUN）在路由表上会有冲突吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会有潜在冲突。mwan3 依赖 fwmark 防火墙标记和 ip rule 策略路由决定出站 WAN 口，而 TPROXY 或 TUN 同样会使用防火墙标记或路由表接管局域网流量。工程上必须为两者分配互不重叠的 fwmark 掩码位，并让代理内核自身的出站流量显式由 mwan3 管理出口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：除了双 WAN 故障切换，有没有必要直接用双线路负载均衡提高总带宽？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于跨境代理和办公登录场景，不建议把光纤和 5G 设为同权重的源进源出负载均衡。同一账号或同一次 TLS 会话如果出口公网 IP 在光纤和 5G 之间频繁跳变，极易触发银行、AI 平台与游戏服务器的异地风控拦截，主备容灾模式才是稳妥首选。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="linux-conntrack-table-full-nf-conntrack-tuning.html" class="text-cyan-400 hover:underline">Linux conntrack 连接跟踪表调优指南 &rarr;</a>
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt Mihomo TPROXY 与 TUN 模式对比 &rarr;</a>
+                            <a href="proxy-provider-healthcheck-timeout-interval.html" class="text-cyan-400 hover:underline">Proxy-Provider 轮询与偷跑流量治理 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

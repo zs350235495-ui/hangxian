@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Android 14+ 私人 DNS（DoT）、工作资料与分身应用网络隔离：解决双开沙盒走不出代理的内核限制 - 航线引航</title>
+    <meta name="description" content="解释 Android 每个 UserId 独立分配 VpnService 作用域导致的双开/工作资料断网现象，以及系统私人 DNS 抢先 DoT 查询导致 FakeIP 失效的排查。">
+    <meta name="keywords" content="Android 工作资料代理,Android 双开断网,Android 私人 DNS DoT,VpnService UserId 隔离,FakeIP 失效,Android 14 代理">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/android-work-profile-private-dns-conflict">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Android 14+ 私人 DNS（DoT）、工作资料与分身应用网络隔离：解决双开沙盒走不出代理的内核限制 - 航线引航">
+    <meta property="og:description" content="解释 Android 每个 UserId 独立分配 VpnService 作用域导致的双开/工作资料断网现象，以及系统私人 DNS 抢先 DoT 查询导致 FakeIP 失效的排查。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/android-work-profile-private-dns-conflict">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Android 14+ 私人 DNS（DoT）、工作资料与分身应用网络隔离：解决双开沙盒走不出代理的内核限制",
+      "description": "解释 Android 每个 UserId 独立分配 VpnService 作用域导致的双开/工作资料断网现象，以及系统私人 DNS 抢先 DoT 查询导致 FakeIP 失效的排查。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/android-work-profile-private-dns-conflict"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么主空间开启了代理 VPN，工作资料（Work Profile）或应用双开里的 App 还是直连或断网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 基于 Linux 多用户机制实现工作资料、隐私空间及国产系统的应用双开（常见独立 UserId 如 10、999）。在系统框架 ConnectivityManager 的策略路由模型里，VpnService 创建的 TUN 隧道默认只作用于发起它的当前 UserId 的 UID 范围，不会自动跨越用户边界接管其他 UserId 沙盒里的应用流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Android 系统里的工作资料、隐私空间和应用双开有什么本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "工作资料（Managed Profile）和隐私空间（Private Space）遵循 AOSP 多用户隔离标准，各自拥有独立的用户 ID 与应用列表，理论上支持在对应空间内单独安装并激活一套独立的 VpnService（或由管理员控制）。而部分国产 ROM 的应用分身（UserId 999）只共享底层框架而不允许用户安装完整网络服务，或系统默认把 999 号用户的网络规则排在主 VPN 范围外。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在工作资料或双开沙盒里再安装一个代理客户端能与主空间同时开启吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以。Android 内核支持不同 UserId 各自绑定一个活跃的 VpnService。在工作资料（如 Island、Shelter 或企业容器）内部安装独立的代理软件并启动后，两个空间的流量会各自进入所属 TUN 网卡互不抢占。但需注意手机整体内存与耗电开销加倍，且部分手机厂商系统会强行限制副空间后台保活。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启 Android 系统的私人 DNS（Private DNS）后，代理规则经常失灵或打不开网页？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 9+ 引入的私人 DNS 使用基于 TLS 853 端口的 DoT 协议，由系统守护进程 netd 在操作系统底层直接向上游发起解析。开启“自动”或“指定私人 DNS 主机名”后，netd 发出的 853 加密查询在经过代理 TUN 时可能被当成普通加密 TCP 连接转发或绕过，彻底架空代理内核对 53 端口的 FakeIP 映射与域名拦截分流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "系统私人 DNS 设为“自动”比“指定域名”安全吗？开代理时应该如何设置？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "都不建议在运行本地代理 TUN 时开启。即使设为“自动”，只要路由器或当前基站下发的 DNS 支持 DoT 探测，Android netd 依然会机会性升级为 853 端口 DoT 请求，导致部分域名脱离 FakeIP 控制。使用代理软件时，应当将系统设置里的私人 DNS 明确改为“关闭”，把 DoT/DoH 加密解析权完全交回代理内核统一调度。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果不关闭系统私人 DNS，代理软件只拦截 853 端口能解决 FakeIP 失效吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "仅能作为妥协补救。如果在代理内核中拦截并拒绝 TCP 853 端口，netd 在私人 DNS 模式处于“自动”时会退回普通 UDP 53 查询，从而恢复 FakeIP 接管；但如果用户设置的是“指定私人 DNS 提供商主机名”（严格模式），拦截 853 端口后系统不会降级，而是直接报无网络连接导致全机断网。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "分应用代理（Per-App Proxy）黑名单里为什么找不到双开后的分身应用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "普通无 Root 权限的代理客户端通过 PackageManager 查询当前 UserId 下的已安装应用列表。当分身应用运行在 UserId 999 或 UserId 10 时，主空间的代理应用通常缺乏跨用户查询权限（INTERACT_ACROSS_USERS），因此无法在 UI 列表里勾选分身应用，也无法对其精确设置白名单或绕过规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "已 Root 的 Android 设备能否让全机所有 UserId 空间共享同一条代理隧道？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以。在 Root 模式下（例如通过 Magisk 或 KernelSU 模块配合 Box for Root、sing-box 透明代理），代理内核直接在底层操作 Linux iptables/nftables TPROXY 与 ip rule 策略路由，绕开了上层 Java 框架 VpnService 按 UserId 切分 UID 范围的限制，天然覆盖主空间、双开分身与工作资料的全部流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开了本地代理后，Android 状态栏一直显示感叹号提示“当前网络无法访问互联网”？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 的 Captive Portal 网络连通性检测（如访问 gstatic.com 检测路径）有时由系统核心 UID 发起，或受分应用绕过规则与 DNS 延迟影响。如果代理节点未通或规则拦截了检测域名，系统会把 Wi-Fi 标记为无网络并拒绝切换走流量。可检查系统域名放行状态，或者确认节点连通后再重连网络。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Android 14 与 15 对后台 VpnService 和隐私空间的网络控制有哪些新变化？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android 14 严格限制了后台网络访问，处于冻结缓存状态的 App 会失去网络套接字权限，部分未适配前台服务类型的代理组件更易被休眠；Android 15 原生引入的隐私空间（Private Space）作为独立配置文件运行，锁定该空间时其内部的 VPN 会随用户停止而被系统销毁，需要重新解锁才能恢复隧道。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">Android 内核隔离</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Android 隔离 · 119</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：UserId / VpnService / Private DNS DoT</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Android 14+ 私人 DNS（DoT）、工作资料与分身应用网络隔离：解决双开沙盒走不出代理的内核限制
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解释 Android 每个 UserId 独立分配 VpnService 作用域导致的双开/工作资料断网现象，以及系统私人 DNS 抢先 DoT 查询导致 FakeIP 失效的排查。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：主空间代理稳如泰山，为什么“分身”与“私人 DNS”却频频掉链？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在 Android 14/15 设备上，很多用户会遇到两个看似玄学、实则完全受制于系统内核策略的网络故障：第一，明明主空间已经开启了 v2rayNG、NekoBox 或 Mihomo 代理，但<strong>工作资料（Work Profile）</strong>、<strong>隐私空间（Private Space）</strong>或国产手机自带的<strong>应用双开分身</strong>里的 App 要么完全走直连，要么直接断网；第二，手机打开“私人 DNS”后，原本顺畅的 <strong>FakeIP 分流规则突然失灵</strong>，海外网站连带内网域名一并报错。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这背后分别对应 Android Linux 内核的 <strong>多用户 UID 策略路由作用域</strong>，以及系统网络守护进程 <code>netd</code> 的 <strong>DoT 853 抢跑机制</strong>。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 UserId 与 VpnService 策略路由：为什么分身应用走不出代理？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Android 并不是依靠普通的全局路由表 <code>0.0.0.0/0</code> 来强行接管所有 App 流量的。每当一个普通代理客户端调用 <code>VpnService.Builder</code> 创建虚拟网卡（如 <code>tun0</code>）时，系统的 <code>ConnectivityService</code> 和 <code>netd</code> 会专门为<strong>发起 VPN 的当前 UserId</strong> 生成一条带 UID 区间限制的 Linux 策略路由（<code>ip rule</code>）。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Android 的多用户架构里，主用户的 ID 是 <code>0</code>（应用 UID 为 <code>10000–19999</code>）；工作资料或隐私空间通常是 UserId <code>10</code> 或 <code>11</code>（UID 为 <code>1010000+</code>）；而小米、OPPO、vivo、华为等系统的“应用双开/分身”则会创建一个隐藏的 UserId <code>999</code>（UID 为 <code>99910000+</code>）。由于 <code>ip rule</code> 明确限定了 UID 匹配区间，<strong>主空间的 VpnService 天然无法覆盖 UserId 10 或 999 的数据包</strong>。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">沙盒隔离形态</th>
+                                        <th class="p-3 font-semibold">典型 UserId 与 UID 段</th>
+                                        <th class="p-3 font-semibold">主空间 VpnService 覆盖与破局方式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">工作资料（Work Profile） / Island</td>
+                                        <td class="p-3"><code>UserId 10+</code>（<code>1010000+</code>）</td>
+                                        <td class="p-3">主空间 VPN 默认不生效；可在工作资料内部安装并独立启动第二个代理客户端</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">国产 ROM 应用双开（分身）</td>
+                                        <td class="p-3"><code>UserId 999</code>（<code>99910000+</code>）</td>
+                                        <td class="p-3">部分厂商放开主 VPN 共享开关；若未放开，无 Root 时难以独自挂代理，Root 下可用 TPROXY 全局穿透</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Android 15 隐私空间（Private Space）</td>
+                                        <td class="p-3">独立私有 Profile ID</td>
+                                        <td class="p-3">空间锁定后后台 VPN 进程会被强制停止，需在隐私空间内单独运行代理或改用路由器旁路网关</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 无 Root 与 Root 环境下的多空间代理解决路径
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            面对被 UserId 隔离开的双开应用和工作容器，不同权限级别的设备有完全不同的工程解法：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>工作资料双开独立 TUN 方案（免 Root）：</strong>AOSP 框架允许每个独立用户空间各自运行一条 VPN。你只需用 <code>adb</code> 或 Island / Shelter 把 v2rayNG、NekoBox 或 Clash Meta 克隆安装到工作资料里，两个空间的 VPN 即可并行挂在系统里互不打架。进阶玩法是主空间跑核心代理并开放局域网/本地混合端口，工作资料里的轻量客户端仅配置指向 <code>127.0.0.1</code> 的 SOCKS5 出站（需系统允许回环跨用户可达，否则各自连机场节点更稳）。</li>
+                            <li><strong>国产双开系统设置检查：</strong>部分 ROM（如部分 HyperOS/ColorOS 版本）在分身设置或 VPN 权限下提供了“分身应用继承主空间 VPN”的选项，或需要手动开启内核级“允许绕过/共享 VPN”。</li>
+                            <li><strong>Root TPROXY 透明代理（最彻底）：</strong>若已取得 Root 权限，使用 Magisk / KernelSU 挂载 Box for Root，直接用 Linux <code>iptables</code> / <code>nftables</code> 配合全局 <code>ip rule</code> 劫持整机全部出站网卡流量。由于内核层策略路由不按 Android Java 层 UserId 过滤，主空间、UserId 999 双开分身乃至 adb shell 进程都会统统落入同一条代理隧道。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-cyan-300">通过 ADB 查看当前设备上的多用户 ID 与策略路由作用域（排查用）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 列出所有用户空间（例如 0: 主空间, 10: 工作资料, 999: 应用双开）
+adb shell pm list users
+
+# 查看 Linux 内核策略路由中的 UID 区间与 tun0 路由表绑定关系
+adb shell ip rule show</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 私人 DNS（DoT 853）抢跑机理与 FakeIP 失效排查
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            解决了跨空间流量归属，另一个高频深坑就是 Android 9 起内置的系统级<strong>“私人 DNS（Private DNS）”</strong>。当用户在系统设置里选择“自动”或手动填入如 <code>dns.alidns.com</code>、<code>dns.google</code> 时，系统守护进程 <code>netd</code> 会绕过常规 UDP 53 链路，直接由系统特权 UID 向目标服务器发起 <strong>TCP 853 端口的 DNS-over-TLS（DoT）</strong>加密查询。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            这会直接破坏代理内核的两个核心机制：
+                        </p>
+                        <ol class="list-decimal pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>FakeIP 彻底失效：</strong>因为 <code>netd</code> 走的是 TCP 853 加密连接而非明文 UDP 53，代理内核的 DNS 入站根本收不到域名请求，也就无法返回 <code>198.18.0.0/16</code> 的虚拟 IP。App 拿到了公网真实 IP（甚至被国内 DoT 污染的 IP）后直接向 <code>tun0</code> 发起连接。</li>
+                            <li><strong>回环死锁与无网断流：</strong>在“指定私人 DNS 主机名”严格模式下，如果你在代理配置中屏蔽了 853 端口，或者代理尚未连通前需要解析代理服务器域名本身，<code>netd</code> 就会陷入解析死锁，系统状态栏直接弹出“私人 DNS 服务器无法访问”并切断全机网络。</li>
+                        </ol>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 私人 DNS 三种状态的实际影响与代理规则兜底
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">系统私人 DNS 模式</th>
+                                        <th class="p-3 font-semibold">底层 <code>netd</code> 行为</th>
+                                        <th class="p-3 font-semibold">与代理客户端（FakeIP / Sniffer）兼容性</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">关闭（推荐）</td>
+                                        <td class="p-3">全部 DNS 请求通过标准 UDP 53 落入 <code>tun0</code></td>
+                                        <td class="p-3">100% 兼容。加密 DNS 职责全权交由代理内核自身的 DoH / DoQ 模块完成</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">自动（机会性 DoT）</td>
+                                        <td class="p-3">若当前 Wi-Fi/蜂窝 DNS 支持 DoT，则优先走 TCP 853，失败后回退 UDP 53</td>
+                                        <td class="p-3">不稳定。可在代理规则里 <code>REJECT</code> TCP 853 迫使其每次都回退至 53 端口</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">指定私人 DNS 主机名</td>
+                                        <td class="p-3">强制走 TCP 853；853 不通时绝不回退 53，直接报断网</td>
+                                        <td class="p-3">极易与 FakeIP 冲突，且代理节点域名解析时极易出现依赖循环，应当避免使用</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">sing-box / Mihomo 中屏蔽系统机会性 DoT（TCP 853）规则兜底示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># Mihomo 规则：当系统“私人 DNS”处于自动模式时，拒绝 TCP 853 迫使其退回 UDP 53
+rules:
+  - AND,((NETWORK,TCP),(DST-PORT,853)),REJECT
+
+# sing-box route.rules 对应配置：
+# { "network": "tcp", "port": 853, "action": "reject" }</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Android 14+ 后台冻结与多空间稳定运行最佳实践
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            除了 UserId 隔离与 DoT 冲突，Android 14 及以上版本大幅收紧了后台进程网络配额（App Standby Buckets 与 Cached App Freezer）。如果代理核心本身被系统归入受限电池策略，即便前台应用走着代理，几分钟后也会发现长连接被悄悄掐断。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>电池优化设为“无限制”：</strong>必须对主空间与工作资料中的代理应用均关闭电池优化，并允许后台自启动与关联启动。</li>
+                            <li><strong>关闭局域网“私人 DNS”同时配置代理内核国内 DoH：</strong>不要担心关闭系统私人 DNS 会降低国内直连解析安全性，在 sing-box 或 Mihomo 的 <code>direct</code> DNS 槽位填入阿里或腾讯的 DoH 地址，同样可以全程加密且不破坏 FakeIP。</li>
+                            <li><strong>家庭环境直接上旁路网关：</strong>若手机长期需要同时运行多个工作资料和双开分身且不想在手机上维护多套代理，最省电稳定的方式是由局域网软路由（OpenWrt / Linux sing-box）统一做透明网关接管，完全规避移动端框架层的 UserId 隔离限制。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Android 工作资料与私人 DNS 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么主空间开启了代理 VPN，工作资料（Work Profile）或应用双开里的 App 还是直连或断网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 基于 Linux 多用户机制实现工作资料、隐私空间及国产系统的应用双开（常见独立 UserId 如 10、999）。在系统框架 ConnectivityManager 的策略路由模型里，VpnService 创建的 TUN 隧道默认只作用于发起它的当前 UserId 的 UID 范围，不会自动跨越用户边界接管其他 UserId 沙盒里的应用流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Android 系统里的工作资料、隐私空间和应用双开有什么本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">工作资料（Managed Profile）和隐私空间（Private Space）遵循 AOSP 多用户隔离标准，各自拥有独立的用户 ID 与应用列表，理论上支持在对应空间内单独安装并激活一套独立的 VpnService（或由管理员控制）。而部分国产 ROM 的应用分身（UserId 999）只共享底层框架而不允许用户安装完整网络服务，或系统默认把 999 号用户的网络规则排在主 VPN 范围外。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在工作资料或双开沙盒里再安装一个代理客户端能与主空间同时开启吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以。Android 内核支持不同 UserId 各自绑定一个活跃的 VpnService。在工作资料（如 Island、Shelter 或企业容器）内部安装独立的代理软件并启动后，两个空间的流量会各自进入所属 TUN 网卡互不抢占。但需注意手机整体内存与耗电开销加倍，且部分手机厂商系统会强行限制副空间后台保活。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么开启 Android 系统的私人 DNS（Private DNS）后，代理规则经常失灵或打不开网页？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 9+ 引入的私人 DNS 使用基于 TLS 853 端口的 DoT 协议，由系统守护进程 netd 在操作系统底层直接向上游发起解析。开启“自动”或“指定私人 DNS 主机名”后，netd 发出的 853 加密查询在经过代理 TUN 时可能被当成普通加密 TCP 连接转发或绕过，彻底架空代理内核对 53 端口的 FakeIP 映射与域名拦截分流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：系统私人 DNS 设为“自动”比“指定域名”安全吗？开代理时应该如何设置？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">都不建议在运行本地代理 TUN 时开启。即使设为“自动”，只要路由器或当前基站下发的 DNS 支持 DoT 探测，Android netd 依然会机会性升级为 853 端口 DoT 请求，导致部分域名脱离 FakeIP 控制。使用代理软件时，应当将系统设置里的私人 DNS 明确改为“关闭”，把 DoT/DoH 加密解析权完全交回代理内核统一调度。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如果不关闭系统私人 DNS，代理软件只拦截 853 端口能解决 FakeIP 失效吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">仅能作为妥协补救。如果在代理内核中拦截并拒绝 TCP 853 端口，netd 在私人 DNS 模式处于“自动”时会退回普通 UDP 53 查询，从而恢复 FakeIP 接管；但如果用户设置的是“指定私人 DNS 提供商主机名”（严格模式），拦截 853 端口后系统不会降级，而是直接报无网络连接导致全机断网。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：分应用代理（Per-App Proxy）黑名单里为什么找不到双开后的分身应用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">普通无 Root 权限的代理客户端通过 PackageManager 查询当前 UserId 下的已安装应用列表。当分身应用运行在 UserId 999 或 UserId 10 时，主空间的代理应用通常缺乏跨用户查询权限（INTERACT_ACROSS_USERS），因此无法在 UI 列表里勾选分身应用，也无法对其精确设置白名单或绕过规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：已 Root 的 Android 设备能否让全机所有 UserId 空间共享同一条代理隧道？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以。在 Root 模式下（例如通过 Magisk 或 KernelSU 模块配合 Box for Root、sing-box 透明代理），代理内核直接在底层操作 Linux iptables/nftables TPROXY 与 ip rule 策略路由，绕开了上层 Java 框架 VpnService 按 UserId 切分 UID 范围的限制，天然覆盖主空间、双开分身与工作资料的全部流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么开了本地代理后，Android 状态栏一直显示感叹号提示“当前网络无法访问互联网”？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 的 Captive Portal 网络连通性检测（如访问 gstatic.com 检测路径）有时由系统核心 UID 发起，或受分应用绕过规则与 DNS 延迟影响。如果代理节点未通或规则拦截了检测域名，系统会把 Wi-Fi 标记为无网络并拒绝切换走流量。可检查系统域名放行状态，或者确认节点连通后再重连网络。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：Android 14 与 15 对后台 VpnService 和隐私空间的网络控制有哪些新变化？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Android 14 严格限制了后台网络访问，处于冻结缓存状态的 App 会失去网络套接字权限，部分未适配前台服务类型的代理组件更易被休眠；Android 15 原生引入的隐私空间（Private Space）作为独立配置文件运行，锁定该空间时其内部的 VPN 会随用户停止而被系统销毁，需要重新解锁才能恢复隧道。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="v2rayng-android-per-app-proxy-vpnservice-battery.html" class="text-cyan-400 hover:underline">v2rayNG 分应用代理与 VpnService 机制详解 &rarr;</a>
+                            <a href="nekobox-sing-box-android-tun-mtu-plugin.html" class="text-cyan-400 hover:underline">NekoBox / sing-box 安卓端 TUN 与 MTU 调优 &rarr;</a>
+                            <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">FakeIP vs Redir-Host 防泄漏原理对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">移动端代理避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

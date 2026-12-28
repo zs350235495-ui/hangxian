@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>多 IP / 双网卡 VPS 出站源地址精准绑定：sing-box inet4_bind_address、routing_mark 与多 IP 解锁分离 - 航线引航</title>
+    <meta name="description" content="当一台落地机同时挂载机房常规 IP（用于管理与大流量下载）和双 ISP 原生解锁 IP 时，如何在核心内部将特定域名精准映射至指定源 IP 出口，并配合 Linux 策略路由消除非对称回包丢包。">
+    <meta name="keywords" content="多IP VPS 出站绑定,sing-box inet4_bind_address,routing_mark,Xray sendThrough,双网卡策略路由,ip rule from,原生IP解锁分流">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/multi-nic-vps-outbound-bind-source-ip-routing">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="多 IP / 双网卡 VPS 出站源地址精准绑定：sing-box inet4_bind_address、routing_mark 与多 IP 解锁分离 - 航线引航">
+    <meta property="og:description" content="剖析多 IP 落地机在 sing-box、Xray-core 与 Linux 内核态策略路由下的源地址绑定机制，实现日常大流量与解锁流量的精准出口隔离。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/multi-nic-vps-outbound-bind-source-ip-routing">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "多 IP / 双网卡 VPS 出站源地址精准绑定：sing-box inet4_bind_address、routing_mark 与多 IP 解锁分离",
+      "description": "当一台落地机同时挂载机房常规 IP（用于管理与大流量下载）和双 ISP 原生解锁 IP 时，如何在核心内部将特定域名精准映射至指定源 IP 出口，并配合 Linux 策略路由消除非对称回包丢包。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/multi-nic-vps-outbound-bind-source-ip-routing"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么双网卡 VPS 只在 sing-box 中配置 inet4_bind_address 依然可能出现外网不通？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在应用层绑定源地址仅决定数据包的源 IP 字段，但内核查询主路由表时依然会默认从优先级最高的默认网关网卡发出。如果副网卡属于独立网段且拥有独立的网关和策略路由缺失，带有副网卡源地址的报文从主网卡发出后，上游机房路由器通常会因防源地址欺骗校验（uRPF）直接丢弃，或导致非对称回包。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 中的 bind_interface 与 inet4_bind_address 有何本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "bind_interface 底层调用 Linux 的 SO_BINDTODEVICE 套接字选项，强制数据包从指定物理或虚拟网卡发出，同时受限于需要内核权限且不指定同一网卡上的多 IP 之一；而 inet4_bind_address 执行显式 bind 系统调用固定源 IPv4 地址，更适合单网卡挂载多个辅助 IP 的多 IP 落地机场景。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在单网卡多 IP 场景下，如果将解锁 IP 绑定在同接口副地址，需要额外配策略路由吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果主 IP 与附加解锁 IP 处于同一子网且共用同一个默认网关，内核出站均经由同一网卡与同一网关，仅配置 inet4_bind_address 或 Xray sendThrough 即可正常通讯。若附加 IP 来自完全不同的子网与不同网关，则必须配合 Linux ip rule from 规则指向对应子网的独立路由表。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "sing-box 的 routing_mark 参数在出站规则中扮演什么角色？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "routing_mark 会在内核为出站 Socket 打上 SO_MARK 防火墙标记。与直接绑定源 IP 不同，它把选路决策交回给 Linux 内核的 ip rule fwmark 策略路由或 nftables 规则，适合需要按网卡整条链路切换、或同时兼容 IPv4 与 IPv6 双栈出站的复杂多线服务器。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么多 IP 服务器入站监听 :: 后，出站没有自动沿用客户端连入的那个目标 IP？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "代理服务端属于应用层七层转发，入站连接和出站连接是两个完全独立的 Socket。即使客户端连接的是机器的第二个 IP，服务端新发起的出站 Socket 若未显式绑定源地址，Linux 内核仍会依据默认路由的 src 提示选用主网卡主 IP 作为出口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在一个代理入站端口内实现流媒体走原生 IP、其余流量走机房普通 IP？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最稳妥的做法是在服务端配置两个 direct 类型出站：一个不绑定或绑定普通机房 IP 作为默认出站，另一个通过 inet4_bind_address 绑定高净值原生 IP。接着在服务端 route.rules 中利用 rule_set 匹配 Netflix、Claude 或 Disney 域名并转发至原生 IP 出站即可。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么非对称路由下需要特别检查内核的 rp_filter 参数？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Linux 的反向路径过滤 rp_filter 默认在部分发行版中设为严格模式 1。当双网卡 VPS 从网卡 B 收到回包，但内核查表认为去往该目标的最优路由在网卡 A 时，严格模式会直接丢弃该合法回包。多网卡环境下通常需将其调整为松散模式 2 并补全源地址策略路由。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Xray-core 的 sendThrough 字段与 sing-box 绑定源地址写法有何不同？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Xray-core 在 outbounds 对象层级直接提供 sendThrough 字符串字段来指定出站源 IP，且支持填写具体 IP 地址或 CIDR 掩码；而 sing-box 将 IPv4、IPv6 与网卡名称分别拆分为 inet4_bind_address、inet6_bind_address 和 bind_interface 三个独立选项。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "绑定了双栈源地址后，为什么解锁网站依然显示的是机房 IP 而不是原生 IP？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见原因有两类：一是只绑定了 inet4_bind_address 却未处理 IPv6 出口，导致目标站优先经 IPv6 主地址访问；二是服务端分流规则未覆盖该网站的关联校验域名或 CDN 接口，或者上游客户端开启了远程解析把流量分去了默认出口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果 VPS 挂载的是独立物理或虚拟网卡，如何快速验证某条路由标记是否生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在终端使用 curl 配合 interface 参数指定特定源 IP 或网卡访问 IP 查询接口核对返回地址，同时开启两个窗口分别用 tcpdump 抓取主网卡与副网卡的 443 端口流量，确认 SYN 发出与 SYN-ACK 返回完全落在同一块目标网卡上。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">多 IP 策略路由工程</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">多 IP 路由 · 136</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：sing-box Dial Fields / Linux ip rule / Xray sendThrough</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        多 IP / 双网卡 VPS 出站源地址精准绑定：sing-box inet4_bind_address、routing_mark 与多 IP 解锁分离
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        一台高性价比落地机往往同时配备廉价机房 IP（适合大流量下载与 SSH 管理）和昂贵的双 ISP 住宅附加 IP（专用于 AI 与流媒体解锁）。本文拆解核心出站源地址绑定参数与 Linux 内核策略路由的协同原理，彻底消除多 IP 串线与非对称丢包。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么双 IP 服务器不能“自动原路出站”？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            许多运维者在云厂商后台为同一台 VPS 挂载了第二块弹性网卡或附加公网 IP 后，误以为客户端只要连接第二 IP，落地流量就会自动从第二 IP 出口。实际上，代理服务端是典型的七层转发进程：入站连接在服务端终止后，核心会重新调用 <code>socket()</code> 与 <code>connect()</code> 向上游目标站发起全新连接。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            如果出站配置未显式调用 <code>bind()</code> 或内核策略标记，Linux 协议栈默认查询主路由表的 <code>default via ... src &lt;主IP&gt;</code>，导致全部出站流量重新跌回机房主 IP，不仅浪费高净值解锁 IP，还会因为 BT 下载或爬虫混用污染住宅 IP 的风控信誉。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 多 IP 服务器的三类常见网卡拓扑与选路约束
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在着手修改代理核心配置之前，必须先通过 <code>ip addr</code> 与 <code>ip route show table main</code> 确认服务商交付多 IP 的底层形态。不同形态决定了你只需改核心配置，还是必须联动内核路由表。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">多 IP 交付形态</th>
+                                        <th class="p-3 font-semibold">网卡与网关特征</th>
+                                        <th class="p-3 font-semibold">核心绑定要求</th>
+                                        <th class="p-3 font-semibold">是否需要 Linux ip rule</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">单网卡同网段辅助 IP</td>
+                                        <td class="p-3">全部挂在 <code>eth0</code>，共享同一默认网关</td>
+                                        <td class="p-3">配置 <code>inet4_bind_address</code> 或 <code>sendThrough</code> 即可</td>
+                                        <td class="p-3 text-emerald-300">通常不需要</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">单网卡跨网段附加 IP</td>
+                                        <td class="p-3">同在 <code>eth0</code>，但辅助 IP 拥有独立子网网关或点对点路由</td>
+                                        <td class="p-3">需绑定源地址，若网关不同必须路由分离</td>
+                                        <td class="p-3 text-amber-300">跨网关时必须配置</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">双物理/虚拟网卡（eth0 + eth1）</td>
+                                        <td class="p-3">两张独立网卡、两个独立网关与 MAC 地址</td>
+                                        <td class="p-3">源 IP 绑定 + <code>bind_interface</code> 或 <code>routing_mark</code></td>
+                                        <td class="p-3 text-rose-300">强烈建议强制配置</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 sing-box 出站拨号字段精解：inet4_bind_address、bind_interface 与 routing_mark
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            sing-box 将所有出站底层 Socket 选项统一抽象在 Dial Fields 中，使 <code>direct</code> 出站（落地直连目标网站）和链式代理出站都能复用完全一致的绑定语义。三个关键参数在 Linux 系统调用层面的分工各不相同：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>inet4_bind_address</code> / <code>inet6_bind_address</code>：</strong>对应标准的 <code>bind()</code> 系统调用，直接把出站 Socket 的源 IPv4 或 IPv6 固定为指定公网地址。这是单网卡多 IP 分流解锁最直接的手段。</li>
+                            <li><strong><code>bind_interface</code>：</strong>在 Linux 下调用 <code>SO_BINDTODEVICE</code> 将套接字硬绑定到指定网卡（如 <code>eth1</code>）。当某块网卡完全由 DHCP 动态获取地址且不希望在配置中写死 IP 时非常有效，但进程需要具备 <code>CAP_NET_RAW</code> 权限或以 root 运行，且无法区分同一块网卡上的多个辅助 IP。</li>
+                            <li><strong><code>routing_mark</code>：</strong>调用 <code>SO_MARK</code> 为出站报文打上 32 位内核标记（例如 <code>255</code>），将最终出口网卡与源地址裁决权移交给内核策略路由表，避免核心配置与宿主机动态 IP 强耦合。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">sing-box 多 IP 解锁分离服务端配置片段（常规出口 + 原生解锁出口）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct-datacenter",
+      "inet4_bind_address": "198.51.100.10",
+      "domain_strategy": "prefer_ipv4"
+    },
+    {
+      "type": "direct",
+      "tag": "direct-residential-unlock",
+      "inet4_bind_address": "203.0.113.88",
+      "inet6_bind_address": "2001:db8:100::88",
+      "domain_strategy": "prefer_ipv4"
+    },
+    {
+      "type": "direct",
+      "tag": "direct-eth1-marked",
+      "bind_interface": "eth1",
+      "routing_mark": 200
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "rule_set": ["geosite-netflix", "geosite-openai", "geosite-anthropic"],
+        "outbound": "direct-residential-unlock"
+      }
+    ],
+    "final": "direct-datacenter"
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-xs text-amber-300/90">
+                            注意：如果机器仅在 <code>direct-residential-unlock</code> 绑定了 <code>inet4_bind_address</code> 而未设置 <code>inet6_bind_address</code>，同时服务器主网卡拥有全局 IPv6 地址，一旦目标站返回 AAAA 记录且 <code>domain_strategy</code> 未限制 IPv4 优先，流量仍会经由主网卡 IPv6 逃逸。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 跨内核差异对照：Xray-core sendThrough 与 Mihomo interface-name
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在多引擎混合架构下，各核心对源地址绑定的表达方式和能力边界略有差异，部署时需按需选择核心：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">代理核心</th>
+                                        <th class="p-3 font-semibold">源 IP 绑定参数</th>
+                                        <th class="p-3 font-semibold">网卡 / 标记参数</th>
+                                        <th class="p-3 font-semibold">工程实践注意点</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">sing-box</td>
+                                        <td class="p-3"><code>inet4_bind_address</code> / <code>inet6_bind_address</code></td>
+                                        <td class="p-3"><code>bind_interface</code> + <code>routing_mark</code></td>
+                                        <td class="p-3">支持最细粒度双栈同时显式指定，推荐首选</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">Xray-core</td>
+                                        <td class="p-3"><code>sendThrough</code>（如 <code>"203.0.113.88"</code> 或 <code>"0.0.0.0"</code>）</td>
+                                        <td class="p-3"><code>streamSettings.sockopt.interface</code> / <code>mark</code></td>
+                                        <td class="p-3"><code>sendThrough</code> 写单个 IPv4 后，访问 IPv6 目标可能报错，需配合 <code>domainStrategy: UseIPv4</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Mihomo</td>
+                                        <td class="p-3">无独立单 IP 绑定字段，主要依赖接口绑定</td>
+                                        <td class="p-3"><code>interface-name</code> + <code>routing-mark</code></td>
+                                        <td class="p-3">多网卡独立接口好用；单网卡多辅助 IP 建议先建虚拟子接口或改用 sing-box/Xray</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Xray-core 基于 sendThrough 与 sockopt.mark 的双出口模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "outbounds": [
+    {
+      "tag": "freedom-dc",
+      "protocol": "freedom",
+      "sendThrough": "198.51.100.10",
+      "settings": { "domainStrategy": "UseIPv4" }
+    },
+    {
+      "tag": "freedom-isp",
+      "protocol": "freedom",
+      "sendThrough": "203.0.113.88",
+      "settings": { "domainStrategy": "UseIPv4" },
+      "streamSettings": {
+        "sockopt": { "mark": 200 }
+      }
+    }
+  ]
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 双网卡防非对称回包：Linux 源地址策略路由与 rp_filter 调优
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 AWS EC2 双 ENI、Oracle Cloud 多 VNIC 或 BGP 多线独立网卡机器上，仅仅配置 <code>inet4_bind_address</code> 是远远不够的。因为 Linux 主路由表通常只保留主网卡 <code>eth0</code> 的默认路由，当数据包带着 <code>eth1</code> 的源 IP 从 <code>eth0</code> 发出时，云厂商虚拟交换机的 Anti-Spoofing 策略会直接掐断连接。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            此时必须建立按源 IP（<code>from</code>）与防火墙标记（<code>fwmark</code>）分流的独立路由表，并将内核的反向路径过滤从严格模式 <code>1</code> 放宽至松散模式 <code>2</code>，防止合法跨卡回包被静默丢弃：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">双网卡 eth1 策略路由与 rp_filter 持久化配置脚本</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 创建自定义路由表别名（仅需执行一次）
+grep -q "200 isp_unlock" /etc/iproute2/rt_tables || echo "200 isp_unlock" >> /etc/iproute2/rt_tables
+
+# 2. 为 eth1 网段写入独立路由表（假设 eth1 IP 为 203.0.113.88/24，网关 203.0.113.1）
+ip route replace 203.0.113.0/24 dev eth1 src 203.0.113.88 table isp_unlock
+ip route replace default via 203.0.113.1 dev eth1 table isp_unlock
+
+# 3. 绑定源地址与 fwmark 规则，确保无论入站回包还是标记出站均查表 200
+ip rule del from 203.0.113.88/32 table isp_unlock 2>/dev/null
+ip rule add from 203.0.113.88/32 table isp_unlock priority 200
+ip rule del fwmark 200 table isp_unlock 2>/dev/null
+ip rule add fwmark 200 table isp_unlock priority 201
+
+# 4. 调整 rp_filter 为松散模式（2），避免双网卡回包被内核丢弃
+sysctl -w net.ipv4.conf.all.rp_filter=2
+sysctl -w net.ipv4.conf.eth0.rp_filter=2
+sysctl -w net.ipv4.conf.eth1.rp_filter=2</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战排障与流量隔离审计：避免大流量与 DNS 污染解锁 IP
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            高净值双 ISP 住宅 IP 通常自带严苛的月流量限制或极敏感的风控评分模型。部署完多 IP 出站分离后，建议立即按照以下三步闭环验证出口纯净度：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>核对核心自身 DNS 请求源地址：</strong>sing-box 的 <code>dns.servers</code> 默认可能未绑定特定出口。若希望上游 DoH 查询不暴露解锁 IP 或不经过错误网卡，请在 DNS 服务器配置中显式指定 <code>detour: "direct-datacenter"</code>，让海量 DNS 解析统一走机房 IP。</li>
+                            <li><strong>逐接口实测出口 IP：</strong>使用 <code>curl --interface 203.0.113.88 -s https://api.ip.sb</code> 与 <code>curl --interface 198.51.100.10 -s https://api.ip.sb</code> 分别验证内核路由是否畅通，再经由代理端口测试实际业务分流效果。</li>
+                            <li><strong>抓包确认往返对称：</strong>在解锁测试期间执行 <code>tcpdump -n -i eth1 host 203.0.113.88 and tcp port 443</code>，若只见到 <code>Flags [S]</code> 却收不到 <code>[S.]</code>，说明回包被对端丢弃或掉进了 <code>eth0</code>，应重点核对 <code>ip rule</code> 优先级与云防火墙安全组。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 多 IP 源地址绑定常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么双网卡 VPS 只在 sing-box 中配置 inet4_bind_address 依然可能出现外网不通？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在应用层绑定源地址仅决定数据包的源 IP 字段，但内核查询主路由表时依然会默认从优先级最高的默认网关网卡发出。如果副网卡属于独立网段且拥有独立的网关和策略路由缺失，带有副网卡源地址的报文从主网卡发出后，上游机房路由器通常会因防源地址欺骗校验（uRPF）直接丢弃，或导致非对称回包。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：sing-box 中的 bind_interface 与 inet4_bind_address 有何本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">bind_interface 底层调用 Linux 的 SO_BINDTODEVICE 套接字选项，强制数据包从指定物理或虚拟网卡发出，同时受限于需要内核权限且不指定同一网卡上的多 IP 之一；而 inet4_bind_address 执行显式 bind 系统调用固定源 IPv4 地址，更适合单网卡挂载多个辅助 IP 的多 IP 落地机场景。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在单网卡多 IP 场景下，如果将解锁 IP 绑定在同接口副地址，需要额外配策略路由吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果主 IP 与附加解锁 IP 处于同一子网且共用同一个默认网关，内核出站均经由同一网卡与同一网关，仅配置 inet4_bind_address 或 Xray sendThrough 即可正常通讯。若附加 IP 来自完全不同的子网与不同网关，则必须配合 Linux ip rule from 规则指向对应子网的独立路由表。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：sing-box 的 routing_mark 参数在出站规则中扮演什么角色？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">routing_mark 会在内核为出站 Socket 打上 SO_MARK 防火墙标记。与直接绑定源 IP 不同，它把选路决策交回给 Linux 内核的 ip rule fwmark 策略路由或 nftables 规则，适合需要按网卡整条链路切换、或同时兼容 IPv4 与 IPv6 双栈出站的复杂多线服务器。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么多 IP 服务器入站监听 :: 后，出站没有自动沿用客户端连入的那个目标 IP？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">代理服务端属于应用层七层转发，入站连接和出站连接是两个完全独立的 Socket。即使客户端连接的是机器的第二个 IP，服务端新发起的出站 Socket 若未显式绑定源地址，Linux 内核仍会依据默认路由的 src 提示选用主网卡主 IP 作为出口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何在一个代理入站端口内实现流媒体走原生 IP、其余流量走机房普通 IP？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最稳妥的做法是在服务端配置两个 direct 类型出站：一个不绑定或绑定普通机房 IP 作为默认出站，另一个通过 inet4_bind_address 绑定高净值原生 IP。接着在服务端 route.rules 中利用 rule_set 匹配 Netflix、Claude 或 Disney 域名并转发至原生 IP 出站即可。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么非对称路由下需要特别检查内核的 rp_filter 参数？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Linux 的反向路径过滤 rp_filter 默认在部分发行版中设为严格模式 1。当双网卡 VPS 从网卡 B 收到回包，但内核查表认为去往该目标的最优路由在网卡 A 时，严格模式会直接丢弃该合法回包。多网卡环境下通常需将其调整为松散模式 2 并补全源地址策略路由。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Xray-core 的 sendThrough 字段与 sing-box 绑定源地址写法有何不同？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Xray-core 在 outbounds 对象层级直接提供 sendThrough 字符串字段来指定出站源 IP，且支持填写具体 IP 地址或 CIDR 掩码；而 sing-box 将 IPv4、IPv6 与网卡名称分别拆分为 inet4_bind_address、inet6_bind_address 和 bind_interface 三个独立选项。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：绑定了双栈源地址后，为什么解锁网站依然显示的是机房 IP 而不是原生 IP？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见原因有两类：一是只绑定了 inet4_bind_address 却未处理 IPv6 出口，导致目标站优先经 IPv6 主地址访问；二是服务端分流规则未覆盖该网站的关联校验域名或 CDN 接口，或者上游客户端开启了远程解析把流量分去了默认出口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如果 VPS 挂载的是独立物理或虚拟网卡，如何快速验证某条路由标记是否生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在终端使用 curl 配合 interface 参数指定特定源 IP 或网卡访问 IP 查询接口核对返回地址，同时开启两个窗口分别用 tcpdump 抓取主网卡与副网卡的 443 端口流量，确认 SYN 发出与 SYN-ACK 返回完全落在同一块目标网卡上。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="native-residential-ip-dual-isp-airport-ladder-2026.html" class="text-cyan-400 hover:underline">双 ISP 与原生住宅 IP 解锁原理详解 &rarr;</a>
+                            <a href="multi-hop-proxy-chaining-dialer-proxy-detour.html" class="text-cyan-400 hover:underline">中转与原生落地链式代理（detour）拓扑 &rarr;</a>
+                            <a href="vps-kvm-lxc-openvz-tun-bbr-kernel-limits.html" class="text-cyan-400 hover:underline">VPS 虚拟化底层内核限制与 BBR/TUN 选型 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海节点配置与防泄露避坑手册 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

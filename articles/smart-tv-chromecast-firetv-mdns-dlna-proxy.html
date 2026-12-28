@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>智能电视与电视盒子开启代理后投屏（AirPlay/DLNA/Cast）失灵根因：mDNS 组播与局域网隔离修复 - 航线引航</title>
+    <meta name="description" content="解析开启 TUN 模式接管默认路由或三层隔离后，手机无法发现 224.0.0.251:5353（mDNS）与 239.255.255.250（SSDP）组播信标的底层问题及放行规则。">
+    <meta name="keywords" content="智能电视投屏失灵,AirPlay DLNA Chromecast,mDNS 224.0.0.251:5353,SSDP 239.255.255.250:1900,TUN 模式组播拦截,局域网旁路投屏修复">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/smart-tv-chromecast-firetv-mdns-dlna-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="智能电视与电视盒子开启代理后投屏（AirPlay/DLNA/Cast）失灵根因：mDNS 组播与局域网隔离修复 - 航线引航">
+    <meta property="og:description" content="解析开启 TUN 模式接管默认路由或三层隔离后，手机无法发现 224.0.0.251:5353（mDNS）与 239.255.255.250（SSDP）组播信标的底层问题及放行规则。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/smart-tv-chromecast-firetv-mdns-dlna-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "智能电视与电视盒子开启代理后投屏（AirPlay/DLNA/Cast）失灵根因：mDNS 组播与局域网隔离修复",
+      "description": "解析开启 TUN 模式接管默认路由或三层隔离后，手机无法发现 224.0.0.251:5353（mDNS）与 239.255.255.250（SSDP）组播信标的底层问题及放行规则。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/smart-tv-chromecast-firetv-mdns-dlna-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么手机或电脑一开启 TUN 模式，AirPlay 和 Chromecast 投屏列表就彻底空白？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AirPlay 与 Chromecast 高度依赖 mDNS 组播（224.0.0.251 的 5353 UDP 端口）在局域网内互相发现。当终端开启全局 TUN 虚拟网卡且未把组播网段 224.0.0.0/4 与私网网段排除在默认路由外时，系统发出的组播探测包会被直接吸入虚拟网卡并走代理丢弃，无法抵达同网段的电视。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "国内视频 App 常用的 DLNA 投屏协议和苹果 AirPlay 在发现机制上有什么区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AirPlay 与 Google Cast 主要基于 mDNS（224.0.0.251:5353 UDP）广播服务记录；而传统 DLNA 与 UPnP 投屏主要使用 SSDP 协议，向组播地址 239.255.255.250 的 1900 UDP 端口发送 M-SEARCH 探测报文。如果路由器或代理拦截了任意一种组播，对应的投屏图标就会消失。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么电视端开启了代理客户端，手机端没开代理依然投屏失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当安卓电视、Google TV 或 Fire TV 上直接运行了 VpnService 形态的代理客户端时，电视自身的三层网络栈会被 TUN 接管。手机发出的组播信标电视虽然收到了物理帧，但电视返回的描述文件请求或信令回应被电视端的代理路由劫持，或者客户端屏蔽了绕过局域网选项，造成双向握手中断。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mihomo 和 sing-box 中，配置哪些参数可以彻底放行投屏组播与私网流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Mihomo 中建议在 tun 段落开启 auto-route，并通过 route-exclude-address 显式排除 224.0.0.0/4、255.255.255.255/32 及本地内网网段，同时在 rules 顶部确保 GEOSITE,private 或 IP-CIDR 私网与组播段设为 DIRECT；sing-box 则应在 tun 入站配置 route_exclude_address 并让 ip_is_private 规则优先直连。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "明明搜到了电视设备，点击投屏却一直转圈无法播放视频是怎么回事？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常是发现了设备但媒体数据面被拦截或走错了出口。例如 DLNA 投屏时，手机把视频 URL 推给电视后，由电视主动去拉取源站视频流；如果电视走代理、手机走直连，部分有地域校验或防盗链的视频源会因为两端出口 IP 不一致或带宽受限而加载失败。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "家里划分了主网和 IoT 访客两个 VLAN 子网，不开代理也投屏失败怎么解决？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 mDNS（TTL=255）和 SSDP（TTL=1 或 2）都是链路本地范围的组播报文，默认不会跨越路由器三层接口转发到另一个子网。若电视在 IoT VLAN 而手机在主 WiFi，必须在软路由上部署 Avahi mDNS 反射器与 SSDP 中继服务，并在防火墙放行两子网间的投屏媒体端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "手机开启 Fake-IP 模式会对局域网本地设备域名（例如 .local）产生影响吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会。部分 AirPlay 或本地媒体服务器依赖 .local 后缀的 mDNS 名称解析或设备直连 IP。如果在代理配置中未把 *.local 和本地局域网域名放入 fake-ip-filter，Fake-IP 引擎会给 .local 分配一个 198.18.0.0/16 的假地址，导致局域网投屏连接彻底无法建立。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "路由器上开启了“无线客户端隔离（AP Isolation）”会导致什么现象？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AP 隔离（常见于访客 WiFi 或部分 Mesh 默认策略）会在二层交换阶段直接禁止同一无线频段下两个终端互相通信，连同广播与组播帧一起丢弃。即使关闭所有代理，手机也无法发现同 WiFi 下的电视盒子，务必在路由器无线设置中关闭 AP 隔离及访客隔离。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 Apple TV 作为家庭中枢兼旁路网关时，投屏功能会不会受到干扰？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不会，前提是正确配置了路由排除。Apple TV 上的 Surge 或 sing-box 客户端在作为旁路网关工作时，本身监听并转发经过它的单播网关流量，而来自同网段手机的 AirPlay 组播报文仍直接由局域网交换机二层送达，只要不劫持 224.0.0.0/4 组播地址即可共存。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何用最简单的命令验证局域网 mDNS 和 SSDP 组播是否已经被正常放行？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在电脑或路由器终端上执行 tcpdump 抓包，过滤目标地址为 224.0.0.251 的 5353 端口或 239.255.255.250 的 1900 端口；正常情况下开启手机投屏扫描时，能立即在物理网卡上看到双向 UDP 组播请求与电视的响应报文，而不会出现在 TUN 虚拟接口上。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">局域网与大屏组播排查</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">大屏投屏 · 148</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">涉及协议：mDNS / SSDP / AirPlay / Cast / DLNA</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        智能电视与电视盒子开启代理后投屏（AirPlay/DLNA/Cast）失灵根因：mDNS 组播与局域网隔离修复
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解析开启 TUN 模式接管默认路由或三层隔离后，手机无法发现 224.0.0.251:5353（mDNS）与 239.255.255.250（SSDP）组播信标的底层问题及放行规则。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么一开 TUN 代理，电视盒子就在投屏列表里“人间蒸发”？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            家庭网络中常见的尴尬一幕是：iPhone 或安卓手机明明和 Apple TV、Chromecast、Fire TV Stick 或国产智能电视连在同一个 WiFi 路由器下，但只要手机开启了全流量 TUN 代理，或者在电视盒子端直接开启了 VPN 类代理软件，原本好用的 AirPlay、Google Cast 以及国内视频 App 的 DLNA 投屏按钮就会彻底找不到设备；即便偶尔搜到了，点击投屏后也一直转圈报错。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这并非网络断连，而是<strong>二层/链路本地组播信标（mDNS 与 SSDP）被三层默认路由、Fake-IP 引擎或子网隔离策略劫持丢弃</strong>的必然结果。本文将从两大核心发现协议的组播地址与端口出发，给出客户端、旁路网关与跨 VLAN 路由器的系统级修复方案。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 投屏发现底层揭秘：mDNS（224.0.0.251:5353）与 SSDP（239.255.255.250:1900）
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            手机能够自动扫描出局域网内的电视，靠的不是向网关 DNS 询问，而是主动向特定的 <strong>D 类组播地址（Multicast）</strong>发送 UDP 广播信标，由接收端自行应答。主流投屏协议依赖两套不同的发现协议栈：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">发现协议</th>
+                                        <th class="p-3 font-semibold">核心组播地址与端口</th>
+                                        <th class="p-3 font-semibold">对应主流投屏生态</th>
+                                        <th class="p-3 font-semibold">常见服务名与特征</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">mDNS / DNS-SD (Bonjour)</td>
+                                        <td class="p-3 font-mono"><code>224.0.0.251:5353</code> UDP<br><code>[ff02::fb]:5353</code> UDP</td>
+                                        <td class="p-3">苹果 AirPlay / Google Cast (Chromecast)</td>
+                                        <td class="p-3">广播 <code>_airplay._tcp.local</code>、<code>_googlecast._tcp.local</code> 记录</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">SSDP (UPnP)</td>
+                                        <td class="p-3 font-mono"><code>239.255.255.250:1900</code> UDP<br><code>[ff02::c]:1900</code> UDP</td>
+                                        <td class="p-3">DLNA / 国内视频 App / 乐播 / Fire TV 部分发现</td>
+                                        <td class="p-3">发送 HTTP-over-UDP 的 <code>M-SEARCH</code> 报文并回传 XML 描述 URL</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            注意这两个组播端口均属于<strong>本地链路控制/管理范围（Link-Local / Admin-Scoped）</strong>。代理协议（Shadowsocks、VMess、VLESS、Trojan 等）本身并不具备将局域网组播包透传至公网的意义，而且一旦这些 UDP 数据包落入 TUN 虚拟网卡，要么被内核当作未知公网 UDP 丢弃，要么被转发给远端机场节点，局域网内的电视盒子根本收不到任何一个探测字节。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 四大失灵场景拆解：路由劫持、Fake-IP 污染与双端出口分裂
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在实际排障中，投屏故障往往不是单一原因，而是同时卡在“发现阶段”或“媒体传输阶段”。以下四个场景覆盖了 95% 以上的实战故障：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">故障表象</th>
+                                        <th class="p-3 font-semibold">卡死阶段</th>
+                                        <th class="p-3 font-semibold">底层技术根因</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">手机开 TUN 后完全搜不到电视</td>
+                                        <td class="p-3">设备发现（mDNS / SSDP）</td>
+                                        <td class="p-3">TUN <code>auto-route</code> 下发了全局默认路由，未将 <code>224.0.0.0/4</code> 与局域网 CIDR 排除在外</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Apple TV / AirPlay 搜得到但连不上</td>
+                                        <td class="p-3">名称解析与控制信令</td>
+                                        <td class="p-3"><code>*.local</code> 域名被代理内置 DNS 劫持返回了 <code>198.18.x.x</code> Fake-IP，未在 <code>fake-ip-filter</code> 放行</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">电视装代理开 VpnService 后失联</td>
+                                        <td class="p-3">回包与局域网绑定</td>
+                                        <td class="p-3">电视端 Android 客户端未启用“绕过局域网（Bypass LAN）”，或者防火墙拒绝了入站内网 TCP 控制端口</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">DLNA 投屏成功后电视黑屏加载失败</td>
+                                        <td class="p-3">媒体拉流（Data Plane）</td>
+                                        <td class="p-3">电视与手机分属直连/代理不同出口，或电视拉取国内视频 CDN 时误走了海外代理节点触发版权或防盗链阻断</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 代理内核修复：Mihomo 与 sing-box 组播与私网放行基线
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            无论是在桌面端（Windows / macOS）、手机端还是软路由网关中运行 TUN 模式，核心修复原则都是在<strong>操作系统路由层（route_exclude_address）</strong>直接把局域网单播与组播段甩回物理网卡，避免流量进入虚拟网卡后再做无用功，同时把 <code>.local</code> 从 Fake-IP 池中摘除。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo (Clash Meta) TUN 排除组播与 Fake-IP 放行配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "*.local"
+    - "+.lan"
+    - "local.*"
+    - "time.*.com"
+
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  # 关键：在系统路由层面排除私网、广播与组播地址，确保 mDNS/SSDP 直走物理网卡
+  route-exclude-address:
+    - 192.168.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 224.0.0.0/4
+    - 255.255.255.255/32
+    - fe80::/10
+    - ff00::/8
+
+rules:
+  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - GEOSITE,private,DIRECT</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 sing-box 内核中，除了在 <code>tun</code> 入站里声明 <code>route_exclude_address</code>，还可以利用原生规则键 <code>ip_is_private: true</code> 与组播段直连规则，彻底免去投屏流量误入代理链路的风险。Android 电视盒子使用 NekoBox 或 sing-box 客户端时，同样需要打开“绕过局域网”并排除自身局域网网段，详细 Android TUN 调优可参见 <a href="nekobox-sing-box-android-tun-mtu-plugin.html" class="text-cyan-400 hover:underline">Android sing-box/NekoBox TUN 调优指南</a>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">sing-box TUN 组播路由排除与规则直连片段</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "tun0",
+      "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "strict_route": false,
+      "route_exclude_address": [
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "fe80::/10",
+        "ff00::/8"
+      ]
+    }
+  ],
+  "route": {
+    "rules": [
+      { "ip_cidr": ["224.0.0.0/4", "ff00::/8"], "outbound": "direct" },
+      { "ip_is_private": true, "outbound": "direct" },
+      { "domain_suffix": [".local", ".lan"], "outbound": "direct" }
+    ]
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要特别留意上面 sing-box 中的 <code>"strict_route": false</code>。部分安卓或桌面端模板会默认启用严格路由，把部分系统底层多播接口流量也强行塞入 TUN，对投屏场景极不友好；关闭严格路由并配置明确的地址排除列表后，系统发现功能通常会立刻恢复。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 路由器与跨 VLAN 隔离修复：AP 隔离、IGMP 监听与 Avahi 反射
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果在确认手机和电视端都没有走错 TUN 路由之后依然无法投屏，那么问题通常出在<strong>底层无线交换机或软路由跨网段防火墙策略</strong>上：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>关闭无线 AP 隔离与访客网络隔离：</strong>部分双频/Mesh 路由器为了“防蹭网”，在访客 WiFi 甚至 2.4G IoT 专用频段上默认开启客户端隔离（AP Isolation）。开启后同 WiFi 内的终端二层直连被切断，电视盒子连手机的 ARP 都无法直接响应，必须在路由器后台关闭该项隔离。</li>
+                            <li><strong>慎重启用 IGMP Snooping 与多播增强：</strong>无线路由器的某些固件对 UDP 组播转发效率较低，开启“组播转单播（Multicast-to-Unicast）”通常能大幅提升 AirPlay 与 Cast 的发现稳定性；但部分老旧交换机的错误 IGMP Snooping 配置会提前丢弃未知的 SSDP 组播包。</li>
+                            <li><strong>跨 VLAN 子网使用 mDNS 反射器（Avahi）：</strong>很多极客家庭会把智能电视、音响划入独立的 <code>IoT VLAN (192.168.50.0/24)</code>，而手机留在 <code>Main VLAN (192.168.10.0/24)</code>。由于组播报文默认不跨三层网关，必须在 OpenWrt/Linux 软路由上安装并启用 <code>avahi-daemon</code> 的反射模式（Reflector），并在防火墙放行主网到 IoT 网段的 AirPlay/Cast 控制与媒体端口（如 TCP 7000、7100、8008–8009 及动态高端口）。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">OpenWrt 跨 VLAN 投屏必备：/etc/avahi/avahi-daemon.conf 反射配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[server]
+use-ipv4=yes
+use-ipv6=no
+allow-interfaces=br-lan,br-iot
+ratelimit-interval-usec=1000000
+ratelimit-burst=1000
+
+[reflector]
+enable-reflector=yes
+reflect-ipv=no</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 电视端代理最稳拓扑与 tcpdump 现场抓包定位
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            从长期运维稳定性来看，<strong>不建议在算力受限且后台进程易被杀的智能电视上单独安装 TUN 代理 App</strong>，尤其是既要看国内流媒体（爱奇艺、B 站、央视投屏）又要看 YouTube / Netflix / Disney+ 的家庭大屏环境。更优雅的架构是采用旁路网关方案：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>架构解耦方案：</strong>电视与盒子通过有线网或主 WiFi 接入局域网，把电视的默认网关指向同网段的 OpenWrt 旁路软路由或 Apple TV 网关（参阅 <a href="sing-box-ios-tvos-apple-tv-gateway-mode.html" class="text-cyan-400 hover:underline">Apple TV 旁路网关模式配置</a> 与 <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">单臂旁路由网关架构指南</a>）。这样电视本身无需运行任何 VPN 应用，局域网内所有的 mDNS/SSDP 组播发现都在二层交换机内部直接完成，0 干扰且满速。</li>
+                            <li><strong>国内流媒体与海外流媒体分流闭环：</strong>旁路网关将国内视频 CDN 域名严格走 <code>DIRECT</code>，海外流媒体走解锁节点，既避免了手机用国内视频 App 投屏给电视时发生双端 IP 不一致导致的播放报错，也能保障 4K HDR 大码流稳定不掉帧。</li>
+                            <li><strong>抓包验证指令：</strong>当投屏依然失败时，直接在软路由或 macOS/Linux 终端使用 <code>tcpdump</code> 检查物理网口是否真正收发了 mDNS 和 SSDP 组播报文。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">使用 tcpdump 实时验证 mDNS (5353) 与 SSDP (1900) 组播包是否抵达物理网卡</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 在路由器 br-lan 网桥或电脑物理网卡抓包，观察手机打开投屏界面时的组播发现报文
+tcpdump -i br-lan -nn -vv "(host 224.0.0.251 and port 5353) or (host 239.255.255.250 and port 1900)"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果在 <code>br-lan</code> 上能同时看到手机发出的 <code>M-SEARCH</code> / <code>PTR</code> 查询以及电视盒子返回的响应报文，却在手机上依然搜不到设备，通常意味着手机端自身的 TUN 虚拟网卡把回程包或控制端口单播流量拦下了；反之若 <code>br-lan</code> 完全看不到来自手机的组播请求，则说明手机无线 AP 开启了隔离，或手机本地 TUN 直接吞掉了组播发送。更多全网分流与网关最佳实践，可延伸阅读 <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY 与 TUN 透明代理对比</a>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 大屏投屏与组播放行常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么手机或电脑一开启 TUN 模式，AirPlay 和 Chromecast 投屏列表就彻底空白？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">AirPlay 与 Chromecast 高度依赖 mDNS 组播（224.0.0.251 的 5353 UDP 端口）在局域网内互相发现。当终端开启全局 TUN 虚拟网卡且未把组播网段 224.0.0.0/4 与私网网段排除在默认路由外时，系统发出的组播探测包会被直接吸入虚拟网卡并走代理丢弃，无法抵达同网段的电视。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：国内视频 App 常用的 DLNA 投屏协议和苹果 AirPlay 在发现机制上有什么区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">AirPlay 与 Google Cast 主要基于 mDNS（224.0.0.251:5353 UDP）广播服务记录；而传统 DLNA 与 UPnP 投屏主要使用 SSDP 协议，向组播地址 239.255.255.250 的 1900 UDP 端口发送 M-SEARCH 探测报文。如果路由器或代理拦截了任意一种组播，对应的投屏图标就会消失。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：为什么电视端开启了代理客户端，手机端没开代理依然投屏失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当安卓电视、Google TV 或 Fire TV 上直接运行了 VpnService 形态的代理客户端时，电视自身的三层网络栈会被 TUN 接管。手机发出的组播信标电视虽然收到了物理帧，但电视返回的描述文件请求或信令回应被电视端的代理路由劫持，或者客户端屏蔽了绕过局域网选项，造成双向握手中断。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在 Mihomo 和 sing-box 中，配置哪些参数可以彻底放行投屏组播与私网流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Mihomo 中建议在 tun 段落开启 auto-route，并通过 route-exclude-address 显式排除 224.0.0.0/4、255.255.255.255/32 及本地内网网段，同时在 rules 顶部确保 GEOSITE,private 或 IP-CIDR 私网与组播段设为 DIRECT；sing-box 则应在 tun 入站配置 route_exclude_address 并让 ip_is_private 规则优先直连。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：明明搜到了电视设备，点击投屏却一直转圈无法播放视频是怎么回事？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常是发现了设备但媒体数据面被拦截或走错了出口。例如 DLNA 投屏时，手机把视频 URL 推给电视后，由电视主动去拉取源站视频流；如果电视走代理、手机走直连，部分有地域校验或防盗链的视频源会因为两端出口 IP 不一致或带宽受限而加载失败。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：家里划分了主网和 IoT 访客两个 VLAN 子网，不开代理也投屏失败怎么解决？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 mDNS（TTL=255）和 SSDP（TTL=1 或 2）都是链路本地范围的组播报文，默认不会跨越路由器三层接口转发到另一个子网。若电视在 IoT VLAN 而手机在主 WiFi，必须在软路由上部署 Avahi mDNS 反射器与 SSDP 中继服务，并在防火墙放行两子网间的投屏媒体端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：手机开启 Fake-IP 模式会对局域网本地设备域名（例如 .local）产生影响吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会。部分 AirPlay 或本地媒体服务器依赖 .local 后缀的 mDNS 名称解析或设备直连 IP。如果在代理配置中未把 *.local 和本地局域网域名放入 fake-ip-filter，Fake-IP 引擎会给 .local 分配一个 198.18.0.0/16 的假地址，导致局域网投屏连接彻底无法建立。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：路由器上开启了“无线客户端隔离（AP Isolation）”会导致什么现象？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">AP 隔离（常见于访客 WiFi 或部分 Mesh 默认策略）会在二层交换阶段直接禁止同一无线频段下两个终端互相通信，连同广播与组播帧一起丢弃。即使关闭所有代理，手机也无法发现同 WiFi 下的电视盒子，务必在路由器无线设置中关闭 AP 隔离及访客隔离。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：使用 Apple TV 作为家庭中枢兼旁路网关时，投屏功能会不会受到干扰？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不会，前提是正确配置了路由排除。Apple TV 上的 Surge 或 sing-box 客户端在作为旁路网关工作时，本身监听并转发经过它的单播网关流量，而来自同网段手机的 AirPlay 组播报文仍直接由局域网交换机二层送达，只要不劫持 224.0.0.0/4 组播地址即可共存。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何用最简单的命令验证局域网 mDNS 和 SSDP 组播是否已经被正常放行？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在电脑或路由器终端上执行 tcpdump 抓包，过滤目标地址为 224.0.0.251 的 5353 端口或 239.255.255.250 的 1900 端口；正常情况下开启手机投屏扫描时，能立即在物理网卡上看到双向 UDP 组播请求与电视的响应报文，而不会出现在 TUN 虚拟接口上。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="sing-box-ios-tvos-apple-tv-gateway-mode.html" class="text-cyan-400 hover:underline">Apple TV 旁路网关模式配置详解 &rarr;</a>
+                            <a href="side-router-single-arm-gateway-arp-dhcp-guide.html" class="text-cyan-400 hover:underline">单臂旁路由网关 ARP 与 DHCP 架构 &rarr;</a>
+                            <a href="2027-long-term-proxy-stack-architecture-blueprint.html" class="text-cyan-400 hover:underline">2027 跨境网络分层架构蓝图 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

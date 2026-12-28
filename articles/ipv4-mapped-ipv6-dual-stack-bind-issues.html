@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IPv4-mapped IPv6（::ffff:0:0/96）与双栈 Socket 绑定陷阱：出入站 domain_strategy 选路避坑 - 航线引航</title>
+    <meta name="description" content="解释服务端监听 :: 同时承接双栈入站时来源 IP 被映射为 ::ffff:x.x.x.x 对 ACL/日志的影响，以及 prefer_ipv4 与 ipv4_only 的真实差别。">
+    <meta name="keywords" content="IPv4-mapped IPv6,::ffff:0:0/96,双栈 Socket,bindv6only,domain_strategy,prefer_ipv4,ipv4_only">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/ipv4-mapped-ipv6-dual-stack-bind-issues">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="IPv4-mapped IPv6（::ffff:0:0/96）与双栈 Socket 绑定陷阱：出入站 domain_strategy 选路避坑 - 航线引航">
+    <meta property="og:description" content="解释服务端监听 :: 同时承接双栈入站时来源 IP 被映射为 ::ffff:x.x.x.x 对 ACL/日志的影响，以及 prefer_ipv4 与 ipv4_only 的真实差别。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/ipv4-mapped-ipv6-dual-stack-bind-issues">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "IPv4-mapped IPv6（::ffff:0:0/96）与双栈 Socket 绑定陷阱：出入站 domain_strategy 选路避坑",
+      "description": "解释服务端监听 :: 同时承接双栈入站时来源 IP 被映射为 ::ffff:x.x.x.x 对 ACL/日志的影响，以及 prefer_ipv4 与 ipv4_only 的真实差别。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/ipv4-mapped-ipv6-dual-stack-bind-issues"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "代理服务端日志里为什么会出现 ::ffff:192.168.1.50 这种混合格式的 IP 地址？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这符合 RFC 4291 定义的 IPv4-mapped IPv6 映射地址规范（前缀为 ::ffff:0:0/96）。当 Linux 上的服务端程序创建 IPv6 套接字并监听全零通配地址 ::，同时系统的 IPV6_V6ONLY 选项默认关闭时，内核允许同一个 IPv6 套接字兼职接收 IPv4 入站流量，并在协议栈内部自动把来访 IPv4 地址包装成 128 位 ::ffff:x.x.x.x 形式交给应用程序。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "监听 :: 时为什么再尝试绑定 0.0.0.0 的同一端口会报错 address already in use？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为在默认关闭 bindv6only（值为 0）的 Linux 系统上，绑定到 :: 的双栈套接字已经抢先占用了该端口的 IPv6 与 IPv4 两个协议族。如果你紧接着在同一端口上再启动一个只监听 0.0.0.0 的独立入站或 Nginx 进程，内核就会拒绝重复占用而直接抛出端口冲突错误。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "::ffff:x.x.x.x 映射地址会对本地 ACL、Allow-LAN 或 Fail2ban 产生什么隐患？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "部分没有做规范化剥离前缀的老旧防火墙规则、ACL 白名单脚本或 Fail2ban 正则表达式只识别纯点分十进制 IPv4 格式。一旦入站客户端 IP 在日志或代理头中呈现为 ::ffff:x.x.x.x，未兼容映射前缀的规则就会匹配失败，导致局域网白名单放行失效或恶意扫描无法被自动封禁。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "prefer_ipv4 与 ipv4_only 在出站域名解析选路上有什么真实差别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ipv4_only 会彻底过滤并放弃任何 AAAA 记录，即使目标网站是纯 IPv6 站点也拒绝拨号 IPv6 而直接失败；prefer_ipv4 则会同时参考双栈解析结果并优先尝试 IPv4，但当目标域名仅有 AAAA 记录或 IPv4 链路连接失败时，依然保留自动回退使用 IPv6 建连的能力。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么一台没有公网 IPv6 的 VPS 开启 prefer_ipv6 后会导致外网访问极慢或断网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果服务器实际上没有可用公网 IPv6 路由，却配置了 prefer_ipv6 解析策略，出站核心每次访问支持双栈的网站（如谷歌或海外流媒体）都会先尝试拨号 AAAA 地址。在缺乏快速退避或路由未及时返回不可达时，每次连接都要先卡住等待 IPv6 超时，然后才艰难切回 IPv4。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何彻底避免入站日志出现 IPv4-mapped IPv6 地址？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最可控的工程做法是在配置文件中显式拆分为两个独立入站，一个专门监听 0.0.0.0 承接 IPv4，另一个监听 :: 且配合系统或程序开启 IPV6_V6ONLY；如果不需要 IPv6 入站，直接把 listen 改为 0.0.0.0 或 127.0.0.1 即可保证所有来源地址呈现为标准纯 IPv4。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在本地电脑使用 Mihomo 或 sing-box 时，ipv6 设为 false 能阻止系统其他程序走 IPv6 吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不一定。Mihomo 配置里的 ipv6: false 仅控制核心内置 DNS 模块是否向系统返回 AAAA 记录以及核心自身是否优先拨号 IPv6。如果系统本地网络适配器仍然获得了公网 IPv6 地址且未在 TUN 路由或系统防火墙层面拦截，部分绕开代理 DNS 的应用依然可能直接通过物理网卡 IPv6 漏出。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 ss -tlnp 查看监听端口时，怎么区分是纯 IPv6 还是双栈监听？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Linux 上执行 ss -tlnp 时，如果 Local Address 列显示为 [::]:443 或 *:443，通常意味着是开启了双栈兼容的 IPv6 套接字；只有明确设置了 IPV6_V6ONLY 选项时，它才会拒绝 IPv4 连接。若需要进一步确认，可检查 sysctl 中的 net.ipv6.bindv6only 参数是否等于 0。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么部分解锁流媒体的多 IP 落地机必须严格使用 ipv4_only 或分流策略？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "很多机房虽然分配了原生或双 ISP IPv4 段用于解锁流媒体，但其附带的 IPv6 子网往往仍属于普通数据中心广播段甚至未配置正确的反向解析与风控豁免。如果不限制出站策略为 ipv4_only，核心一旦顺手走 IPv6 访问流媒体或 AI 接口，就会立刻遭到区域锁死或风控拦截。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Go 语言编写的 sing-box 与 Xray-core 在处理 ::ffff:0:0/96 时有何特殊之处？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Go 标准库 net 包在绑定空白或 :: 地址时默认启用双栈模式，但现代 Go 的 netip.Addr 与代理内核路由引擎通常会在匹配规则前调用 Unmap 方法把 ::ffff:x.x.x.x 还原为纯 4 字节 IPv4 进行 CIDR 查表。不过在将 RemoteAddr 写入原始文本日志或透传给外部脚本时，仍可能保留映射前缀。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">双栈协议与 Socket 绑定</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">双栈协议 · 110</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 4291 / ::ffff:0:0/96 / domain_strategy</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        IPv4-mapped IPv6（::ffff:0:0/96）与双栈 Socket 绑定陷阱：出入站 domain_strategy 选路避坑
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解释服务端监听 :: 同时承接双栈入站时来源 IP 被映射为 ::ffff:x.x.x.x 对 ACL、日志审计与端口绑定冲突的影响，并厘清 prefer_ipv4 与 ipv4_only 在出站选路上的真实差别。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <div class="text-base sm:text-lg font-bold text-cyan-300">导读：一行 :: 监听引发的日志异形 IP 与选路谜团</div>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在部署自建节点或局域网旁路网关时，工程师常会遇到两个看似离奇的现象：第一，明明连入的客户端全是纯 IPv4 局域网机器，服务日志或入站统计里却刷出了一排形如 <code>::ffff:192.168.1.25</code> 的混合地址，导致原本写好的 IPv4 白名单或 Fail2ban 规则悄然失效；第二，出站配置里只是随手改了一下 <code>prefer_ipv4</code> 与 <code>ipv4_only</code>，结果某些纯 IPv6 站点或流媒体解锁瞬间出现截然不同的成败表现。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这两类故障分别触及了双栈网络栈中最容易被误解的底层机制：<strong>入站侧的 IPv4-mapped IPv6（RFC 4291）双栈套接字行为</strong>，以及<strong>出站侧的 DNS 双栈优先级决策策略</strong>。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 :: 双栈监听与 IPV6_V6ONLY=0：为什么 IPv4 变成了 ::ffff:x.x.x.x？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            按照现代 POSIX 套接字规范与 RFC 4291，IPv6 地址空间专门预留了 <code>::ffff:0:0/96</code> 段（前 80 位为 0，随后 16 位全为 <code>ffff</code>，最后 32 位存放原始 IPv4 地址），称为 <strong>IPv4-mapped IPv6 address</strong>。它并非真正在公网上路由的 IPv6 地址，而是操作系统内核向应用层统一表示地址结构的一种内部转换格式。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            在绝大多数 Linux 发行版中，内核参数 <code>net.ipv6.bindv6only</code> 默认为 <code>0</code>（即关闭仅 IPv6 模式）。当 Go 语言（如 Xray-core、sing-box、Mihomo）或 Nginx 发起 <code>listen: "::"</code> 监听全零通配地址时，除非程序显式设置 <code>setsockopt(IPV6_V6ONLY, 1)</code>，否则这单个 IPv6 Socket 会同时在端口上接管 IPv6 与 IPv4 两个协议族的传入握手。每当纯 IPv4 客户端连接进来，内核协议栈就自动在源 IP 前面拼上 <code>::ffff:</code> 前缀递交给应用层读取。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 双栈绑定引发的三类工程陷阱：ACL 失灵、端口冲突与脚本误判
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            单 Socket 双栈接收虽然让配置看起来更简洁，但在复杂生产拓扑中会埋下三类隐蔽故障：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">问题类型</th>
+                                        <th class="p-3 font-semibold">触发机理</th>
+                                        <th class="p-3 font-semibold">典型故障现象</th>
+                                        <th class="p-3 font-semibold">标准解法</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">端口重复绑定冲突</td>
+                                        <td class="p-3">进程 A 监听 <code>::</code> 且 <code>bindv6only=0</code>；进程 B 试图在同端口监听 <code>0.0.0.0</code></td>
+                                        <td class="p-3">进程 B 启动报错 <code>bind: address already in use</code></td>
+                                        <td class="p-3">拆分绑定特定单栈地址，或为 IPv6 套接字显式启用 <code>IPV6_V6ONLY</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">ACL / Fail2ban 规则漏匹配</td>
+                                        <td class="p-3">来源 IP 变为 <code>::ffff:203.0.113.5</code>，未剥离映射前缀</td>
+                                        <td class="p-3">正则只匹配点分十进制 IPv4，导致暴破拦截或内网白名单失效</td>
+                                        <td class="p-3">在应用层调用 Unmap 还原，或服务端改用独立 <code>0.0.0.0</code> 监听</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">Nginx / Proxy Protocol 透传异构</td>
+                                        <td class="p-3">前置 Stream 反代监听双栈后通过 PROXY 协议把 <code>::ffff:x.x.x.x</code> 传给后端</td>
+                                        <td class="p-3">后端 Web/代理认为来源是 IPv6 而匹配不到 IPv4 GeoIP 或限流规则</td>
+                                        <td class="p-3">在 Nginx 侧分别配置 <code>listen 443</code> 与 <code>listen [::]:443 ipv6only=on</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 出站 domain_strategy 选路矩阵：prefer_ipv4 与 ipv4_only 的真实差别
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            谈完入站绑定，再来看出站侧的域名解析选路策略。在 sing-box（以及早期版本的出站 <code>domain_strategy</code>、1.11+ 路由 <code>resolve</code> 动作的 <code>strategy</code>）中，四个看似相近的策略在双栈建连时有着截然不同的边界与回退行为：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">策略选项</th>
+                                        <th class="p-3 font-semibold">DNS 查询记录类型</th>
+                                        <th class="p-3 font-semibold">建连排序与回退机制</th>
+                                        <th class="p-3 font-semibold">典型适用场景与风险</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-400"><code>prefer_ipv4</code></td>
+                                        <td class="p-3">同时查询 A 与 AAAA</td>
+                                        <td class="p-3">优先拨号 IPv4；若目标无 A 记录或 IPv4 不通，<strong>回退尝试 IPv6</strong></td>
+                                        <td class="p-3">最稳妥的通用双栈策略，既保 IPv4 主路径又不丢纯 IPv6 站点</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300"><code>ipv4_only</code></td>
+                                        <td class="p-3">仅查询 A（屏蔽 AAAA）</td>
+                                        <td class="p-3">强制只走 IPv4；遇到纯 IPv6 域名直接返回解析空/失败</td>
+                                        <td class="p-3">流媒体/AI 原生 IPv4 落地机防泄漏到数据中心 IPv6 段</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300"><code>prefer_ipv6</code></td>
+                                        <td class="p-3">同时查询 A 与 AAAA</td>
+                                        <td class="p-3">优先拨号 IPv6；若无 AAAA 或失败则回退 IPv4</td>
+                                        <td class="p-3">仅限确认具备高速稳定公网 IPv6 的节点；无 IPv6 路由机误开会卡超时</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300"><code>ipv6_only</code></td>
+                                        <td class="p-3">仅查询 AAAA（屏蔽 A）</td>
+                                        <td class="p-3">强制只走 IPv6；绝大多数仅支持 IPv4 的传统网站将直接无法访问</td>
+                                        <td class="p-3">仅用于指定给纯 IPv6 中转跳板或特殊 IPv6 测试分流组</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            最常踩的坑在于混淆 <code>prefer_ipv4</code> 与 <code>ipv4_only</code>：如果你的落地域名恰好需要访问纯 IPv6 资源（或某台仅剩 IPv6 出口的后端），使用 <code>ipv4_only</code> 会直接报 <code>no IPv4 address found</code>；而反过来，如果一台 VPS 只有 IPv4 是干净的家宽原生 IP、IPv6 是脏机房段，此时用 <code>prefer_ipv4</code> 看似优先 IPv4，但一旦目标站点的 IPv4 偶发丢包超时或者对方服务主动引流到 IPv6，核心仍可能回退走上脏 IPv6 从而触发风控，这时反而必须果断设为 <code>ipv4_only</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 双栈 Socket 排查命令与分离绑定标准配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你需要彻底隔离 IPv4 与 IPv6 的入站来源格式，或者排查为何同一台 VPS 上的 Nginx 与代理进程出现神秘的端口占用冲突时，可以按以下步骤检查系统级绑定状态并调整配置：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">1. 检查 Linux 双栈 Socket 绑定策略与监听地址</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 查看当前内核是否允许 :: 自动接管 IPv4（0 表示允许混合映射，1 表示强制分离）
+sysctl net.ipv6.bindv6only
+
+# 查看 443 端口当前被哪个地址族监听（[::]:443 与 *:443 的区别）
+ss -tlnp 'sport = :443'
+
+# 在 Nginx Stream 配置中显式分离 IPv4 与 IPv6，杜绝 ::ffff: 映射污染后端
+server {
+    listen 0.0.0.0:443;
+    listen [::]:443 ipv6only=on;
+    proxy_protocol on;
+    proxy_pass 127.0.0.1:8443;
+}</code></pre>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-2">
+                            <p class="text-xs font-semibold text-emerald-300">2. sing-box 1.11+ 路由层按需分流 IPv4-only 与 Prefer-IPv4 出站</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "route": {
+    "rules": [
+      {
+        "domain_suffix": ["openai.com", "netflix.com"],
+        "action": "resolve",
+        "strategy": "ipv4_only"
+      },
+      {
+        "action": "resolve",
+        "strategy": "prefer_ipv4"
+      }
+    ]
+  }
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 局域网 Mihomo / sing-box 客户端的双栈避坑要点
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在终端客户端或旁路由环境中，双栈绑定的坑不仅出现在服务器端，也同样高频出现在本地入口：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>bind-address: "*"</code> 与单栈 <code>127.0.0.1</code>：</strong>仅需本机程序使用本地 Mixed 代理端口时，绑定到 <code>127.0.0.1</code>（仅 IPv4 回环）比绑定 <code>::</code> 更干净，也能避免局域网外部设备扫描及跨协议族映射。需要给局域网其他设备共享代理时，确认防火墙放行与正确的源 IP ACL。</li>
+                            <li><strong>单栈环境切勿留存无路由的 IPv6 网卡地址：</strong>许多校园网或老旧光猫会下发无效的 ULA（<code>fd00::/8</code>）甚至已断网的 SLAAC 前缀。若客户端启用 <code>prefer_ipv6</code> 或未禁用故障栈，浏览器 Happy Eyeballs 算法虽能救场，但非浏览器的 CLI 工具（如 <code>curl</code>、<code>git</code>、Docker）往往会卡在 IPv6 建连阶段。</li>
+                            <li><strong>验证节点真实双栈出站能力：</strong>对于只购买了纯 IPv4 出口却被分配了内网假 IPv6 或不可达路由的廉价机器，务必在服务端或出站策略中固定 <code>ipv4_only</code> 或 <code>prefer_ipv4</code>，避免把延迟消耗在无效的 AAAA 试错上。</li>
+                        </ul>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 IPv4-mapped IPv6 与双栈绑定常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：代理服务端日志里为什么会出现 ::ffff:192.168.1.50 这种混合格式的 IP 地址？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这符合 RFC 4291 定义的 IPv4-mapped IPv6 映射地址规范（前缀为 ::ffff:0:0/96）。当 Linux 上的服务端程序创建 IPv6 套接字并监听全零通配地址 ::，同时系统的 IPV6_V6ONLY 选项默认关闭时，内核允许同一个 IPv6 套接字兼职接收 IPv4 入站流量，并在协议栈内部自动把来访 IPv4 地址包装成 128 位 ::ffff:x.x.x.x 形式交给应用程序。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：监听 :: 时为什么再尝试绑定 0.0.0.0 的同一端口会报错 address already in use？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为在默认关闭 bindv6only（值为 0）的 Linux 系统上，绑定到 :: 的双栈套接字已经抢先占用了该端口的 IPv6 与 IPv4 两个协议族。如果你紧接着在同一端口上再启动一个只监听 0.0.0.0 的独立入站或 Nginx 进程，内核就会拒绝重复占用而直接抛出端口冲突错误。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：::ffff:x.x.x.x 映射地址会对本地 ACL、Allow-LAN 或 Fail2ban 产生什么隐患？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">部分没有做规范化剥离前缀的老旧防火墙规则、ACL 白名单脚本或 Fail2ban 正则表达式只识别纯点分十进制 IPv4 格式。一旦入站客户端 IP 在日志或代理头中呈现为 ::ffff:x.x.x.x，未兼容映射前缀的规则就会匹配失败，导致局域网白名单放行失效或恶意扫描无法被自动封禁。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：prefer_ipv4 与 ipv4_only 在出站域名解析选路上有什么真实差别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">ipv4_only 会彻底过滤并放弃任何 AAAA 记录，即使目标网站是纯 IPv6 站点也拒绝拨号 IPv6 而直接失败；prefer_ipv4 则会同时参考双栈解析结果并优先尝试 IPv4，但当目标域名仅有 AAAA 记录或 IPv4 链路连接失败时，依然保留自动回退使用 IPv6 建连的能力。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么一台没有公网 IPv6 的 VPS 开启 prefer_ipv6 后会导致外网访问极慢或断网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果服务器实际上没有可用公网 IPv6 路由，却配置了 prefer_ipv6 解析策略，出站核心每次访问支持双栈的网站（如谷歌或海外流媒体）都会先尝试拨号 AAAA 地址。在缺乏快速退避或路由未及时返回不可达时，每次连接都要先卡住等待 IPv6 超时，然后才艰难切回 IPv4。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：如何彻底避免入站日志出现 IPv4-mapped IPv6 地址？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最可控的工程做法是在配置文件中显式拆分为两个独立入站，一个专门监听 0.0.0.0 承接 IPv4，另一个监听 :: 且配合系统或程序开启 IPV6_V6ONLY；如果不需要 IPv6 入站，直接把 listen 改为 0.0.0.0 或 127.0.0.1 即可保证所有来源地址呈现为标准纯 IPv4。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：在本地电脑使用 Mihomo 或 sing-box 时，ipv6 设为 false 能阻止系统其他程序走 IPv6 吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不一定。Mihomo 配置里的 ipv6: false 仅控制核心内置 DNS 模块是否向系统返回 AAAA 记录以及核心自身是否优先拨号 IPv6。如果系统本地网络适配器仍然获得了公网 IPv6 地址且未在 TUN 路由或系统防火墙层面拦截，部分绕开代理 DNS 的应用依然可能直接通过物理网卡 IPv6 漏出。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：使用 ss -tlnp 查看监听端口时，怎么区分是纯 IPv6 还是双栈监听？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Linux 上执行 ss -tlnp 时，如果 Local Address 列显示为 [::]:443 或 *:443，通常意味着是开启了双栈兼容的 IPv6 套接字；只有明确设置了 IPV6_V6ONLY 选项时，它才会拒绝 IPv4 连接。若需要进一步确认，可检查 sysctl 中的 net.ipv6.bindv6only 参数是否等于 0。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么部分解锁流媒体的多 IP 落地机必须严格使用 ipv4_only 或分流策略？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">很多机房虽然分配了原生或双 ISP IPv4 段用于解锁流媒体，但其附带的 IPv6 子网往往仍属于普通数据中心广播段甚至未配置正确的反向解析与风控豁免。如果不限制出站策略为 ipv4_only，核心一旦顺手走 IPv6 访问流媒体或 AI 接口，就会立刻遭到区域锁死或风控拦截。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：Go 语言编写的 sing-box 与 Xray-core 在处理 ::ffff:0:0/96 时有何特殊之处？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Go 标准库 net 包在绑定空白或 :: 地址时默认启用双栈模式，但现代 Go 的 netip.Addr 与代理内核路由引擎通常会在匹配规则前调用 Unmap 方法把 ::ffff:x.x.x.x 还原为纯 4 字节 IPv4 进行 CIDR 查表。不过在将 RemoteAddr 写入原始文本日志或透传给外部脚本时，仍可能保留映射前缀。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="ipv6-dual-stack-proxy-leak-ula-teredo-fix.html" class="text-cyan-400 hover:underline">IPv6 双栈代理泄漏与 ULA/Teredo 修复 &rarr;</a>
+                            <a href="sing-box-linux-gateway-direct-tun-ipv6-guide.html" class="text-cyan-400 hover:underline">sing-box Linux 网关 TUN 与 IPv6 指南 &rarr;</a>
+                            <a href="outbound-geo-asn-cidr-fallback-routing.html" class="text-cyan-400 hover:underline">IP-ASN 与 CIDR 双栈兜底分流工程 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">双栈部署与避坑核查指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

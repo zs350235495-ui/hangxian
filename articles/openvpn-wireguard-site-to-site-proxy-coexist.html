@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>企业内网 VPN（AnyConnect / WireGuard / OpenVPN）与个人代理并行架构：Split-Tunnel 与路由权重点排查 - 航线引航</title>
+    <meta name="description" content="解决连接办公 VPN 后外网代理断连、或打开本地代理 TUN 后公司内网域名/OA 失联的路由权重夺抢问题，提供接口跃点与私网段排除清单。">
+    <meta name="keywords" content="企业 VPN 代理共存,Split-Tunnel,AnyConnect 路由冲突,OpenVPN 跃点,WireGuard TUN 冲突,内网 DNS 分流">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/openvpn-wireguard-site-to-site-proxy-coexist">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="企业内网 VPN（AnyConnect / WireGuard / OpenVPN）与个人代理并行架构：Split-Tunnel 与路由权重点排查 - 航线引航">
+    <meta property="og:description" content="解决连接办公 VPN 后外网代理断连、或打开本地代理 TUN 后公司内网域名/OA 失联的路由权重夺抢问题，提供接口跃点与私网段排除清单。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/openvpn-wireguard-site-to-site-proxy-coexist">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "企业内网 VPN（AnyConnect / WireGuard / OpenVPN）与个人代理并行架构：Split-Tunnel 与路由权重点排查",
+      "description": "解决连接办公 VPN 后外网代理断连、或打开本地代理 TUN 后公司内网域名/OA 失联的路由权重夺抢问题，提供接口跃点与私网段排除清单。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/openvpn-wireguard-site-to-site-proxy-coexist"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么同时开启企业 VPN 和个人代理 TUN 模式后会立刻断网或回环死锁？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "两个虚拟网卡都在争夺默认路由 0.0.0.0/0（或者成对的 0.0.0.0/1 与 128.0.0.0/1）。当个人代理 TUN 把 VPN 网关服务器 IP 吞进代理隧道，或者企业 VPN 把代理节点服务器 IP 拉进公司内网路由时，封装后的隧道外层数据包会再次进入隧道，形成路由死循环从而瞬间断流。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "路由表里的 0.0.0.0/1 和 128.0.0.0/1 为什么能抢过默认网关 0.0.0.0/0？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "操作系统内核转发遵循最长前缀匹配原则（LPM），优先级永远高于接口跃点数 Metric。0.0.0.0/1 和 128.0.0.0/1 的前缀长度是 1，比默认路由 /0 更精确，恰好覆盖全部 IPv4 空间。OpenVPN 的 def1 策略和大多数 TUN 代理都用这两条半掩码路由接管全局流量，因此谁后启动或谁细分了更长前缀就会夺走控制权。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在企业网关下发全隧道策略（非 Split-Tunnel）时还能并行个人代理吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这取决于企业安全客户端是否注入了宿主防火墙封锁规则。若 Cisco AnyConnect 或 Pulse 启用了严格的 Local LAN Access 禁令并拦截非 VPN 接口出站，本机 TUN 或多网卡并行会被直接丢弃；若仅下发路由表而未拦截本地回环与物理网卡直出，可以通过关闭个人代理 TUN 并仅使用本地 SOCKS5/HTTP 混合端口，或为代理服务器 IP 添加 /32 静态直连路由绕行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启本地代理 TUN 后，公司内网 OA 域名（如 oa.corp.local）打不开是什么原因？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "九成以上属于 DNS 解析污染或 FakeIP 劫持。内网域名通常只在公司内网 DNS 服务器上有私有 A 记录，而开启代理 TUN 后，所有 53 端口请求被拦截到了代理内核，并返回了 198.18.0.0/16 段的虚假 IP，或者交给远端 DoH 解析导致 NXDOMAIN。解决方法是在代理 DNS 配置中把公司内网后缀显式指定给企业 VPN 分配的内网 DNS 地址直连解析。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 sing-box 或 Mihomo 中配置标准的私网与公司内网段排除清单？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Mihomo（Clash Meta）中可在 tun.route-exclude-address 数组内填入 RFC 1918 私网段、CGNAT 段 100.64.0.0/10 以及公司专属网段；在 sing-box 的 TUN 入站中则对应使用 route_exclude_address 字段。这样内核在路由查表阶段就会跳过代理虚拟网卡，直接交由系统原路由表或企业 VPN 虚拟网卡转发。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Windows 下如何通过调整接口跃点数（Metric）稳固双隧道优先级？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在管理员 PowerShell 中运行 Get-NetIPInterface 可查看各网卡当前的 InterfaceMetric。数值越小优先级越高。当两个隧道同时下发相同前缀长度的路由时，通过 Set-NetIPInterface 将需要主导外网出口的接口跃点调小（如设为 5），将次要接口调大（如设为 50），即可防止每次重连后默认出口随机漂移。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 使用 utun0、utun1 等多虚拟网卡时如何排查谁拿到了最终流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "macOS 终端中执行 netstat -rn -f inet 可以列出完整 IPv4 路由表，再用 route -n get 目标IP 查看某条流量的精确出站接口及网关。同时运行 scutil --dns 检查不同作用域（Scoped）与补充匹配域名（SupplementalMatchDomains）下系统到底把 DNS 交给了哪张 utun 接口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "把 WireGuard 办公隧道直接写进 sing-box 或 Mihomo 内核作 Outbound 相比独立客户端有什么优势？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "将公司 WireGuard 配置直接整合进 sing-box 的 wireguard endpoint 或 Mihomo 的 wireguard 代理节点后，全机仅保留唯一一个本地 TUN 接管流量，彻底消除了双 TUN 抢路由和双 DNS 劫持问题。内网网段与域名通过规则直接分发到 wireguard 出站，外网流向代理机场节点，直连走物理网卡，架构最干净。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "AnyConnect 断开或重连后把本地代理的路由覆盖了怎么办？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Cisco AnyConnect 的 vpnagentd 服务会周期性校验路由表并强制重写与自己冲突的默认路由或排除项。因此建议尽量不要在 AnyConnect 运行期间强开全局 TUN，而是使用系统代理（HTTP/SOCKS5 端口）配合浏览器 PAC 或 SwitchyOmega 分流插件；若必须使用 TUN，应先连好 AnyConnect 再启动代理 TUN，并在代理配置中严格排除公司网段。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么公司内网视频会议或 SSH 连上后几十秒就卡死，但 ping 还能通？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这通常是多重隧道叠加引发的 MTU 黑洞问题。物理网卡默认 MTU 为 1500，套一层企业 VPN 后有效载荷降到约 1400 至 1420，若再经过个人代理 TUN 封装，TCP MSS 协商过大就会产生需要分片但携带 DF 标志的数据包被沿途丢弃。小包 ICMP ping 能过，大数据包 SSH 输出或视频流立刻卡死，应将代理 TUN 的 MTU 调低至 1280 或 1360。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">拓扑与路由共存</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">内网共存 · 116</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：LPM / Split-Tunnel / Metric / FakeIP Bypass</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        企业内网 VPN（AnyConnect / WireGuard / OpenVPN）与个人代理并行架构：Split-Tunnel 与路由权重点排查
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解决连接办公 VPN 后外网代理断连、或打开本地代理 TUN 后公司内网域名/OA 失联的路由权重夺抢问题，提供接口跃点与私网段排除清单。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：远程办公场景下的“双虚拟网卡夺权战争”</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于需要同时访问公司内部 Git/Jira/OA 系统与海外技术文档、AI 编程工具的开发者而言，<strong>企业内网 VPN（Cisco AnyConnect、OpenVPN、WireGuard）</strong>与<strong>个人代理（Mihomo/Clash TUN、sing-box TUN）</strong>的共存几乎是每天都在面对的高频痛点。一旦两者同时创建虚拟网卡并向内核路由表写入规则，轻则公司内网打不开，重则触发隧道包套娃死锁，整机瞬间断网。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            要实现“内网流量进办公隧道、外网研究流量走个人代理、境内常规流量直出物理网卡”的三路并行，必须理解操作系统内核的<strong>最长前缀匹配（LPM）</strong>、<strong>接口跃点（Metric）</strong>以及<strong>私网段/内网域名 DNS 隔离</strong>机制。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 冲突本质：LPM 最长前缀匹配与默认路由劫持
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            大多数用户误以为连接两个虚拟网络工具只是“多加了两张网卡”，调节网卡跃点数就能分出胜负。但在操作系统 IP 路由栈中，<strong>子网掩码前缀长度（Prefix Length）的优先级绝对高于接口跃点数（Metric）</strong>。只有在前缀长度完全一致时，内核才会比较 Metric 大小。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了在不删除用户原有默认网关（<code>0.0.0.0/0</code>）的前提下无损接管全部流量，OpenVPN 的 <code>redirect-gateway def1</code> 与大多数代理客户端的 TUN 模式都会向系统注入两条半掩码路由：<code>0.0.0.0/1</code> 和 <code>128.0.0.0/1</code>。它们的掩码长度为 1，比物理网卡的 <code>/0</code> 更长，因而完美覆盖了全部 IPv4 地址空间。当企业 VPN 与个人代理同时往系统里塞 <code>/1</code> 路由、甚至一方进一步拆分成 <code>/2</code> 或 <code>/3</code> 时，路由表就会陷入剧烈震荡。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">企业 VPN 类型</th>
+                                        <th class="p-3 font-semibold">典型路由接管手法</th>
+                                        <th class="p-3 font-semibold">与代理 TUN 共存难度与特征</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">Cisco AnyConnect / Secure Client</td>
+                                        <td class="p-3">守护进程周期性监控并强制刷新路由表与防火墙策略（<code>vpnagentd</code>）</td>
+                                        <td class="p-3">极高。非 Split-Tunnel 模式下会封杀本地绕过路由，强开双 TUN 极易触发断网保护</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">OpenVPN</td>
+                                        <td class="p-3"><code>def1</code> 注入 <code>0.0.0.0/1</code> + <code>128.0.0.0/1</code>，或仅下发公司网段明细路由</td>
+                                        <td class="p-3">中等。若服务端启用隧道分离仅推内网段，则只需在代理 TUN 排除对应网段即可稳定共存</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">WireGuard</td>
+                                        <td class="p-3">完全由客户端本地 <code>AllowedIPs</code> 决定路由表写入范围</td>
+                                        <td class="p-3">低。用户自主可控，既可精确收窄 <code>AllowedIPs</code>，也可直接内嵌进 sing-box / Mihomo 内核</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 架构定型：Split-Tunnel 并行 vs 单核整合模式
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在动手修改路由表之前，应当先依据企业客户端的控制权限选择最省心的并行拓扑。强行让两个守护进程在系统路由表里互相覆盖是最脆弱的做法。
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>模式 A（内核一体化整合，最推荐）：</strong>若公司提供的是标准 WireGuard（或支持标准配置的隧道），直接在 sing-box 或 Mihomo 中将其配置为 <code>wireguard</code> 出站节点（Endpoint/Proxy），关闭独立的 WireGuard 客户端。此时全机只有代理内核创建唯一一张 TUN 网卡，内网段与公司域名直接走该出站，彻底杜绝路由抢夺。</li>
+                            <li><strong>模式 B（企业 Split-Tunnel + 代理 TUN 排除）：</strong>若企业使用 OpenVPN 或 AnyConnect 且只向你下发公司私网段（如 <code>10.0.0.0/8</code>、<code>172.16.0.0/12</code>）而不接管 <code>0.0.0.0/1</code>，则可保持企业 VPN 独立运行，并在个人代理 TUN 中把企业内网段列入 <code>route-exclude-address</code>，使其绕过代理 TUN 直落企业虚拟网卡。</li>
+                            <li><strong>模式 C（企业全隧道强管控 + 系统局部代理）：</strong>如果公司 AnyConnect 强制接管全局且禁止修改路由，应当<strong>彻底关闭个人代理的 TUN 模式</strong>，仅开启本地 Mixed/SOCKS5/HTTP 端口（如 <code>127.0.0.1:7890</code>），配合终端环境变量或浏览器插件按域名分流外网请求。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 代理 TUN 私网段排除清单与 FakeIP 内网域名分流
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即使路由表把公司网段正确排除了，很多人在开启代理 TUN 后依然打不开 <code>gitlab.corp.internal</code> 或公司 OA。原因在于：代理 TUN 通常会劫持全机 UDP/TCP 53 端口的 DNS 查询。如果代理内核将内网域名交给了公共 DoH（如 223.5.5.5 或 8.8.8.8）或直接回复了 <code>198.18.0.0/16</code> 段的 FakeIP，浏览器拿着虚假 IP 或 NXDOMAIN 根本无法与内网服务器建立握手。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">Mihomo（Clash Meta）标准私网排除 + 内网 DNS 隔离示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>tun:
+  enable: true
+  stack: system
+  mtu: 1360
+  auto-route: true
+  auto-detect-interface: true
+  # 严格排除 RFC1918 私网、CGNAT 及企业专有内网段，避免抢占企业 VPN 路由
+  route-exclude-address:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - fc00::/7
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "+.corp.internal"
+    - "+.oa.company.com"
+  nameserver-policy:
+    # 将公司内网域名定向交给企业 VPN 下发的内网 DNS 解析（不走代理）
+    "+.corp.internal": "10.10.0.53#DIRECT"
+    "+.oa.company.com": "10.10.0.53#DIRECT"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 sing-box 中对应的 TUN 排除字段为 <code>route_exclude_address</code>，同时建议将内网域名放入 <code>dns.rules</code> 指向直连内网 DNS 的 <code>local</code> 或 <code>udp</code> 服务器并配置 <code>disable_cache</code> 或跳过 FakeIP，确保拿到的始终是企业真实内网 IP。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 跨平台路由权重与接口跃点排查实战命令
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            当出现“代理连不上”、“内网 SSH 超时”或“重启后流量突然走错出口”时，不要盲目重装客户端，应直接读取内核当前生效的路由表与 DNS 作用域状态。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-cyan-300">Windows / macOS / Linux 路由与跃点快速诊断命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. Windows PowerShell：查看所有虚拟网卡接口跃点（数值越小越优先）
+Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric | Format-Table ifIndex,InterfaceAlias,InterfaceMetric,ConnectionState
+
+# 将代理 TUN（假设别名为 Meta）跃点固定为 5，避免被重启后的 VPN 网卡顶替
+Set-NetIPInterface -InterfaceAlias "Meta" -InterfaceMetric 5
+
+# 2. Windows CMD：检查 0.0.0.0/1、128.0.0.0/1 与企业网段具体落入哪个网关
+route print -4
+
+# 3. macOS：检查特定内网 IP 最终从哪个 utun 接口出站，以及 DNS 解析作用域
+route -n get 10.20.30.40
+scutil --dns | grep -E "resolver|nameserver|domain"
+
+# 4. Linux：使用 ip route get 精确模拟内核转发路径
+ip route get 10.20.30.40
+ip rule show</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 双隧道叠加下的 MTU 黑洞与启动顺序规范
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            除了路由表冲突，企业办公并行中最隐蔽的故障是<strong>分片丢包（PMTU Blackhole）</strong>。如果你在浏览器访问内网小页面正常，但拉取大型 Git 仓库、运行 SSH 大量输出或开启视频会议时连接在几秒后无声卡死，十有八九是 MTU 超限所致。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">排查维度</th>
+                                        <th class="p-3 font-semibold">常见错误状态</th>
+                                        <th class="p-3 font-semibold">标准工程修复方案</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">虚拟网卡 MTU 值</td>
+                                        <td class="p-3">代理 TUN 默认设为 <code>9000</code>（Jumbo）或 <code>1500</code>，叠加 VPN 后产生分片丢弃</td>
+                                        <td class="p-3">将代理 TUN 网卡 MTU 主动降至 <code>1280</code>–<code>1360</code>，消除内层分片</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">隧道启动先后顺序</td>
+                                        <td class="p-3">先开代理 TUN 再连企业 VPN，导致企业 VPN 把代理节点服务器 IP 拉进内网</td>
+                                        <td class="p-3">固定“先连企业 VPN，再开启个人代理”，或为个人代理服务器 IP 写入 <code>/32</code> 静态直连路由</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">IPv6 泄露干扰</td>
+                                        <td class="p-3">企业 VPN 仅处理 IPv4，代理 TUN 接管了 IPv6 导致双栈内网域名解析异常</td>
+                                        <td class="p-3">内网域名若无企业 IPv6 支撑，在代理规则中对内网后缀限制仅查询 IPv4（A 记录）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 企业 VPN 与个人代理并行常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么同时开启企业 VPN 和个人代理 TUN 模式后会立刻断网或回环死锁？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">两个虚拟网卡都在争夺默认路由 0.0.0.0/0（或者成对的 0.0.0.0/1 与 128.0.0.0/1）。当个人代理 TUN 把 VPN 网关服务器 IP 吞进代理隧道，或者企业 VPN 把代理节点服务器 IP 拉进公司内网路由时，封装后的隧道外层数据包会再次进入隧道，形成路由死循环从而瞬间断流。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：路由表里的 0.0.0.0/1 和 128.0.0.0/1 为什么能抢过默认网关 0.0.0.0/0？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">操作系统内核转发遵循最长前缀匹配原则（LPM），优先级永远高于接口跃点数 Metric。0.0.0.0/1 和 128.0.0.0/1 的前缀长度是 1，比默认路由 /0 更精确，恰好覆盖全部 IPv4 空间。OpenVPN 的 def1 策略和大多数 TUN 代理都用这两条半掩码路由接管全局流量，因此谁后启动或谁细分了更长前缀就会夺走控制权。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：在企业网关下发全隧道策略（非 Split-Tunnel）时还能并行个人代理吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这取决于企业安全客户端是否注入了宿主防火墙封锁规则。若 Cisco AnyConnect 或 Pulse 启用了严格的 Local LAN Access 禁令并拦截非 VPN 接口出站，本机 TUN 或多网卡并行会被直接丢弃；若仅下发路由表而未拦截本地回环与物理网卡直出，可以通过关闭个人代理 TUN 并仅使用本地 SOCKS5/HTTP 混合端口，或为代理服务器 IP 添加 /32 静态直连路由绕行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：开启本地代理 TUN 后，公司内网 OA 域名（如 oa.corp.local）打不开是什么原因？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">九成以上属于 DNS 解析污染或 FakeIP 劫持。内网域名通常只在公司内网 DNS 服务器上有私有 A 记录，而开启代理 TUN 后，所有 53 端口请求被拦截到了代理内核，并返回了 198.18.0.0/16 段的虚假 IP，或者交给远端 DoH 解析导致 NXDOMAIN。解决方法是在代理 DNS 配置中把公司内网后缀显式指定给企业 VPN 分配的内网 DNS 地址直连解析。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：如何在 sing-box 或 Mihomo 中配置标准的私网与公司内网段排除清单？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Mihomo（Clash Meta）中可在 tun.route-exclude-address 数组内填入 RFC 1918 私网段、CGNAT 段 100.64.0.0/10 以及公司专属网段；在 sing-box 的 TUN 入站中则对应使用 route_exclude_address 字段。这样内核在路由查表阶段就会跳过代理虚拟网卡，直接交由系统原路由表或企业 VPN 虚拟网卡转发。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：Windows 下如何通过调整接口跃点数（Metric）稳固双隧道优先级？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在管理员 PowerShell 中运行 Get-NetIPInterface 可查看各网卡当前的 InterfaceMetric。数值越小优先级越高。当两个隧道同时下发相同前缀长度的路由时，通过 Set-NetIPInterface 将需要主导外网出口的接口跃点调小（如设为 5），将次要接口调大（如设为 50），即可防止每次重连后默认出口随机漂移。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：macOS 使用 utun0、utun1 等多虚拟网卡时如何排查谁拿到了最终流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">macOS 终端中执行 netstat -rn -f inet 可以列出完整 IPv4 路由表，再用 route -n get 目标IP 查看某条流量的精确出站接口及网关。同时运行 scutil --dns 检查不同作用域（Scoped）与补充匹配域名（SupplementalMatchDomains）下系统到底把 DNS 交给了哪张 utun 接口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：把 WireGuard 办公隧道直接写进 sing-box 或 Mihomo 内核作 Outbound 相比独立客户端有什么优势？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">将公司 WireGuard 配置直接整合进 sing-box 的 wireguard endpoint 或 Mihomo 的 wireguard 代理节点后，全机仅保留唯一一个本地 TUN 接管流量，彻底消除了双 TUN 抢路由和双 DNS 劫持问题。内网网段与域名通过规则直接分发到 wireguard 出站，外网流向代理机场节点，直连走物理网卡，架构最干净。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：AnyConnect 断开或重连后把本地代理的路由覆盖了怎么办？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Cisco AnyConnect 的 vpnagentd 服务会周期性校验路由表并强制重写与自己冲突的默认路由或排除项。因此建议尽量不要在 AnyConnect 运行期间强开全局 TUN，而是使用系统代理（HTTP/SOCKS5 端口）配合浏览器 PAC 或 SwitchyOmega 分流插件；若必须使用 TUN，应先连好 AnyConnect 再启动代理 TUN，并在代理配置中严格排除公司网段。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：为什么公司内网视频会议或 SSH 连上后几十秒就卡死，但 ping 还能通？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这通常是多重隧道叠加引发的 MTU 黑洞问题。物理网卡默认 MTU 为 1500，套一层企业 VPN 后有效载荷降到约 1400 至 1420，若再经过个人代理 TUN 封装，TCP MSS 协商过大就会产生需要分片但携带 DF 标志的数据包被沿途丢弃。小包 ICMP ping 能过，大数据包 SSH 输出或视频流立刻卡死，应将代理 TUN 的 MTU 调低至 1280 或 1360。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="tailscale-derp-overlay-coexist-proxy-routing.html" class="text-cyan-400 hover:underline">Tailscale 组网与代理 TUN 路由共存解析 &rarr;</a>
+                            <a href="sing-box-tailscale-wireguard-endpoint-native.html" class="text-cyan-400 hover:underline">sing-box 原生集成 WireGuard / Tailscale 架构 &rarr;</a>
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Wintun / gVisor 与 TUN 路由排错指南 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海工具安全设置避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

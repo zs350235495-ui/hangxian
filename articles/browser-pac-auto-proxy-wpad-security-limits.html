@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PAC 自动代理脚本与 WPAD 机制技术边界：FindProxyForURL 性能瓶颈及逐步被 TUN 取代的底层逻辑 - 航线引航</title>
+    <meta name="description" content="梳理传统 1995 Netscape PAC 函数单线程解析开销、WPAD 广播投毒隐患、无法覆盖非 HTTP 应用及在现代 Chrome/macOS 下的兼容性限制。">
+    <meta name="keywords" content="PAC 脚本,FindProxyForURL,WPAD 劫持,dnsResolve 阻塞,PAC vs TUN,浏览器自动代理">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/browser-pac-auto-proxy-wpad-security-limits">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="PAC 自动代理脚本与 WPAD 机制技术边界：FindProxyForURL 性能瓶颈及逐步被 TUN 取代的底层逻辑 - 航线引航">
+    <meta property="og:description" content="梳理传统 1995 Netscape PAC 函数单线程解析开销、WPAD 广播投毒隐患、无法覆盖非 HTTP 应用及在现代 Chrome/macOS 下的兼容性限制。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/browser-pac-auto-proxy-wpad-security-limits">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "PAC 自动代理脚本与 WPAD 机制技术边界：FindProxyForURL 性能瓶颈及逐步被 TUN 取代的底层逻辑",
+      "description": "梳理传统 1995 Netscape PAC 函数单线程解析开销、WPAD 广播投毒隐患、无法覆盖非 HTTP 应用及在现代 Chrome/macOS 下的兼容性限制。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/browser-pac-auto-proxy-wpad-security-limits"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "PAC 自动代理脚本的核心工作原理是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PAC（Proxy Auto-Config）诞生于 1995 年的 Netscape Navigator 2.0，本质上是一段在浏览器内部沙箱中执行的 JavaScript 文件。每当浏览器或支持系统代理的应用发起一个 HTTP 或 HTTPS 请求前，都会调用脚本中的 FindProxyForURL(url, host) 函数，根据返回值（如 DIRECT、PROXY 或 SOCKS5）决定直连或走指定代理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么早期包含数万条域名规则的超大 PAC 文件会导致浏览器打开网页极度卡顿？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PAC 引擎通常在单线程或独立有限的 JS 解析器实例中同步求值。如果脚本包含上万个 shExpMatch 通配符或线性数组遍历，每次加载网页触发上百个子资源请求时都要串行执行上百次脚本匹配；更致命的是脚本中若调用了 dnsResolve 或 isInNet，会引发同步阻塞式本地 DNS 查询，在 DNS 超时时直接拖死整个浏览器网络线程。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "什么是 WPAD（Web Proxy Auto-Discovery），为什么现代安全规范建议彻底禁用它？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "WPAD 允许客户端在接入局域网时自动通过 DHCP Option 252、DNS 查询 wpad 主机名，甚至回退到 LLMNR/NBT-NS 局域网广播来寻找并下载 wpad.dat 代理脚本。攻击者只需在同一 Wi-Fi 下伪造 LLMNR 或 DHCP 响应，就能下发恶意 PAC 将受害者的全部 HTTP/HTTPS 流量导向攻击者代理服务器，执行凭据窃取或载荷注入。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么启用了 PAC 代理后，终端 git、Docker、游戏客户端依然无法翻越或分流？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "PAC 是纯应用层的 JavaScript 规则约定，操作系统内核既不内置 JS 引擎也不会拦截普通 TCP/UDP 套接字去执行 FindProxyForURL。除了主流浏览器、部分桌面 Electron 应用及支持系统 PAC 的极少数软件外，命令行工具（curl、git、pip）、游戏引擎和底层 UDP 通信根本不会主动查询系统 PAC 配置。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "现代 Chrome 和 Edge 为什么会剥离 PAC URL 中的完整路径与查询参数？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "为了防止跨站信息泄露与隐私追踪，Chromium 内核以及现代浏览器在执行 HTTPS 站点的 PAC 脚本时，默认会剥离 URL 中的路径（path）和查询参数（query），只将协议与主机名传入 FindProxyForURL。因此依赖路径关键词做分流的古老 PAC 规则在现代 HTTPS 环境下早已全面失效。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "macOS 与 Windows 对本地 file:// 协议或 127.0.0.1 的 PAC 文件加载有哪些限制？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "出于安全沙箱加固，现代 Chrome（80+）和 macOS 系统服务早已废弃从本地 file:// 路径直接读取 PAC 脚本。目前必须由本地代理软件起一个微型 HTTP 服务（如 127.0.0.1 上的 /pac 端点）来下发脚本；同时在 macOS 休眠唤醒或切换 Wi-Fi 时，系统 NetworkConfiguration 框架常出现未及时重载本地 PAC 缓存的延迟。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "现代代理客户端提供的“系统代理（System Proxy）规则模式”和传统 PAC 模式是一回事吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不是一回事。传统 PAC 模式把成千上万条分流规则塞进 JS 文件交给浏览器逐个判断走 DIRECT 还是 PROXY；而现代代理客户端（如 Clash Verge、sing-box）开启“系统代理”时，通常直接把系统代理指向单一固定的本地混合端口（如 127.0.0.1:7890），把域名、GeoIP 与 Rule-Set 分流运算全部收归性能极强的 Go/Rust 内核内部执行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PAC 脚本返回值里的 SOCKS 与 SOCKS5 有什么兼容性坑点？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最初 1995 年的 PAC 规范只定义了 PROXY 和 SOCKS 两个关键字，并未区分 SOCKS4 与 SOCKS5。现代 Chromium 衍生浏览器广泛支持 SOCKS5 关键字并默认把域名直接交由代理远端解析，但部分老旧 Windows WinHTTP 组件或 Safari 历史版本在遇到 SOCKS5 字符串时兼容性欠佳，往往需要降级写为 PROXY（HTTP CONNECT）才能稳定握手。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在现代企业网络环境中，还有哪些场景依然保留 PAC 而未全面转向 TUN？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在高度受限的企业受管终端（无管理员权限安装 TUN 虚拟网卡驱动）、部分多租户 VDI 虚拟桌面以及仅需对浏览器内网 OA 与外网 SaaS 做简单隔离的轻量化办公网中，由内网 HTTPS 统一托管且通过 MDM 下发的简化版 PAC（通常仅几十行白名单判断）仍然具有部署零驱动依赖的优势。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "从 PAC 迁移到现代 TUN 虚拟网卡或旁路由方案后，分流能力有哪些质变？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "迁移至 TUN 或网关透明代理后，第一是覆盖范围从“仅浏览器 HTTP”扩展到全系统任意进程与任意 TCP/UDP 协议（含 QUIC、DNS 与游戏加速）；第二是分流性能由单线程 JS 正则提升至内核内毫秒级 Radix Tree/SRS 二进制规则匹配；第三是彻底消除了本地端口与 WPAD 广播暴露带来的内网劫持隐患。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">浏览器机制与客户端分流演进</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">浏览器机制 · 114</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">协议演进：PAC (1995) / WPAD / Chromium Sandbox / TUN</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        PAC 自动代理脚本与 WPAD 机制技术边界：FindProxyForURL 性能瓶颈及逐步被 TUN 取代的底层逻辑
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        梳理传统 1995 Netscape PAC 函数单线程解析开销、WPAD 广播投毒隐患、无法覆盖非 HTTP 应用及在现代 Chrome/macOS 下的兼容性限制。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：从“PAC 模式走天下”到“全面退居二线”的三十年演进</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在早年桌面代理工具（如传统 Shadowsocks 客户端）的时代，“PAC 模式”几乎是自动分流的代名词——软件在本地生成一份包含几万行域名列表的 <code>pac.txt</code>，再把操作系统指向这段 JavaScript 脚本。但进入 2026 年，无论是 Mihomo（Clash Meta）还是 sing-box 桌面生态，都几乎彻底废弃了传统 PAC 模式，转而以内核内部 Rule-Set 搭配 <strong>System Proxy</strong> 或 <strong>TUN 虚拟网卡</strong>为核心。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这并不是开发者的一时偏好，而是因为诞生于 1995 年网景浏览器时代的 PAC 与 WPAD 协议，在单线程同步阻塞、局域网劫持风险、非 HTTP 盲区以及现代浏览器隐私裁剪面前，已经触及了难以修复的架构天花板。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 FindProxyForURL 的执行模型与 dnsResolve() 阻塞灾难
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            PAC 文件的核心契约极其简单：向浏览器内部轻量 JS 沙箱暴露一个名为 <code>FindProxyForURL(url, host)</code> 的全局函数。浏览器每次准备对某个 URL 发起 TCP 连接之前，都必须把目标 <code>url</code> 与 <code>host</code> 传给该函数，并等待它返回策略字符串：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>// 1995 年 Netscape 规范延续至今的典型 PAC 逻辑骨架
+function FindProxyForURL(url, host) {
+    // 1. 本地主机与内网直连判断
+    if (isPlainHostName(host) || shExpMatch(host, "*.local")) {
+        return "DIRECT";
+    }
+    // 2. 高危阻塞函数：每次调用都会触发同步本地 DNS 解析，可能拖死解析器线程
+    var resolved_ip = dnsResolve(host);
+    if (isInNet(resolved_ip, "192.168.0.0", "255.255.0.0")) {
+        return "DIRECT";
+    }
+    // 3. 大规模数组线性遍历或正则匹配（数万条规则下 CPU 飙升）
+    if (dnsDomainIs(host, "github.com")) {
+        return "PROXY 127.0.0.1:7890; SOCKS5 127.0.0.1:7891; DIRECT";
+    }
+    return "DIRECT";
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            这套模型在 1995 年仅有几十条内网规则时表现良好，但在现代环境下却暴露出三大硬伤：第一，打开一个包含上百个第三方资源的现代网页时，浏览器需连续同步求值上百次 JS 函数，旧版线性或正则型 PAC 脚本消耗极高；第二，<code>dnsResolve()</code> 和 <code>isInNet()</code> 在底层执行的是<strong>同步阻塞式 DNS 查询</strong>，一旦某个冷门域名 DNS 响应慢，整个浏览器的 PAC 求值线程（通常全局只有 1 个或极少数工作线程）就会被锁死，导致其他标签页全部处于“正在解析代理脚本”的假死状态；第三，如果用户同时访问污染域名，客户端本地先发起 <code>dnsResolve()</code> 反而会直接触发 DNS 泄露。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 WPAD 自动发现机制与局域网广播投毒隐患
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了避免企业 IT 管理员逐台电脑手动填写 PAC 地址，业界曾推出 WPAD（Web Proxy Auto-Discovery Protocol）自动发现协议。当电脑勾选“自动检测设置”连入 Wi-Fi 时，系统会按顺序尝试定位并下载代理配置脚本：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-amber-300 font-mono leading-relaxed"><code>[1] DHCP Option 252  ──► 向路由器询问是否下发 PAC URL
+        │ (若无响应)
+        ▼
+[2] DNS 逐级试探     ──► 依次查询 wpad.corp.example.com / wpad.example.com
+        │ (若 DNS 不存在 wpad 记录)
+        ▼
+[3] LLMNR / NBT-NS   ──► 在局域网发组播/广播询问 "谁是 WPAD 主机？"  [高危攻击面!]
+        │
+        ▼
+[4] HTTP 下载执行    ──► 拉取 http://wpad/wpad.dat 并立即按其规则接管流量</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            步骤 3 正是著名的<strong>WPAD 投毒攻击</strong>温床。在咖啡厅、机场或未隔离客户端的办公内网中，攻击者只需运行类似 Responder 的工具监听局域网广播，抢答自己是 <code>wpad</code> 服务器并下发一段将全部 HTTP 流量指向攻击者 IP 的 <code>wpad.dat</code>，就能瞬间完成对开启自动代理探测主机（尤其是历史默认开启该选项的 Windows 设备）的无感流量劫持与认证哈希窃取。因此，现代安全加固基线普遍强制要求关闭系统“自动检测设置”以及禁用 LLMNR/NetBIOS。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 现代浏览器沙箱与操作系统兼容性裁剪
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            随着浏览器安全模型不断收紧，传统 PAC 赖以生存的许多特性在现代 Chrome、Edge 以及 macOS 上陆续被阉割或限制：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">平台 / 浏览器</th>
+                                        <th class="p-3 font-semibold">现代限制与裁剪机制</th>
+                                        <th class="p-3 font-semibold">对旧版 PAC 脚本的实际冲击</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Chromium / Chrome / Edge</td>
+                                        <td class="p-3">HTTPS 请求传入 <code>FindProxyForURL</code> 前强制剥离路径（Path）与查询参数</td>
+                                        <td class="p-3">依赖 URL 关键词或路径区分内网子系统的分流规则彻底失效，仅剩域名可用</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Chromium / macOS 沙箱</td>
+                                        <td class="p-3">全面禁止加载 <code>file://</code> 本地路径 PAC 脚本</td>
+                                        <td class="p-3">本地客户端必须自建微型 HTTP Server（如 <code>127.0.0.1</code>）托管 PAC 接口</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">macOS NetworkExtension</td>
+                                        <td class="p-3">休眠唤醒、Wi-Fi 切换时对本地回环 PAC 存在缓存延迟或拉取失败</td>
+                                        <td class="p-3">合盖再打开笔记本后前几十秒经常网页白屏或误走直连</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">非浏览器 CLI / 游戏进程</td>
+                                        <td class="p-3">不内置 V8/JavaScriptCore 引擎，根本不解析 PAC</td>
+                                        <td class="p-3">终端包管理器、Docker 拉取、游戏 UDP 语音全部漏网走直连</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 为什么现代代理架构走向“内核分流 + TUN 接管”？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对比传统的“PAC 脚本分流”、现代的“系统固定代理端口 + 内核分流”以及终极形态的“TUN 虚拟网卡分流”，可以清晰看到网络代理技术把控制权一步步从应用层 JS 沙箱收回至高性能代理内核与三层协议栈的演进脉络：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">评估维度</th>
+                                        <th class="p-3 font-semibold">传统 PAC 自动脚本</th>
+                                        <th class="p-3 font-semibold">系统代理 (固定端口 + 内核规则)</th>
+                                        <th class="p-3 font-semibold">TUN 虚拟网卡模式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">分流规则执行引擎</td>
+                                        <td class="p-3">浏览器内单线程 JS 沙箱</td>
+                                        <td class="p-3">Go / Rust 原生并发匹配（Radix Tree / SRS）</td>
+                                        <td class="p-3">Go / Rust 原生内核匹配 + 协议嗅探</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">进程与协议覆盖率</td>
+                                        <td class="p-3">仅限支持 PAC 的浏览器与少数客户端（无 UDP）</td>
+                                        <td class="p-3">仅限读取系统 HTTP/SOCKS 代理的应用</td>
+                                        <td class="p-3 text-emerald-300">全系统 100% 进程，完整接管 TCP / UDP / QUIC / ICMP</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">DNS 防泄露能力</td>
+                                        <td class="p-3">极弱（调用 <code>dnsResolve</code> 即在本地泄密）</td>
+                                        <td class="p-3">较强（域名经 HTTP/SOCKS5h 交由内核解析）</td>
+                                        <td class="p-3 text-emerald-300">极强（配合 Fake-IP 或 hijacked DNS 彻底消除泄露）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">管理员权限依赖</td>
+                                        <td class="p-3 text-cyan-300">零权限要求（适合受管办公机）</td>
+                                        <td class="p-3 text-cyan-300">零权限要求</td>
+                                        <td class="p-3">需管理员/root 权限创建 Wintun / utun 接口</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 遗留场景处理与现代排障自检清单
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在企业受限环境必须保留 PAC 或排查旧系统网络异常时，重点核查操作系统是否残留失效的 WPAD 与 PAC 指针：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-emerald-300 font-mono leading-relaxed"><code># macOS 检查当前活跃网卡的自动代理配置 (Auto Proxy / Auto Discovery)
+scutil --proxy
+networksetup -getautoproxyurl "Wi-Fi"
+networksetup -getproxyautodiscovery "Wi-Fi"
+
+# Windows PowerShell 查询当前用户 WinINet 代理与 WPAD 注册表状态
+Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" | Select-Object AutoConfigURL, AutoDetect, ProxyEnable, ProxyServer</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果个人桌面电脑已经开启了 TUN 模式，却发现在部分浏览器里依然报错代理连接被拒绝，十有八九是之前卸载旧代理软件时在系统里遗留了指向死亡端口的 <code>AutoConfigURL</code>（PAC URL）。彻底清空 PAC URL 并关闭 WPAD 自动探测，把分流职责全权交给 TUN 或旁路网关内核，才是兼顾性能与安全的最优解。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 PAC 与 WPAD 机制常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：PAC 自动代理脚本的核心工作原理是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PAC（Proxy Auto-Config）诞生于 1995 年的 Netscape Navigator 2.0，本质上是一段在浏览器内部沙箱中执行的 JavaScript 文件。每当浏览器或支持系统代理的应用发起一个 HTTP 或 HTTPS 请求前，都会调用脚本中的 FindProxyForURL(url, host) 函数，根据返回值（如 DIRECT、PROXY 或 SOCKS5）决定直连或走指定代理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么早期包含数万条域名规则的超大 PAC 文件会导致浏览器打开网页极度卡顿？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PAC 引擎通常在单线程或独立有限的 JS 解析器实例中同步求值。如果脚本包含上万个 shExpMatch 通配符或线性数组遍历，每次加载网页触发上百个子资源请求时都要串行执行上百次脚本匹配；更致命的是脚本中若调用了 dnsResolve 或 isInNet，会引发同步阻塞式本地 DNS 查询，在 DNS 超时时直接拖死整个浏览器网络线程。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：什么是 WPAD（Web Proxy Auto-Discovery），为什么现代安全规范建议彻底禁用它？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">WPAD 允许客户端在接入局域网时自动通过 DHCP Option 252、DNS 查询 wpad 主机名，甚至回退到 LLMNR/NBT-NS 局域网广播来寻找并下载 wpad.dat 代理脚本。攻击者只需在同一 Wi-Fi 下伪造 LLMNR 或 DHCP 响应，就能下发恶意 PAC 将受害者的全部 HTTP/HTTPS 流量导向攻击者代理服务器，执行凭据窃取或载荷注入。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：为什么启用了 PAC 代理后，终端 git、Docker、游戏客户端依然无法翻越或分流？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">PAC 是纯应用层的 JavaScript 规则约定，操作系统内核既不内置 JS 引擎也不会拦截普通 TCP/UDP 套接字去执行 FindProxyForURL。除了主流浏览器、部分桌面 Electron 应用及支持系统 PAC 的极少数软件外，命令行工具（curl、git、pip）、游戏引擎和底层 UDP 通信根本不会主动查询系统 PAC 配置。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：现代 Chrome 和 Edge 为什么会剥离 PAC URL 中的完整路径与查询参数？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">为了防止跨站信息泄露与隐私追踪，Chromium 内核以及现代浏览器在执行 HTTPS 站点的 PAC 脚本时，默认会剥离 URL 中的路径（path）和查询参数（query），只将协议与主机名传入 FindProxyForURL。因此依赖路径关键词做分流的古老 PAC 规则在现代 HTTPS 环境下早已全面失效。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：macOS 与 Windows 对本地 file:// 协议或 127.0.0.1 的 PAC 文件加载有哪些限制？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">出于安全沙箱加固，现代 Chrome（80+）和 macOS 系统服务早已废弃从本地 file:// 路径直接读取 PAC 脚本。目前必须由本地代理软件起一个微型 HTTP 服务（如 127.0.0.1 上的 /pac 端点）来下发脚本；同时在 macOS 休眠唤醒或切换 Wi-Fi 时，系统 NetworkConfiguration 框架常出现未及时重载本地 PAC 缓存的延迟。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：现代代理客户端提供的“系统代理（System Proxy）规则模式”和传统 PAC 模式是一回事吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不是一回事。传统 PAC 模式把成千上万条分流规则塞进 JS 文件交给浏览器逐个判断走 DIRECT 还是 PROXY；而现代代理客户端（如 Clash Verge、sing-box）开启“系统代理”时，通常直接把系统代理指向单一固定的本地混合端口（如 127.0.0.1:7890），把域名、GeoIP 与 Rule-Set 分流运算全部收归性能极强的 Go/Rust 内核内部执行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：PAC 脚本返回值里的 SOCKS 与 SOCKS5 有什么兼容性坑点？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最初 1995 年的 PAC 规范只定义了 PROXY 和 SOCKS 两个关键字，并未区分 SOCKS4 与 SOCKS5。现代 Chromium 衍生浏览器广泛支持 SOCKS5 关键字并默认把域名直接交由代理远端解析，但部分老旧 Windows WinHTTP 组件或 Safari 历史版本在遇到 SOCKS5 字符串时兼容性欠佳，往往需要降级写为 PROXY（HTTP CONNECT）才能稳定握手。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在现代企业网络环境中，还有哪些场景依然保留 PAC 而未全面转向 TUN？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在高度受限的企业受管终端（无管理员权限安装 TUN 虚拟网卡驱动）、部分多租户 VDI 虚拟桌面以及仅需对浏览器内网 OA 与外网 SaaS 做简单隔离的轻量化办公网中，由内网 HTTPS 统一托管且通过 MDM 下发的简化版 PAC（通常仅几十行白名单判断）仍然具有部署零驱动依赖的优势。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：从 PAC 迁移到现代 TUN 虚拟网卡或旁路由方案后，分流能力有哪些质变？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">迁移至 TUN 或网关透明代理后，第一是覆盖范围从“仅浏览器 HTTP”扩展到全系统任意进程与任意 TCP/UDP 协议（含 QUIC、DNS 与游戏加速）；第二是分流性能由单线程 JS 正则提升至内核内毫秒级 Radix Tree/SRS 二进制规则匹配；第三是彻底消除了本地端口与 WPAD 广播暴露带来的内网劫持隐患。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">桌面端 Wintun 与 gVisor TUN 接管原理 &rarr;</a>
+                            <a href="python-nodejs-golang-cli-tls-ca-proxy-env.html" class="text-cyan-400 hover:underline">为什么命令行工具不理会 PAC：环境变量差异 &rarr;</a>
+                            <a href="socks5-http-connect-local-mixed-port-internals.html" class="text-cyan-400 hover:underline">本地 mixed 端口（HTTP/SOCKS5）监听机制 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">桌面与企业网络配置避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

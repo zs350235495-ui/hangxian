@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>为什么 Chrome/Edge 已走代理仍有域名直连泄漏：内置安全 DNS（DoH）与 QUIC 异步解析绕过机制定位 - 航线引航</title>
+    <meta name="description" content="解析 Chromium 内置 Async DNS Client 与 DoH 特性绕开系统 Host/FakeIP 造成规则失效的原因，及利用浏览器策略与 UDP 443 处理消除泄漏的方法。">
+    <meta name="keywords" content="Chrome DoH 泄漏,Edge 安全 DNS,Async DNS Client,QUIC 绕过代理,UDP 443 拦截,FakeIP 失效排查">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/chrome-edge-quic-async-dns-bypass-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="为什么 Chrome/Edge 已走代理仍有域名直连泄漏：内置安全 DNS（DoH）与 QUIC 异步解析绕过机制定位 - 航线引航">
+    <meta property="og:description" content="解析 Chromium 内置 Async DNS Client 与 DoH 特性绕开系统 Host/FakeIP 造成规则失效的原因，及利用浏览器策略与 UDP 443 处理消除泄漏的方法。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/chrome-edge-quic-async-dns-bypass-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "为什么 Chrome/Edge 已走代理仍有域名直连泄漏：内置安全 DNS（DoH）与 QUIC 异步解析绕过机制定位",
+      "description": "解析 Chromium 内置 Async DNS Client 与 DoH 特性绕开系统 Host/FakeIP 造成规则失效的原因，及利用浏览器策略与 UDP 443 处理消除泄漏的方法。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/chrome-edge-quic-async-dns-bypass-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么开启了系统代理或 TUN 模式，Chrome 还是在用本地直连 DNS 解析或泄漏？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "现代 Chromium 内核（包括 Chrome 和 Edge）默认启用了内置的 Async DNS Client 与安全 DNS（DoH）自动升级机制。如果操作系统或路由器的 DNS 恰好在 Chromium 的 DoH 自动升级列表里，或者用户手动打开了使用安全 DNS，浏览器会直接通过 HTTPS 443 端口向公共 DoH 服务器发起异步解析，完全绕过本地 UDP 53 劫持与系统 hosts。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何判断当前 Chrome 或 Edge 是否已经启用了内置 DoH 或异步 DNS？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在浏览器地址栏输入 chrome://net-internals/#dns（Edge 为 edge://net-internals/#dns）即可查看当前生效的 Async DNS Configuration。如果其中的 Internal DNS client enabled 显示为 true，且 DoH servers 列表存在第三方 URL，或者在代理日志里看到大量发往 8.8.8.8、1.1.1.1 或 dns.alidns.com 的 HTTPS 请求，就说明内置 DNS 正在接管解析。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Chrome 开启安全 DNS 后为什么会导致 FakeIP 模式规则失效或无法打开内网网站？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "FakeIP 机制依赖代理内核拦截客户端发往 53 端口的明文 DNS 请求，从而下发 198.18.0.0/16 段的虚拟映射 IP。当浏览器改用内置 DoH 向外部服务器发送 HTTPS 加密查询时，代理在 TUN 层只能看到发往外部 DoH IP 的 443 流量，无法剥离并伪造 DNS 响应，结果浏览器拿到了真实污染 IP 或公网 NXDOMAIN，导致内网域名和基于 FakeIP 的分流彻底失灵。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在本地仅使用 HTTP/SOCKS5 系统代理时，浏览器还会发生 DNS 泄漏吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "会，尤其在预连接、HTTPS SVBC/HTTPS 记录探测以及 WebRTC STUN 请求时。虽然普通网页 HTTP/HTTPS 请求在走 SOCKS5h 或 HTTP CONNECT 代理时会把域名直接传给远端代理节点，但浏览器内置的 Async DNS 仍可能同时向本地或 DoH 服务器预解析域名、查询 ECH 配置或拉取 DNS 记录，从而把正在访问的目标域名暴露给本地网络或直连 DNS。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么代理内核的规则列表里常常建议屏蔽 UDP 443（QUIC）流量？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Chrome 和 Edge 对支持 HTTP/3 的网站（如 YouTube、Google、Cloudflare 站点）默认优先尝试 QUIC（基于 UDP 443）。在部分仅支持 TCP 代理或未开启 UDP 转发、以及无法识别 QUIC 协议内 SNI 的透明代理/Sniffer 环境下，QUIC 握手包要么直接走本地网卡泄漏，要么频繁超时卡顿。直接在代理规则中对常见域名拒绝 UDP 443，可迫使浏览器瞬间回退到标准 TCP 443 的 HTTP/2。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "除了在浏览器设置里手动关闭安全 DNS，还有更彻底的企业策略固化方式吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "有。Windows 可以通过修改注册表组策略项 DnsOverHttpsMode 为 off 并把 BuiltInDnsClientEnabled 设为 0；macOS 可通过 defaults write 命令写入企业偏好配置；Linux 可在 Chrome 的 managed 策略目录下放置策略 JSON 文件。组策略生效后，浏览器更新也不会偷偷重置安全 DNS 开关。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "关闭浏览器的内置异步 DNS 后，如果系统本身跑着本地 DoH 客户端还安全吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这正是推荐的标准分工架构。把浏览器的内置 DoH 关掉，让它乖乖把所有域名交给操作系统标准接口或代理 TUN 的 53 端口，再由代理内核（sing-box 或 Mihomo）统一用 DoH/DoQ/DoT 向可靠上游发起加密解析并执行国内直连与海外代理分流。这样既保有加密 DNS 的防窃听优势，又绝不会破坏本地路由和规则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Chrome 启动了本地 DNS 预取（DNS Prefetching）或网络预测功能有什么副作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "开启页面预加载和链接预解析后，只要你打开一个包含多个外部链接的网页，浏览器就会在后台自动批量解析页面上所有外链的域名，甚至在你尚未点击之前建立连接。这不仅会造成大量无效的后台直连或代理请求，还会导致代理规则测试和抓包日志中出现莫名其妙的陌生域名访问记录。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么在 SwitchyOmega 等插件切换为直连或自动切换时，老是觉得规则慢半拍？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "因为 Chromium 维护着独立的 DNS Host Cache 和 Socket 连接池。即使你在扩展或代理软件里切换了线路或改了 PAC 规则，已经建立的 HTTP/2 或 QUIC 长连接仍会在连接池里复用到期，而缓存的旧 IP（包括旧 FakeIP）也会持续生效。排查前应当打开 net-internals/#dns 点击 Clear host cache 并在 sockets 页点击 Flush socket pools。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "代理客户端里的 Sniffer（域名嗅探）能解决浏览器直接发 IP 连接的问题吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "能部分补救。如果浏览器通过内置 DoH 拿到了真实 IP 并发起 TLS 连接，sing-box 或 Mihomo 的 Sniffer 可以从 ClientHello 的 SNI 字段里重新提取出真实域名，进而按域名规则路由。但有两个局限：一是 Sniffer 无法阻止 DNS 查询阶段本身的泄漏；二是如果目标站点启用了 ECH（Encrypted Client Hello），真实域名会被加密隐藏，Sniffer 也无能为力。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">浏览器绕过排查</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">浏览器绕过 · 117</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Chromium Async DNS / DoH / QUIC UDP 443</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        为什么 Chrome/Edge 已走代理仍有域名直连泄漏：内置安全 DNS（DoH）与 QUIC 异步解析绕过机制定位
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        解析 Chromium 内置 Async DNS Client 与 DoH 特性绕开系统 Host/FakeIP 造成规则失效的原因，及利用浏览器策略与 UDP 443 处理消除泄漏的方法。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：浏览器不再“听从操作系统 DNS 的安排”</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            许多用户都有过类似疑惑：代理客户端的 TUN 模式明明已经开启、FakeIP 和分流规则也配置得滴水不漏，但在 DNS 泄漏检测网站里依然冒出了本地运营商的 DNS 节点；或者本机 <code>hosts</code> 已经绑定了特定测试 IP，Chrome 却固执地连去了公网服务器。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这并非代理内核出了故障，而是现代 <strong>Chromium 内核（Chrome / Edge / Brave）</strong>自带的一套独立网络栈在幕后“越权”执行：<strong>内置异步 DNS 客户端（Async DNS Client）</strong>、<strong>安全 DNS（DoH 自动升级）</strong>以及 <strong>HTTP/3 QUIC（UDP 443）优先尝试</strong>。如果不从浏览器策略与代理规则两头协同收敛，泄漏与规则失灵就会反复发生。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Chromium Async DNS Client 与 DoH 自动升级绕过链路
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在早年，浏览器发起域名解析必须老老实实调用操作系统的 <code>getaddrinfo()</code> 接口，因此系统 <code>hosts</code>、网卡主备 DNS 以及代理 TUN 对 UDP 53 端口的拦截都能 100% 生效。但为了降低解析阻塞并推广加密 DNS，Chromium 实现了自己的用户态 DNS 解析器（Async DNS Client），并在默认“自动模式”下内置了一份公共解析器映射表。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            当你的物理网卡或路由器恰好把默认 DNS 设为 <code>223.5.5.5</code>、<code>119.29.29.29</code>、<code>8.8.8.8</code> 或 <code>1.1.1.1</code> 等已知支持 DoH 的服务器时，Chrome/Edge 会静默把普通 53 端口查询升级为发往对应 DoH 地址（如 <code>https://dns.alidns.com/dns-query</code>）的 HTTPS 加密请求。这一过程<strong>完全绕开了 UDP 53 端口</strong>：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>FakeIP 机制架空：</strong>由于浏览器不再向 53 端口发包，代理内核无法返回 <code>198.18.0.0/16</code> 的虚拟映射 IP，只能看到一条发往 <code>dns.alidns.com:443</code> 的普通 HTTPS 流量。</li>
+                            <li><strong>内网/国内 DoH 污染回传：</strong>若这条 DoH 查询按照直连规则走了国内 DoH，浏览器直接拿到了被污染的海外站点 IP 或国内 CDN 边缘 IP，后续连入代理时若规则依赖 IP 归属或缺少 Sniffer，就会立刻误判直连。</li>
+                            <li><strong>SVCB/HTTPS 记录泄漏：</strong>在请求开启前，Async DNS 还会异步拉取 <code>TYPE65 (HTTPS)</code> 记录获取 ALPN 与 ECH 配置，这部分辅助查询在部分仅代理 HTTP/SOCKS5 的环境里容易直接打向本地网络。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 诊断实战：通过 net-internals 与抓包定位浏览器隐蔽查询
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            要确认你的 Chrome 或 Edge 是否正在“私自解析”，可以直接在地址栏访问 Chromium 内部网络调试页，不需要猜测。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">调试地址 / 观测位</th>
+                                        <th class="p-3 font-semibold">关键状态字段</th>
+                                        <th class="p-3 font-semibold">泄漏与绕过判定结论</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">chrome://net-internals/#dns</td>
+                                        <td class="p-3"><code>Internal DNS client enabled: true</code><br><code>DoH servers</code> 非空</td>
+                                        <td class="p-3">内置异步 DNS 与 DoH 已激活，系统 <code>hosts</code> 与 FakeIP 存在被绕过风险</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">edge://net-internals/#proxy</td>
+                                        <td class="p-3"><code>Effective proxy settings</code></td>
+                                        <td class="p-3">核对浏览器当前实际读取到的代理 PAC/SOCKS 端口，排查扩展插件抢权</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">代理内核连接日志</td>
+                                        <td class="p-3">频繁出现 <code>UDP:443</code> 与 <code>dns.alidns.com</code> / <code>cloudflare-dns.com</code></td>
+                                        <td class="p-3">浏览器正在同时并发走 QUIC 与内置 DoH，需在浏览器与规则层联合封堵</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 QUIC（UDP 443）与 ECH 造成的规则失明与回退策略
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            除了 DoH，第二个导致浏览器直连泄漏和规则失效的元凶是 <strong>QUIC（HTTP/3）</strong>。现代站点几乎全面支持 <code>Alt-Svc: h3=":443"</code> 通告，浏览器一旦收到响应头，下一次连接就会跳过 TCP，直接向目标 IP 的 <strong>UDP 443</strong> 端口发起 QUIC Initial 握手。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            这会给代理分流带来三个麻烦：首先，部分老旧代理节点或公司防火墙不转发 UDP，或者代理内核的流量嗅探（Sniffer）默认未完整覆盖 QUIC 加密负载，无法提取 SNI 域名；其次，一旦浏览器开启了 <strong>ECH（Encrypted Client Hello）</strong>（依赖 DoH 拉取的公钥），外层 SNI 会变成 <code>cloudflare-ech.com</code> 等通用公共域名，导致所有基于域名嗅探的规则统统失效！
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-emerald-300">sing-box / Mihomo 中标准化拦截 UDP 443（QUIC）迫使浏览器回退 TCP HTTPS</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># Mihomo (Clash Meta) 规则示例：拒绝 UDP 443（或结合 protocol 匹配 quic）
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  # 或者在 sing-box route.rules 中精准拒绝被嗅探为 quic 的连接
+  # {"protocol": "quic", "action": "reject"}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在代理层直接对 UDP 443 返回拒绝（<code>REJECT</code>）不会影响网页打开——按照 HTTP/3 规范，只要 QUIC 通道受阻，Chromium 的 Happy Eyeballs 竞速器会在数十毫秒内无缝回退至标准 TCP 443（HTTP/2），既能完美触发域名嗅探，又避开了运营商对 UDP 长流的 QoS 限速。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 彻底关闭浏览器内置安全 DNS 与异步解析的工程方案
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            最直观的办法是进入浏览器 <code>设置 &rarr; 隐私和安全 &rarr; 安全</code>，把“使用安全 DNS”关闭，同时在 <code>性能 / 隐私</code> 里关闭“预加载网页以便更快速地浏览和搜索”。但桌面版 Chrome/Edge 经常在静默大版本更新后恢复默认推荐行为，甚至在多配置文件（Profile）间不同步。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于工程主机或主力工作站，强烈建议使用<strong>浏览器组策略（Policy）</strong>直接从底层锁死内置异步 DNS 客户端与 DoH 开关，将所有解析统一收口到系统与代理内核：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800 space-y-3">
+                            <p class="text-xs font-semibold text-cyan-300">Windows 注册表策略（Chrome 与 Edge）及 Linux Managed JSON 配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. Windows PowerShell（管理员权限）：禁用 Chrome 内置 DoH 与异步 DNS
+New-Item -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "DnsOverHttpsMode" -Value "off" -Type String
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "BuiltInDnsClientEnabled" -Value 0 -Type DWord
+
+# 同步禁用 Microsoft Edge 内置 DoH 与异步 DNS
+New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "DnsOverHttpsMode" -Value "off" -Type String
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "BuiltInDnsClientEnabled" -Value 0 -Type DWord
+
+# 2. Linux（/etc/opt/chrome/policies/managed/no_doh.json）
+{
+  "DnsOverHttpsMode": "off",
+  "BuiltInDnsClientEnabled": false
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            写入后重启浏览器，在地址栏访问 <code>chrome://policy</code> 点击“重新加载政策”，即可看到两条策略已处于强制生效状态；再返回 <code>chrome://net-internals/#dns</code>，确认 <code>Internal DNS client enabled</code> 变为 <code>false</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 浏览器防泄漏完整验收清单
+                        </h2>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">治理层级</th>
+                                        <th class="p-3 font-semibold">核心设置项</th>
+                                        <th class="p-3 font-semibold">预期效果</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">浏览器 Policy 层</td>
+                                        <td class="p-3"><code>DnsOverHttpsMode = off</code> &amp; <code>BuiltInDnsClientEnabled = 0</code></td>
+                                        <td class="p-3">杜绝浏览器绕开系统/TUN 53 端口偷跑加密查询</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-emerald-300">浏览器网络特性层</td>
+                                        <td class="p-3">关闭预加载（NetworkPrediction）与 <code>chrome://flags/#enable-quic</code> 按需禁用</td>
+                                        <td class="p-3">避免后台预解析产生非预期直连记录，强制走 TCP HTTP/2</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">代理内核防御层</td>
+                                        <td class="p-3">屏蔽常见公共 DoH 域名直连 + 拦截 UDP 443 + 开启 TLS Sniffer</td>
+                                        <td class="p-3">兜底任何未受策略管束的第三方 Chromium 套壳应用（Electron 等）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 浏览器 DoH 与 QUIC 绕过常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么开启了系统代理或 TUN 模式，Chrome 还是在用本地直连 DNS 解析或泄漏？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">现代 Chromium 内核（包括 Chrome 和 Edge）默认启用了内置的 Async DNS Client 与安全 DNS（DoH）自动升级机制。如果操作系统或路由器的 DNS 恰好在 Chromium 的 DoH 自动升级列表里，或者用户手动打开了使用安全 DNS，浏览器会直接通过 HTTPS 443 端口向公共 DoH 服务器发起异步解析，完全绕过本地 UDP 53 劫持与系统 hosts。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：如何判断当前 Chrome 或 Edge 是否已经启用了内置 DoH 或异步 DNS？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在浏览器地址栏输入 chrome://net-internals/#dns（Edge 为 edge://net-internals/#dns）即可查看当前生效的 Async DNS Configuration。如果其中的 Internal DNS client enabled 显示为 true，且 DoH servers 列表存在第三方 URL，或者在代理日志里看到大量发往 8.8.8.8、1.1.1.1 或 dns.alidns.com 的 HTTPS 请求，就说明内置 DNS 正在接管解析。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：Chrome 开启安全 DNS 后为什么会导致 FakeIP 模式规则失效或无法打开内网网站？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">FakeIP 机制依赖代理内核拦截客户端发往 53 端口的明文 DNS 请求，从而下发 198.18.0.0/16 段的虚拟映射 IP。当浏览器改用内置 DoH 向外部服务器发送 HTTPS 加密查询时，代理在 TUN 层只能看到发往外部 DoH IP 的 443 流量，无法剥离并伪造 DNS 响应，结果浏览器拿到了真实污染 IP 或公网 NXDOMAIN，导致内网域名和基于 FakeIP 的分流彻底失灵。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在本地仅使用 HTTP/SOCKS5 系统代理时，浏览器还会发生 DNS 泄漏吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">会，尤其在预连接、HTTPS SVBC/HTTPS 记录探测以及 WebRTC STUN 请求时。虽然普通网页 HTTP/HTTPS 请求在走 SOCKS5h 或 HTTP CONNECT 代理时会把域名直接传给远端代理节点，但浏览器内置的 Async DNS 仍可能同时向本地或 DoH 服务器预解析域名、查询 ECH 配置或拉取 DNS 记录，从而把正在访问的目标域名暴露给本地网络或直连 DNS。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么代理内核的规则列表里常常建议屏蔽 UDP 443（QUIC）流量？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Chrome 和 Edge 对支持 HTTP/3 的网站（如 YouTube、Google、Cloudflare 站点）默认优先尝试 QUIC（基于 UDP 443）。在部分仅支持 TCP 代理或未开启 UDP 转发、以及无法识别 QUIC 协议内 SNI 的透明代理/Sniffer 环境下，QUIC 握手包要么直接走本地网卡泄漏，要么频繁超时卡顿。直接在代理规则中对常见域名拒绝 UDP 443，可迫使浏览器瞬间回退到标准 TCP 443 的 HTTP/2。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：除了在浏览器设置里手动关闭安全 DNS，还有更彻底的企业策略固化方式吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">有。Windows 可以通过修改注册表组策略项 DnsOverHttpsMode 为 off 并把 BuiltInDnsClientEnabled 设为 0；macOS 可通过 defaults write 命令写入企业偏好配置；Linux 可在 Chrome 的 managed 策略目录下放置策略 JSON 文件。组策略生效后，浏览器更新也不会偷偷重置安全 DNS 开关。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：关闭浏览器的内置异步 DNS 后，如果系统本身跑着本地 DoH 客户端还安全吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这正是推荐的标准分工架构。把浏览器的内置 DoH 关掉，让它乖乖把所有域名交给操作系统标准接口或代理 TUN 的 53 端口，再由代理内核（sing-box 或 Mihomo）统一用 DoH/DoQ/DoT 向可靠上游发起加密解析并执行国内直连与海外代理分流。这样既保有加密 DNS 的防窃听优势，又绝不会破坏本地路由和规则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Chrome 启动了本地 DNS 预取（DNS Prefetching）或网络预测功能有什么副作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">开启页面预加载和链接预解析后，只要你打开一个包含多个外部链接的网页，浏览器就会在后台自动批量解析页面上所有外链的域名，甚至在你尚未点击之前建立连接。这不仅会造成大量无效的后台直连或代理请求，还会导致代理规则测试和抓包日志中出现莫名其妙的陌生域名访问记录。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：为什么在 SwitchyOmega 等插件切换为直连或自动切换时，老是觉得规则慢半拍？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">因为 Chromium 维护着独立的 DNS Host Cache 和 Socket 连接池。即使你在扩展或代理软件里切换了线路或改了 PAC 规则，已经建立的 HTTP/2 或 QUIC 长连接仍会在连接池里复用到期，而缓存的旧 IP（包括旧 FakeIP）也会持续生效。排查前应当打开 net-internals/#dns 点击 Clear host cache 并在 sockets 页点击 Flush socket pools。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：代理客户端里的 Sniffer（域名嗅探）能解决浏览器直接发 IP 连接的问题吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">能部分补救。如果浏览器通过内置 DoH 拿到了真实 IP 并发起 TLS 连接，sing-box 或 Mihomo 的 Sniffer 可以从 ClientHello 的 SNI 字段里重新提取出真实域名，进而按域名规则路由。但有两个局限：一是 Sniffer 无法阻止 DNS 查询阶段本身的泄漏；二是如果目标站点启用了 ECH（Encrypted Client Hello），真实域名会被加密隐藏，Sniffer 也无能为力。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">FakeIP vs Redir-Host 防 DNS 泄漏对比 &rarr;</a>
+                            <a href="quic-v1-rfc9000-udp-throttling-carrier-qos.html" class="text-cyan-400 hover:underline">QUIC 协议与运营商 UDP QoS 限速机制 &rarr;</a>
+                            <a href="apple-icloud-private-relay-doh-proxy-conflicts.html" class="text-cyan-400 hover:underline">macOS / iOS 隐私中继与加密 DNS 冲突排查 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海工具防泄漏避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>消除“下载占满就游戏掉线”的 Bufferbloat 治理：在软路由部署 FQ_Codel 与 CAKE 主动队列管理 - 航线引航</title>
+    <meta name="description" content="剖析家宽光猫深缓冲导致的数十倍膨胀延迟（Bufferbloat），详述 OpenWrt SQM（CAKE / piece_of_cake.qos）限速留余与交互帧优先调度原则。">
+    <meta name="keywords" content="Bufferbloat 缓冲膨胀,FQ_Codel,CAKE QoS,OpenWrt SQM,piece_of_cake.qos,layer_cake.qos,软路由防卡顿">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/qos-fq-codel-cake-bufferbloat-anti-lag">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="消除“下载占满就游戏掉线”的 Bufferbloat 治理：在软路由部署 FQ_Codel 与 CAKE 主动队列管理 - 航线引航">
+    <meta property="og:description" content="剖析家宽光猫深缓冲导致的数十倍膨胀延迟（Bufferbloat），详述 OpenWrt SQM（CAKE / piece_of_cake.qos）限速留余与交互帧优先调度原则。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/qos-fq-codel-cake-bufferbloat-anti-lag">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "消除“下载占满就游戏掉线”的 Bufferbloat 治理：在软路由部署 FQ_Codel 与 CAKE 主动队列管理",
+      "description": "剖析家宽光猫深缓冲导致的数十倍膨胀延迟（Bufferbloat），详述 OpenWrt SQM（CAKE / piece_of_cake.qos）限速留余与交互帧优先调度原则。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/qos-fq-codel-cake-bufferbloat-anti-lag"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "什么是 Bufferbloat（缓冲膨胀），为什么家里一满速下载游戏延迟就飙升到 500ms？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Bufferbloat 指的是光猫、宽带接入网关或路由器上配置了过深且缺乏主动清理机制的先入先出（FIFO）队列。当 BT 下载、网盘同步或大文件上传跑满家宽带宽时，成百上千个大尺寸数据包把深缓冲塞满，后续到达的轻量游戏数据包或语音包只能排在队尾苦等数百毫秒甚至几秒，造成延迟爆炸与断线。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么部署 SQM（FQ_Codel 或 CAKE）一定要把上下行限速设在实际带宽的 85% 到 95%？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "家庭光猫和运营商 BRAS 设备的队列不受我们控制，只要流量触达运营商的物理限速红线，瓶颈就会重新落回光猫的蠢缓冲里，软路由的智能队列将完全失效。通过主动把软路由入口与出口整形上限设为实测带宽的 85% 到 95%，能把网络最窄瓶颈人工锁死在可控的软路由内部，从而由 CAKE 接管全部排队秩序。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "FQ_Codel（RFC 8290）与 CAKE 队列算法的核心差异是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "FQ_Codel 将公平队列（对不同网络流分配独立桶并轮询出队）与 CoDel 驻留时间控流结合，但本身不带流量整形器，常需配合 HTB 一起使用且不支持按主机公平分配。CAKE 则在内核态把整形器、链路层开销补偿、基于源和目的 IP 的三重公平隔离（triple-isolate）、ACK 过滤和 DiffServ 分级融为一体，算力占用略高于 FQ_Codel 但调优效果更彻底。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 OpenWrt SQM 中应选择 piece_of_cake.qos 还是 layer_cake.qos？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "绝大多数家庭宽带推荐首选 piece_of_cake.qos，它把全部流量放入单一优先级桶，依靠 CAKE 内置的稀疏流优先调度天然让小包游戏、DNS 和 SSH 抢先出队，零误伤且 CPU 更省。只有当你明确在内网或防火墙规则中为语音、游戏和下载打上了准确的 DSCP 标记时，才需要启用支持多级 DiffServ 桶的 layer_cake.qos。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么开启 CAKE 时在家庭网络中特别推荐打开 nat 与 triple-isolate 选项？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "路由器在 WAN 口完成 NAT 转换后，如果不开启 nat 查询，CAKE 看到的全部内网设备源地址都只有一个公网 IP，无法区分是哪台电脑在狂抢带宽。开启 nat 后 CAKE 能穿透连接跟踪表识别真实内网主机 IP，配合 triple-isolate 实现既按设备公平又按单条流公平的双重保护，避免一台电脑开 64 线程下载就把全家网页堵死。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "上行只有 30–50 Mbps 的不对称家宽，开启 SQM 为什么能同时改善下载与网页体验？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "TCP 下载极度依赖接收端回传的 ACK 确认包。只要另一台设备在上传网盘或微信大视频把狭窄的 30 Mbps 上行塞爆，下载流对应的 ACK 就会被死死堵在光猫上行缓冲区里，导致整个家庭的所有下行传输出现剧烈卡顿和降速。优先管住窄上行并启用 ack-filter 常能立竿见影地挽救全屋网络。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "打开了路由器硬件 NAT（HWNAT）或软件流量卸载（Flow Offloading）会对 SQM 产生什么冲突？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "硬件加速或 Flow Offloading 会让已建立连接的数据包直接绕过内核标准 TC（Traffic Control）排队层转发，导致挂载在 WAN 口或 IFB 虚拟网卡上的 CAKE/FQ_Codel 根本收不到这些流量，SQM 形同虚设。因此跑千兆或高带宽 SQM 必须关闭硬件卸载并配备算力充足的 x86 或多核 ARM 处理器。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PPPoE 光纤拨号环境下，SQM 中的链路层开销（Per-packet Overhead）该如何填写？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不同接入介质的二层封装头字节数不同，若忽略开销，大量小包时的实际物理线速会突破整形阈值使延迟再次反弹。对于标准光纤 Ethernet 上的 PPPoE 拨号，PPPoE 8 字节加以太网封装与 VLAN 通常可填 44 字节（或在 CAKE 高级选项中使用 pppoe-ptm / ethernet 关键字由内核自动核算）。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启跨境代理（如 sing-box 或 Mihomo TUN/TPROXY）时，SQM 应该挂载在哪个网卡上？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "应该统一挂载在最终物理出口网口（如 PPPoE 拨号口 pppoe-wan 或物理 WAN 口 eth0）之上，而不是挂在代理虚拟 TUN 网卡上。物理 WAN 口汇聚了代理加密流量与国内直连流量的总和，CAKE 在这里能按公网连接五元组公平隔离加密隧道流与普通直连下载流，防止大流量直连把代理隧道挤掉线。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何客观测试自己路由器部署 FQ_Codel 或 CAKE 前后的 Bufferbloat 改善效果？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以使用 Waveform Bufferbloat Test 网页测速或本地命令行工具 flent（RRUL 测试），同时也可以在一侧运行连续 ping 或 mtr 监控网关外第一跳和稳定测试 IP，另一侧跑满双向测速。优化前负载延迟往往飙升 100ms 到 800ms 以上，而 CAKE 生效后满载附加延迟通常能稳稳压制在 5ms 到 15ms 以内。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">队列管理与低延迟</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">队列管理 · 124</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：RFC 8290 / FQ_Codel / CAKE SQM</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        消除“下载占满就游戏掉线”的 Bufferbloat 治理：在软路由部署 FQ_Codel 与 CAKE 主动队列管理
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        剖析家宽光猫深缓冲导致的数十倍膨胀延迟（Bufferbloat），详述 OpenWrt SQM（CAKE / piece_of_cake.qos）限速留余与交互帧优先调度原则。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导读 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么千兆宽带照样顶不住一台设备的网盘上传？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            许多家庭用户都踩过这个经典痛点：平时拉香港或日本专线打游戏、开 Zoom 语音延迟只有 25ms；只要客厅电视开始缓冲蓝光视频，或者电脑后台跑起 Steam 更新与 NAS 同步，全局延迟立刻从 25ms 猛蹿到 600ms 甚至直接断线，哪怕你用的是 1000 Mbps 千兆光纤也无济于事。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这一现象的学名叫做 <strong>Bufferbloat（缓冲膨胀）</strong>。元凶不是你的宽带太窄，也不是专线太弱，而是运营商光猫与接入端路由器内置了又大又笨的先入先出（FIFO）队列——它们宁可死死囤积几百毫秒的满载大包也不肯及早释放拥塞信号，最终活活饿死交互式小包。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Bufferbloat 产生机理：深 FIFO 队列如何拖垮游戏与代理隧道
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            网络设备厂商为了让单线程跑分好看、避免突发流量丢包，习惯在光猫和宽带网关上分配几兆字节的静态发送队列（Drop-Tail FIFO）。当家宽 50 Mbps 的上行或 500 Mbps 的下行被大文件占满时，会发生连锁灾难：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>排队延迟暴涨（Sojourn Time 失控）：</strong>大流量 TCP 流（尤其 CUBIC 这种填满缓冲才会退让的算法）会把光猫 FIFO 队列塞满到 100%。此时一个仅 80 字节的游戏 UDP 操作包或 SSH 敲击包抵达，只能老老实实排在数百个 1500 字节下载大包后面，排队耗时动辄 300–1200ms。</li>
+                            <li><strong>不对称上行放大效应：</strong>国内家宽普遍是“高下行、窄上行”（例如 1000M 下行配 30–50M 上行）。只要有人上传照片或同步网盘堵死了 30M 上行，所有下载连接回传的 <strong>TCP ACK 包</strong>也会跟着堵在上行队尾，连带把全屋的代理网页浏览和视频加载一起拖入泥潭。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">传统光猫深 FIFO 队列 vs 软路由 CAKE 稀疏流插队模型</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[光猫 FIFO 堵塞] (无差别排队, 延迟 +500ms)
+  [1500B 下载] [1500B 下载] [1500B 下载] ... [80B 游戏包] [40B ACK] ──▶ 出口 (慢!)
+
+[CAKE 主动管理] (按流隔离 + 稀疏流优先 + ECN/早丢包)
+  Bucket A (游戏/SSH/DNS 稀疏流) ──▶ [80B 游戏包] ──┐
+  Bucket B (TCP ACK 过滤桶)     ──▶ [精简 ACK]   ──┼──▶ 出口 (延迟稳在 +5ms!)
+  Bucket C (Steam 满速大流)     ──▶ [1500B 下载] ──┘</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 FQ_Codel 与 CAKE 架构选型对比：该部署哪一种？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            为了彻底终结缓冲膨胀，现代 Linux 内核与 OpenWrt SQM（Smart Queue Management）提供了两代主力主动队列管理（AQM）算法：<strong>FQ_Codel（RFC 8290）</strong> 与集大成者 <strong>CAKE</strong>：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">核心能力维度</th>
+                                        <th class="p-3 font-semibold">FQ_Codel（simple.qos）</th>
+                                        <th class="p-3 font-semibold">CAKE（piece_of_cake.qos / layer_cake.qos）</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">内置精确流量整形器（Shaper）</td>
+                                        <td class="p-3 text-amber-300">无，需外挂 HTB 令牌桶配合限速</td>
+                                        <td class="p-3 text-emerald-400">原生集成高效 Deficit-Mode 整形器，抖动极小</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">多设备公平隔离（Host Fairness）</td>
+                                        <td class="p-3 text-amber-300">仅按流（5-Tuple）公平，64 线程设备仍抢占他人</td>
+                                        <td class="p-3 text-emerald-400">支持 <code>triple-isolate</code>（设备 + 流双重公平）及 <code>nat</code> 识别</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">链路层开销与 ACK 过滤</td>
+                                        <td class="p-3">仅依赖 TC stab 粗略补偿，无 ACK 压缩</td>
+                                        <td class="p-3 text-emerald-400">原生支持 <code>pppoe-ptm</code> 封装补偿与 <code>ack-filter</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">CPU 算力需求</td>
+                                        <td class="p-3 text-emerald-400">略低，适合老旧低主频嵌入式设备</td>
+                                        <td class="p-3">略高（千兆整形建议 x86 N100 或高性能多核 ARM）</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 “限速留余”铁律：为什么一定要牺牲 5%–15% 极速？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            部署 SQM 时最反直觉却最核心的原则是：<strong>不能把上下行速率直接填成宽带合同上的理论标称值</strong>，而必须在实测稳定峰值的基础上留出 <strong>5%–15% 余量</strong>（通常先设 85%–90%，再结合延迟表现微调）：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>转移瓶颈控制权：</strong>在家庭网络里，光猫或运营商局端设备的排队策略我们无法改写。只有当软路由设定的速率略低于运营商实际限速阈值时，网络全路径的“最窄咽喉”才会留在软路由内部。一旦瓶颈留在了软路由，CAKE 的 <code>target 5ms</code> 监控与稀疏流插队才真正掌握生杀大权。</li>
+                            <li><strong>抑制下行突发冲击：</strong>由于下行数据包是外部互联网主动发向光猫的，软路由在 WAN 口借助 <code>IFB</code> 虚拟网卡做入站整形（Ingress Shaping）属于“事后减速”。因此下行一般需要留出比上行稍多的余量（例如实际测速 920 Mbps 时下行先设 800,000–850,000 kbit/s），上行则可精确贴近实测值的 90%–95%。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 OpenWrt SQM 实战配置：piece_of_cake.qos 与 tc 验证
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 OpenWrt 上安装 <code>sqm-scripts</code> 与 <code>kmod-sched-cake</code> 后，即可在物理外网口（例如 <code>pppoe-wan</code> 或纯桥接光猫下的 <code>eth0</code>）配置 CAKE。注意配置速率单位是 <strong>kbit/s</strong>（千比特每秒）：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">OpenWrt /etc/config/sqm 标准配置（针对 500M 下行 / 50M 上行 PPPoE 光纤）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>config queue 'eth1'
+    option enabled '1'
+    option interface 'pppoe-wan'
+    option download '440000'
+    option upload '46000'
+    option qdisc 'cake'
+    option script 'piece_of_cake.qos'
+    option qdisc_advanced '1'
+    option squash_dscp '1'
+    option squash_ingress '1'
+    option ingress_ecn 'ECN'
+    option egress_ecn 'ECN'
+    option qdisc_really_really_advanced '1'
+    option iqdisc_opts 'nat dual-dsthost ingress'
+    option eqdisc_opts 'nat dual-srchost ack-filter'
+    option linklayer 'ethernet'
+    option overhead '44'</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            配置完成后，可以通过 Linux 原生 <code>tc</code> 命令即时验证队列是否真正加载、以及当前是否存在拥塞标记与丢包统计：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 查看出站口与入站镜像口（ifb4pppoe-wan）的 CAKE 队列统计与目标延迟
+tc -s qdisc show dev pppoe-wan
+tc -s qdisc show dev ifb4pppoe-wan</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 软路由避坑清单：硬件卸载冲突、旁路由拓扑与链路开销
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在 OpenWrt 勾选了 SQM 却发现毫无效果，90% 都是踩进了下面三个结构性冲突里：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">常见部署失误</th>
+                                        <th class="p-3 font-semibold">故障后果</th>
+                                        <th class="p-3 font-semibold">正确工程解法</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">同时开启 Flow Offloading / HWNAT</td>
+                                        <td class="p-3">加速路径直接绕开 TC qdisc，<code>tc -s</code> 显示计数静止不动，SQM 完全失效</td>
+                                        <td class="p-3">关闭软件/硬件流量卸载；千兆带宽配充足主频的 x86/ARM 软路由</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">单臂旁路由模式下在 eth0 盲开 SQM</td>
+                                        <td class="p-3">内网局域网互访、NAS 拷贝流量和外网流量混在同一个网口被一并限速</td>
+                                        <td class="p-3">SQM 必须挂在主路由真正对外的物理 WAN/PPPoE 接口上，或隔离 VLAN 子接口</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">高丢包晚高峰盲目调低 target</td>
+                                        <td class="p-3">将 CoDel target 改到 1ms 导致广域网正常微小抖动就触发大量误丢包</td>
+                                        <td class="p-3">坚持默认 5ms / 100ms（CAKE 自动根据速率缩放），仅在高延迟低速接入时放宽</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            此外，如果你在主路由同时运行了代理客户端（例如 sing-box 或 Mihomo TPROXY），只要代理流与直连流全部汇聚进物理 WAN 口的 CAKE 队列中，CAKE 的流隔离和稀疏优先策略同样会保护你正在进行的 SSH 终端交互与轻量语音包不被后台大流量拉下载拖垮，实现“全屋满速下载 + 跨境游戏丝滑稳帧”的共存效果。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 FQ_Codel 与 CAKE 主动队列管理常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：什么是 Bufferbloat（缓冲膨胀），为什么家里一满速下载游戏延迟就飙升到 500ms？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Bufferbloat 指的是光猫、宽带接入网关或路由器上配置了过深且缺乏主动清理机制的先入先出（FIFO）队列。当 BT 下载、网盘同步或大文件上传跑满家宽带宽时，成百上千个大尺寸数据包把深缓冲塞满，后续到达的轻量游戏数据包或语音包只能排在队尾苦等数百毫秒甚至几秒，造成延迟爆炸与断线。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：为什么部署 SQM（FQ_Codel 或 CAKE）一定要把上下行限速设在实际带宽的 85% 到 95%？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">家庭光猫和运营商 BRAS 设备的队列不受我们控制，只要流量触达运营商的物理限速红线，瓶颈就会重新落回光猫的蠢缓冲里，软路由的智能队列将完全失效。通过主动把软路由入口与出口整形上限设为实测带宽的 85% 到 95%，能把网络最窄瓶颈人工锁死在可控的软路由内部，从而由 CAKE 接管全部排队秩序。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：FQ_Codel（RFC 8290）与 CAKE 队列算法的核心差异是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">FQ_Codel 将公平队列（对不同网络流分配独立桶并轮询出队）与 CoDel 驻留时间控流结合，但本身不带流量整形器，常需配合 HTB 一起使用且不支持按主机公平分配。CAKE 则在内核态把整形器、链路层开销补偿、基于源和目的 IP 的三重公平隔离（triple-isolate）、ACK 过滤和 DiffServ 分级融为一体，算力占用略高于 FQ_Codel 但调优效果更彻底。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在 OpenWrt SQM 中应选择 piece_of_cake.qos 还是 layer_cake.qos？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">绝大多数家庭宽带推荐首选 piece_of_cake.qos，它把全部流量放入单一优先级桶，依靠 CAKE 内置的稀疏流优先调度天然让小包游戏、DNS 和 SSH 抢先出队，零误伤且 CPU 更省。只有当你明确在内网或防火墙规则中为语音、游戏和下载打上了准确的 DSCP 标记时，才需要启用支持多级 DiffServ 桶的 layer_cake.qos。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么开启 CAKE 时在家庭网络中特别推荐打开 nat 与 triple-isolate 选项？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">路由器在 WAN 口完成 NAT 转换后，如果不开启 nat 查询，CAKE 看到的全部内网设备源地址都只有一个公网 IP，无法区分是哪台电脑在狂抢带宽。开启 nat 后 CAKE 能穿透连接跟踪表识别真实内网主机 IP，配合 triple-isolate 实现既按设备公平又按单条流公平的双重保护，避免一台电脑开 64 线程下载就把全家网页堵死。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：上行只有 30–50 Mbps 的不对称家宽，开启 SQM 为什么能同时改善下载与网页体验？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">TCP 下载极度依赖接收端回传的 ACK 确认包。只要另一台设备在上传网盘或微信大视频把狭窄的 30 Mbps 上行塞爆，下载流对应的 ACK 就会被死死堵在光猫上行缓冲区里，导致整个家庭的所有下行传输出现剧烈卡顿和降速。优先管住窄上行并启用 ack-filter 常能立竿见影地挽救全屋网络。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：打开了路由器硬件 NAT（HWNAT）或软件流量卸载（Flow Offloading）会对 SQM 产生什么冲突？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">硬件加速或 Flow Offloading 会让已建立连接的数据包直接绕过内核标准 TC（Traffic Control）排队层转发，导致挂载在 WAN 口或 IFB 虚拟网卡上的 CAKE/FQ_Codel 根本收不到这些流量，SQM 形同虚设。因此跑千兆或高带宽 SQM 必须关闭硬件卸载并配备算力充足的 x86 或多核 ARM 处理器。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：PPPoE 光纤拨号环境下，SQM 中的链路层开销（Per-packet Overhead）该如何填写？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不同接入介质的二层封装头字节数不同，若忽略开销，大量小包时的实际物理线速会突破整形阈值使延迟再次反弹。对于标准光纤 Ethernet 上的 PPPoE 拨号，PPPoE 8 字节加以太网封装与 VLAN 通常可填 44 字节（或在 CAKE 高级选项中使用 pppoe-ptm / ethernet 关键字由内核自动核算）。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：开启跨境代理（如 sing-box 或 Mihomo TUN/TPROXY）时，SQM 应该挂载在哪个网卡上？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">应该统一挂载在最终物理出口网口（如 PPPoE 拨号口 pppoe-wan 或物理 WAN 口 eth0）之上，而不是挂在代理虚拟 TUN 网卡上。物理 WAN 口汇聚了代理加密流量与国内直连流量的总和，CAKE 在这里能按公网连接五元组公平隔离加密隧道流与普通直连下载流，防止大流量直连把代理隧道挤掉线。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如何客观测试自己路由器部署 FQ_Codel 或 CAKE 前后的 Bufferbloat 改善效果？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以使用 Waveform Bufferbloat Test 网页测速或本地命令行工具 flent（RRUL 测试），同时也可以在一侧运行连续 ping 或 mtr 监控网关外第一跳和稳定测试 IP，另一侧跑满双向测速。优化前负载延迟往往飙升 100ms 到 800ms 以上，而 CAKE 生效后满载附加延迟通常能稳稳压制在 5ms 到 15ms 以内。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt 透明代理 TPROXY 与 TUN 协同实践 &rarr;</a>
+                            <a href="night-peak-anti-packet-loss-guide.html" class="text-cyan-400 hover:underline">晚高峰抗丢包与链路拥塞治理全案 &rarr;</a>
+                            <a href="tcp-window-scaling-rfc7323-bdp-throughput.html" class="text-cyan-400 hover:underline">TCP Window Scaling 与单流 BDP 计算 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">软路由与家居网络避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

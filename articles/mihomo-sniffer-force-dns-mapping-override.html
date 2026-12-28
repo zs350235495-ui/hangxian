@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mihomo 内核 Sniffer 协议嗅探引擎深解：force-dns-mapping、parse-pure-ip 与 skip-domain 边界 - 航线引航</title>
+    <meta name="description" content="剖析 Mihomo 通过检查 TLS ClientHello、HTTP Host 与 QUIC Initial 还原真实域名的工作原理，解决 FakeIP 与直连局域网应用冲突。">
+    <meta name="keywords" content="Mihomo Sniffer,force-dns-mapping,parse-pure-ip,skip-domain,override-destination,TLS ClientHello,QUIC Initial,Clash Meta 嗅探">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/mihomo-sniffer-force-dns-mapping-override">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Mihomo 内核 Sniffer 协议嗅探引擎深解：force-dns-mapping、parse-pure-ip 与 skip-domain 边界 - 航线引航">
+    <meta property="og:description" content="剖析 Mihomo 通过检查 TLS ClientHello、HTTP Host 与 QUIC Initial 还原真实域名的工作原理，解决 FakeIP 与直连局域网应用冲突。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/mihomo-sniffer-force-dns-mapping-override">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Mihomo 内核 Sniffer 协议嗅探引擎深解：force-dns-mapping、parse-pure-ip 与 skip-domain 边界",
+      "description": "剖析 Mihomo 通过检查 TLS ClientHello、HTTP Host 与 QUIC Initial 还原真实域名的工作原理，解决 FakeIP 与直连局域网应用冲突。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/mihomo-sniffer-force-dns-mapping-override"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "开启 FakeIP 模式后，为什么 Mihomo 仍然需要启用 Sniffer 协议嗅探？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当客户端设备残留了旧的本地 DNS 缓存、强制使用浏览器内置 DoH 绕过系统 DNS，或者应用程序直接向硬编码 IP 发起 HTTPS 连接时，流量到达 Mihomo 时并不经过内置 DNS 模块，自然就没有 FakeIP 映射记录。Sniffer 可以从 TLS ClientHello 的 SNI 或 HTTP Host 中重新提取域名，补齐域名分流所需的上下文。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "force-dns-mapping 参数具体在什么场景下生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 redir-host 模式或部分混合入站场景下，客户端向旁路由查询完 DNS 后得到的是真实公网 IP，随后用该 IP 建立 TCP 连接。开启 force-dns-mapping 后，Mihomo 会优先依据内置 DNS 的反向映射表还原域名；而当需要进一步校准或针对特定后缀强制覆盖时，嗅探器会协同完成对真实目的域名的重写。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "parse-pure-ip 与 force-dns-mapping 有何本质区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "force-dns-mapping 主要面向由 DNS 解析产生且存在于内核映射上下文中的 IP 连接；而 parse-pure-ip 专门针对完全没有经过内置 DNS 查询的纯 IP 流量（例如应用内置 DoH 得到的 IP、或者系统硬编码 IP）。开启 parse-pure-ip 后，即便连接元数据中没有域名记录，Sniffer 也会强行读取首包提取 TLS SNI 或 HTTP Host。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "QUIC 协议（UDP 443）是如何被 Mihomo Sniffer 识别出域名的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "QUIC Initial 数据包虽然使用初期加密保护，但其密钥是从目标连接 ID 派生的固定可推导盐值（RFC 9001 定义的 Initial Secret）。Mihomo Sniffer 内置了标准 QUIC Initial 解密逻辑，能够在不拥有服务器私钥的前提下解开第一帧 CRYPTO 帧内的 TLS ClientHello，进而无损读出 SNI 域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么某些浏览器访问内网服务或 HTTPS 站点时，开启 Sniffer 反而导致连接报错？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见原因是全局开启了 override-destination，且客户端访问本地自建服务或使用了前端域前置与 CDN 优选 IP。Sniffer 将目标 IP 强行替换为报文里的域名后，Mihomo 会重新对域名做一次解析或交给远端节点连接，从而破坏了本地 hosts 指定或优选 IP 的指向，甚至连向公网的错误端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "skip-domain 与 force-domain 规则在 Sniffer 中的优先级是怎样的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "skip-domain 的作用是在嗅探器识别出域名或从 DNS 映射拿到域名后，决定放弃使用嗅探结果覆盖目标地址，典型用法是跳过苹果推送、米家设备或内部域名；而 force-domain 则用于强制对特定域名启用嗅探覆盖。通常先校验地址与端口豁免，再在域名层级遵循明确跳过优先于强制覆盖的保护原则。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如何在 Mihomo 中防止局域网网段或打印机被 Sniffer 阻塞拖慢？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在 sniffer 配置段中使用 skip-dst-address 与 skip-src-address 字段，将 RFC1918 私网段、本地回环段以及组播段列入白名单。这样针对局域网 NAS、SMB 文件共享、SSH 与打印机通信时，内核直接跳过首包窥探缓冲区，实现零延迟直连转发。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "启用 Sniffer 会显著增加软路由 CPU 占用或首包延迟吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "对于标准的 TLS、HTTP 与 QUIC 流量，客户端在三次握手建立后或首包就会立即发出 ClientHello 或请求行，Sniffer 仅需浅层读取前几百字节即可瞬时完成匹配，内存与 CPU 开销极低。真正造成延迟的是对服务端先发包的非标准协议进行无差别嗅探，因此务必限定 ports 仅扫描 80 与 443 等常见端口。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "当使用 Cloudflare ECH（加密 ClientHello）时，Sniffer 还能嗅探出真实域名吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不能直接读出内层真实域名。启用 ECH 后，外层明文 SNI 会被替换为公共载体域名（如 cloudflare-ech.com），真实目标域名加密在 ECH 扩展字段内。此时 Sniffer 只能嗅探到外层载体域名，如果规则未放行该载体或未依赖前置 FakeIP 映射，域名分流就会退化，需要依靠 DNS 层面的精准分流补齐。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Mihomo Sniffer 里的 override-destination 设为 false 时，嗅探还有意义吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "非常有意义。即使将 override-destination 设为 false，Sniffer 依然会把解析出的域名写入连接的 Host 元数据中，供后续的 DOMAIN、DOMAIN-SUFFIX 和 GEOSITE 分流规则进行匹配与节点选择。只是在最终建立出站连接时，若走直连或兼容链路仍保留原始目标 IP 拨号，兼顾了分流准确度与优选 IP 稳定性。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">调度引擎深度解析</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">调度引擎 · 102</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心规范：Mihomo Sniffer / TLS / QUIC Initial</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Mihomo 内核 Sniffer 协议嗅探引擎深解：force-dns-mapping、parse-pure-ip 与 skip-domain 边界
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        剖析 Mihomo 通过检查 TLS ClientHello、HTTP Host 与 QUIC Initial 还原真实域名的工作原理，解决 FakeIP 与直连局域网应用冲突。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么透明代理总是“看得到 IP、摸不清域名”？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在旁路由透明网关、TUN 虚拟网卡以及局域网共享代理环境中，很多连接在抵达 Mihomo（原 Clash.Meta）核心时，目标地址字段里往往只有一个冷冰冰的公网 IPv4/IPv6 地址。原因既可能是手机浏览器启用了自带 DoH 跳过了路由器 53 端口，也可能是电脑系统残留了 DNS 缓存或局域网设备直接使用了静态 IP 拨号。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            如果失去了域名上下文，基于 <code>DOMAIN-SUFFIX</code> 与 <code>GEOSITE</code> 的核心规则将瞬间失效。Mihomo 的 <strong>Sniffer 协议嗅探引擎</strong> 正是为了在三/四层流量还原出七层真实目标域名而生，但它也是一把双刃剑——配置不当极易引发本地回环死锁、CDN 优选失效与局域网应用超时。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Mihomo Sniffer 底层抓包原理：三大协议首包提取路径
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            与传统只做五元组转发的路由器不同，Mihomo Sniffer 在代理建立握手前，会利用带缓冲的预览读取器（Peek Reader）窥探客户端发出的前几百个字节载荷，并从以下三个主流协议中提取明文或可推导的域名信息：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">嗅探协议类型</th>
+                                        <th class="p-3 font-semibold">默认监听端口</th>
+                                        <th class="p-3 font-semibold">域名提取位置与密码学原理</th>
+                                        <th class="p-3 font-semibold">常见盲区与失效条件</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">HTTP</td>
+                                        <td class="p-3"><code>80</code>、<code>8080-8880</code></td>
+                                        <td class="p-3">解析明文 HTTP 请求行与 <code>Host:</code> 头部字段（剥离可选端口后缀）</td>
+                                        <td class="p-3">非 HTTP 私有明文协议走 80 端口时需等待超时才能回退</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">TLS</td>
+                                        <td class="p-3"><code>443</code>、<code>8443</code></td>
+                                        <td class="p-3">读取 TLS Record <code>ClientHello</code> 扩展中的 <code>server_name (SNI)</code></td>
+                                        <td class="p-3">启用 ECH 时外层 SNI 仅显示公共载体域名（如 <code>cloudflare-ech.com</code>）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">QUIC</td>
+                                        <td class="p-3"><code>443</code>、<code>8443</code> (UDP)</td>
+                                        <td class="p-3">依据 RFC 9001 使用目标 Connection ID 派生 Initial 密钥并解开加密 Frame，提取内部 TLS SNI</td>
+                                        <td class="p-3">极少数非标准魔改 QUIC 版本或分片过大的 Initial 包可能解密失败</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            提取完成后，所有窥探过的字节会完整保留在缓冲区中继续向真实出站写入，客户端与服务端均不会察觉中间曾有一次只读检查。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 核心开关辨析：force-dns-mapping、parse-pure-ip 与 override-destination
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Mihomo 的 YAML 配置体系中，<code>sniffer</code> 块下的几个布尔开关经常被混为一谈。弄清它们在“DNS 映射阶段”与“纯 IP 阶段”的各自职责，是杜绝误杀的根本：
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">配置字段</th>
+                                        <th class="p-3 font-semibold">作用对象</th>
+                                        <th class="p-3 font-semibold">核心行为逻辑</th>
+                                        <th class="p-3 font-semibold">典型适用架构</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">force-dns-mapping</td>
+                                        <td class="p-3">已有内核 DNS 映射记录的 IP 连接</td>
+                                        <td class="p-3">对经过内置 DNS（如 redir-host 或 FakeIP 反查）关联了域名的连接，允许强制执行嗅探还原与映射校准</td>
+                                        <td class="p-3">解决 FakeIP 地址池冲突、多设备复用同一公网 IP 映射场景</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">parse-pure-ip</td>
+                                        <td class="p-3">完全无 DNS 映射记录的纯 IP 连接</td>
+                                        <td class="p-3">哪怕客户端完全绕开本地 DNS（内置 DoH / 系统缓存），只要连入 TUN/TPROXY 仍强行读取首包拆出域名</td>
+                                        <td class="p-3">防止 Chrome/Edge 异步 DoH 泄漏、硬编码 IP 直连漏网</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">override-destination</td>
+                                        <td class="p-3">全局默认目标重写开关</td>
+                                        <td class="p-3">决定是否用嗅探到的域名直接替换连接的目的地址；为 <code>false</code> 时仅用于规则匹配，不篡改真实 IP</td>
+                                        <td class="p-3">纯代理节点分流可设为 <code>true</code>；需要本地优选 IP 时慎用</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 生产级 Sniffer YAML 配置与 skip/force 边界设计
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            最稳妥的工程实践是“窄端口嗅探 + 局域网白名单 + 特定应用跳过”。下面的标准配置既能兜住浏览器 DoH 漏网流量，又能保护企业内网、Apple 推送与米家设备不被错误改写：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mihomo 推荐 Sniffer 边界配置模板</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  force-domain:
+    - "+.v2ex.com"
+    - "+.netflix.com"
+  skip-domain:
+    - "Mijia Cloud"
+    - "+.push.apple.com"
+    - "+.local"
+  skip-src-address:
+    - "192.168.1.50/32"
+  skip-dst-address:
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "127.0.0.0/8"
+    - "fc00::/7"
+    - "fe80::/10"</code></pre>
+                        </div>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong><code>skip-dst-address</code> 必配私网段：</strong>阻断嗅探器去窥探内网 NAS、SMB、Web 管理后台的流量，彻底消除部分物联网设备握手超时的顽疾。</li>
+                            <li><strong><code>skip-domain</code> 放行特殊载荷：</strong>例如小米智能家居 <code>Mijia Cloud</code> 使用了伪 TLS 包装或非标交互，以及 Apple APNs 推送 <code>+.push.apple.com</code> 依赖固定连接，跳过域名覆盖可避免推送掉线。</li>
+                            <li><strong>限制 <code>ports</code> 范围：</strong>切勿配置全端口（<code>1-65535</code>）嗅探，否则 MySQL、SSH、SMTP 等服务端先发 Banner 的协议会等待读取客户端首包直至超时卡死。</li>
+                        </ul>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 解决 FakeIP 冲突与局域网应用异常的排障思路
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            很多用户在路由器上开启 FakeIP 模式后，常会遇到“微信语音连接中”、“游戏大厅卡顿”或“内网 Docker 反代域名打不开”等问题。这背后的本质往往是 <code>FakeIP</code> 与 <code>Sniffer</code> 协同边界没有对齐：
+                        </p>
+                        <div class="p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2 text-xs sm:text-sm">
+                            <p class="font-bold text-amber-300">典型故障排查：为什么内网应用拿着 FakeIP 连不上？</p>
+                            <p class="text-slate-300 leading-relaxed">
+                                1. <strong>场景一（App 缓存旧 FakeIP）：</strong>路由器重启后内核 FakeIP 映射表被清空，但手机 App 内存仍缓存着重启前拿到的 <code>198.18.0.x</code> 地址并继续发起 HTTPS 请求。此时正是依靠 <code>parse-pure-ip: true</code> + TLS SNI 嗅探，把丢失映射的 FakeIP 流量从死胡同里重新救回并还原出真实域名。<br>
+                                2. <strong>场景二（局域网内网域名被 FakeIP 污染）：</strong>企业内网 GitLab 或自建 NAS 使用私有后缀（如 <code>*.lan</code>、<code>*.corp</code>），一旦落入 FakeIP 池就会触发不必要的嗅探与代理中转。正确做法是在 <code>dns.fake-ip-filter</code> 中预先排除内网域名，同时在 <code>sniffer.skip-domain</code> 加入对应后缀，确保内网解析直返真实局域网 IP 并直接放行。
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战观测：如何通过 Mihomo 日志与 API 确认嗅探命中
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            判断 Sniffer 是否真正起效，不要只靠体感，可以通过 Clash RESTful API 的实时连接接口或调试日志直接观测连接元数据的改写结果：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">利用 RESTful API 检查嗅探还原后的连接 Host 状态</p>
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 1. 拉取当前活跃连接列表，核对 metadata.host 与 destinationIP
+curl -s -H "Authorization: Bearer YOUR_SECRET" http://127.0.0.1:9090/connections | jq '.connections[] | {host: .metadata.host, dstIP: .metadata.destinationIP, rule: .rule}'
+
+# 2. 在配置文件设 log-level: debug 后检索嗅探命中轨迹
+journalctl -u mihomo -f | grep -iE "sniff|TLS|QUIC"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果在 <code>/connections</code> 返回结果中观察到 <code>destinationIP</code> 是公网真实 IP（或 <code>198.18.x.x</code>），而 <code>host</code> 准确显示为目标域名且 <code>rule</code> 正确落入对应的域名分流组，就说明整个 Sniffer 引擎正在精确无误地辅助分流调度。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Mihomo Sniffer 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：开启 FakeIP 模式后，为什么 Mihomo 仍然需要启用 Sniffer 协议嗅探？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当客户端设备残留了旧的本地 DNS 缓存、强制使用浏览器内置 DoH 绕过系统 DNS，或者应用程序直接向硬编码 IP 发起 HTTPS 连接时，流量到达 Mihomo 时并不经过内置 DNS 模块，自然就没有 FakeIP 映射记录。Sniffer 可以从 TLS ClientHello 的 SNI 或 HTTP Host 中重新提取域名，补齐域名分流所需的上下文。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：force-dns-mapping 参数具体在什么场景下生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 redir-host 模式或部分混合入站场景下，客户端向旁路由查询完 DNS 后得到的是真实公网 IP，随后用该 IP 建立 TCP 连接。开启 force-dns-mapping 后，Mihomo 会优先依据内置 DNS 的反向映射表还原域名；而当需要进一步校准或针对特定后缀强制覆盖时，嗅探器会协同完成对真实目的域名的重写。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：parse-pure-ip 与 force-dns-mapping 有何本质区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">force-dns-mapping 主要面向由 DNS 解析产生且存在于内核映射上下文中的 IP 连接；而 parse-pure-ip 专门针对完全没有经过内置 DNS 查询的纯 IP 流量（例如应用内置 DoH 得到的 IP、或者系统硬编码 IP）。开启 parse-pure-ip 后，即便连接元数据中没有域名记录，Sniffer 也会强行读取首包提取 TLS SNI 或 HTTP Host。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：QUIC 协议（UDP 443）是如何被 Mihomo Sniffer 识别出域名的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">QUIC Initial 数据包虽然使用初期加密保护，但其密钥是从目标连接 ID 派生的固定可推导盐值（RFC 9001 定义的 Initial Secret）。Mihomo Sniffer 内置了标准 QUIC Initial 解密逻辑，能够在不拥有服务器私钥的前提下解开第一帧 CRYPTO 帧内的 TLS ClientHello，进而无损读出 SNI 域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：为什么某些浏览器访问内网服务或 HTTPS 站点时，开启 Sniffer 反而导致连接报错？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见原因是全局开启了 override-destination，且客户端访问本地自建服务或使用了前端域前置与 CDN 优选 IP。Sniffer 将目标 IP 强行替换为报文里的域名后，Mihomo 会重新对域名做一次解析或交给远端节点连接，从而破坏了本地 hosts 指定或优选 IP 的指向，甚至连向公网的错误端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：skip-domain 与 force-domain 规则在 Sniffer 中的优先级是怎样的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">skip-domain 的作用是在嗅探器识别出域名或从 DNS 映射拿到域名后，决定放弃使用嗅探结果覆盖目标地址，典型用法是跳过苹果推送、米家设备或内部域名；而 force-domain 则用于强制对特定域名启用嗅探覆盖。通常先校验地址与端口豁免，再在域名层级遵循明确跳过优先于强制覆盖的保护原则。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：如何在 Mihomo 中防止局域网网段或打印机被 Sniffer 阻塞拖慢？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在 sniffer 配置段中使用 skip-dst-address 与 skip-src-address 字段，将 RFC1918 私网段、本地回环段以及组播段列入白名单。这样针对局域网 NAS、SMB 文件共享、SSH 与打印机通信时，内核直接跳过首包窥探缓冲区，实现零延迟直连转发。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：启用 Sniffer 会显著增加软路由 CPU 占用或首包延迟吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">对于标准的 TLS、HTTP 与 QUIC 流量，客户端在三次握手建立后或首包就会立即发出 ClientHello 或请求行，Sniffer 仅需浅层读取前几百字节即可瞬时完成匹配，内存与 CPU 开销极低。真正造成延迟的是对服务端先发包的非标准协议进行无差别嗅探，因此务必限定 ports 仅扫描 80 与 443 等常见端口。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：当使用 Cloudflare ECH（加密 ClientHello）时，Sniffer 还能嗅探出真实域名吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不能直接读出内层真实域名。启用 ECH 后，外层明文 SNI 会被替换为公共载体域名（如 cloudflare-ech.com），真实目标域名加密在 ECH 扩展字段内。此时 Sniffer 只能嗅探到外层载体域名，如果规则未放行该载体或未依赖前置 FakeIP 映射，域名分流就会退化，需要依靠 DNS 层面的精准分流补齐。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：Mihomo Sniffer 里的 override-destination 设为 false 时，嗅探还有意义吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">非常有意义。即使将 override-destination 设为 false，Sniffer 依然会把解析出的域名写入连接的 Host 元数据中，供后续的 DOMAIN、DOMAIN-SUFFIX 和 GEOSITE 分流规则进行匹配与节点选择。只是在最终建立出站连接时，若走直连或兼容链路仍保留原始目标 IP 拨号，兼顾了分流准确度与优选 IP 稳定性。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="sing-box-route-sniff-override-protocol-detect.html" class="text-cyan-400 hover:underline">sing-box 1.11+ Action Sniff 流水线对比 &rarr;</a>
+                            <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">FakeIP vs Redir-Host 防泄漏深解 &rarr;</a>
+                            <a href="ech-encrypted-client-hello-sni-privacy-guide.html" class="text-cyan-400 hover:underline">ECH 加密 ClientHello 原理与影响 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">出海网络架构与客户端避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

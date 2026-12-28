@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Linux 策略路由与 fwmark 内核态协同：ip rule、local 路由表与 TPROXY 回环劫持链路详析 - 航线引航</title>
+    <meta name="description" content="拆解透明代理在 Netfilter 入口打标后通过 ip rule fwmark Lookup 查表回环送入 127.0.0.1 Socket 的内核数据路径与排障命令。">
+    <meta name="keywords" content="Linux 策略路由,fwmark,ip rule,TPROXY 劫持,local 路由表,nftables meta mark,IP_TRANSPARENT,透明代理">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/linux-ip-rule-table-fwmark-policy-routing">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Linux 策略路由与 fwmark 内核态协同：ip rule、local 路由表与 TPROXY 回环劫持链路详析 - 航线引航">
+    <meta property="og:description" content="拆解透明代理在 Netfilter 入口打标后通过 ip rule fwmark Lookup 查表回环送入 127.0.0.1 Socket 的内核数据路径与排障命令。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/linux-ip-rule-table-fwmark-policy-routing">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Linux 策略路由与 fwmark 内核态协同：ip rule、local 路由表与 TPROXY 回环劫持链路详析",
+      "description": "拆解透明代理在 Netfilter 入口打标后通过 ip rule fwmark Lookup 查表回环送入 127.0.0.1 Socket 的内核数据路径与排障命令。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/linux-ip-rule-table-fwmark-policy-routing"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 TPROXY 透明代理需要同时配置 nftables 打标和 ip rule 策略路由？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 Linux 内核收包路径中，PREROUTING 钩子早于路由判决。若不通过策略路由改变查表结果，目的地址为公网 IP 的数据包会走默认路由向外转发。Netfilter 的 TPROXY 动作仅将 skb 与本地监听 Socket 关联并打上 fwmark，随后必须依赖 ip rule 命中自定义路由表中的 local 默认路由，内核才会把该帧真正送入本机 INPUT 队列交由代理进程读取。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Linux 内核默认有哪些路由表，优先级顺序是怎样的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通过 ip rule list 可以看到三条内置规则：优先级 0 匹配 local 表，负责本机 IP 与广播地址交付；优先级 32766 匹配 main 表，存放日常静态路由和默认网关；优先级 32767 匹配 default 表。透明代理通常在 100 至 1000 之间插入一条 fwmark 规则，确保它在 main 表之前生效，同时不干扰优先级 0 的本机通信。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "自定义路由表中的 ip route add local default dev lo 为什么不会引发回环风暴？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "该路由项仅存在于带 fwmark 条件触发的独立路由表（如 table 100）中，而 table 100 只会被 PREROUTING 阶段精准打标后的外部入向或 OUTPUT 重路由包命中。数据包一旦被送入代理进程的 TPROXY Socket，后续代理进程向外发起的新 TCP 连接会携带不同的出向标记或免标标识，直接走 main 表从物理网卡发出。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "PREROUTING 阶段能拦截网关本机进程发出的出站流量吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不能。网关本机应用程序发起的流量直接从传输层进入路由决策并走 OUTPUT 链，完全不经过 PREROUTING。若需要透明代理网关自身流量，必须在 OUTPUT 链（mangle 或 route 钩子）对非代理进程流量打上相同的 fwmark。一旦 skb 标记发生变化，内核会在 OUTPUT 结束后自动触发一次重路由（reroute），从而命中策略路由回送至 lo 口进入 PREROUTING。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 OUTPUT 链打标时如何防止代理进程自身发出的流量再次被劫持形成死循环？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见防环回机制有三种：第一是让代理进程对所有出站 Socket 设置专属 SO_MARK，并在 OUTPUT 链第一条规则放行该标记；第二是通过独立 Linux 系统用户或 cgroup v2 路径运行代理内核，按 skuid 或 socket cgroupv2 豁免；第三是在规则前置位直接放行目标为节点公网 IP 与私网保留段的连接。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "TPROXY 监听套接字为什么必须启用 IP_TRANSPARENT 选项？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常规 Linux Socket 只能绑定属于本机网卡的 IP 地址，且内核会丢弃目的地址非本机的入站分组。启用 IP_TRANSPARENT 套接字选项并赋予进程 CAP_NET_ADMIN 权限后，内核允许代理监听 127.0.0.1 却能接管带有任意公网目的 IP 的 TPROXY 数据包，并允许代理在回包或透传时使用非本地源地址。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 route_localnet 和关闭 rp_filter 在策略路由中各自起什么作用？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当把目的地址为公网 IP 的包重路由到 lo 环回接口，或将 TPROXY 目标设为 127.0.0.1 时，内核反向路径过滤（rp_filter）可能判定源地址在 lo 口不可达而静默丢包。在严格模式下需要将对应网卡和 all 接口的 rp_filter 设为 0 或 2（宽松模式）；若涉及将公网入包 DNAT 到 127.0.0.1，则需打开 route_localnet 参数。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "TPROXY 处理 UDP 流量时为什么比 REDIRECT（NAT）更具优势？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "REDIRECT 本质上是 DNAT，会篡改数据包头部中的原始目的地址与端口，虽然 TCP 可通过 getsockopt 查询 SO_ORIGINAL_DST 还原目标，但无连接的 UDP 极难安全可靠地还原原始目标。TPROXY 完全不修改 L3 和 L4 包头，内核直接把原始目的地址原样保留在套接字对端结构中，代理通过 recvmsg 控制信息即可零损耗读取真实目标。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "使用 nftables 配合 socket transparent 1 匹配已建立连接有什么性能收益？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当一条 TCP 或 UDP 流的首包已经被 TPROXY 送入代理 Socket 后，后续属于同一条连接的双向报文都会在该 Socket 上完成状态匹配。在 nftables 中前置 socket transparent 1 规则并直接打标 accept，可以让已接管的流量跳过重复的 TPROXY 查表或复杂地址集比对，直接进入本地策略路由交付，大幅降低软中断 CPU 占用。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "排查 ip rule 策略路由不通时应该按什么顺序抓包验证？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "建议按从底层到上层的四步顺序排查：先用 ip rule show 与 ip route show table 100 核对优先级与 local 默认路由是否存在；再用 ip route get 1.1.1.1 mark 0x1 验证内核路由判决结果是否指向 dev lo；接着用 nft monitor trace 观察数据包是否命中打标与 TPROXY 动作；最后用 ss -tulpn 检查代理是否真正开启了透明监听端口。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">网络拓扑与内核路由</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">策略路由 · 104</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">内核链路：Netfilter / ip rule / local Table / TPROXY</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Linux 策略路由与 fwmark 内核态协同：ip rule、local 路由表与 TPROXY 回环劫持链路详析
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        拆解透明代理在 Netfilter 入口打标后通过 ip rule fwmark Lookup 查表回环送入 127.0.0.1 Socket 的内核数据路径与排障命令。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <h2 class="text-base sm:text-lg font-bold text-cyan-300">导读：为什么只写一条 TPROXY 规则无法劫持任何流量？</h2>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            在部署 Linux 软路由或 OpenWrt 透明网关时，许多工程师对照教程写好了 <code>nftables</code> 的 <code>tproxy to :7893</code> 规则，却发现客户端流量依然径直通过默认网关绕过了代理，或者流量莫名其妙被内核静默丢弃。根本原因在于：<strong>TPROXY 并不会像 REDIRECT 那样改写目的 IP 地址</strong>。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            对于 Linux 网络协议栈而言，一个目的地址为 <code>1.1.1.1</code> 的数据包在离开 <code>PREROUTING</code> 链后，必须经过路由子系统（Routing Decision）的判决。若没有 <code>fwmark</code>（防火墙标记）与 <code>ip rule</code> 策略路由的精确协同，内核绝不会将公网目的 IP 的报文递交给本机 <code>127.0.0.1</code> 上监听的代理套接字。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 Netfilter 与策略路由的时序协同：skb->mark 如何驱动查表转向
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Linux 内核收发数据包的核心抽象是套接字缓冲区 <code>sk_buff</code>（简称 skb）。<code>fwmark</code> 并不是写入 IP 报头发送给对端的网络字段，而是内核态 <code>skb->mark</code> 结构体中一个 32 位无符号整数字段，仅存活于本机内存流转期间。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code>LAN 客户端报文 (Dst=1.1.1.1:443)
+  │
+  ▼  [1] 网卡进入 PREROUTING (mangle/filter 钩子, priority -150)
+  │      nftables 命中: meta mark set 0x1 tproxy to 127.0.0.1:7893
+  │      动作: 为 skb->mark 赋值 0x1，并将 skb->sk 关联至 TPROXY 透明套接字
+  │
+  ▼  [2] 路由判决 (Routing Decision / ip_route_input_noref)
+  │      查询 RPDB (ip rule): 匹配 "fwmark 0x1 lookup 100"
+  │      查询路由表 100: 命中 "local default dev lo"
+  │      判决结果: 改变去向，不再走 FORWARD，转入本机投递 (RTN_LOCAL)
+  │
+  ▼  [3] 进入 INPUT 链 (经由 lo 逻辑投递)
+  │      内核协议栈校验 Socket 存在 IP_TRANSPARENT 标记后，唤醒代理进程 recv/accept</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            在这个流水线中，<code>tproxy</code> 与 <code>fwmark</code> 缺一不可：如果只做策略路由 <code>local default dev lo</code> 而不执行 <code>tproxy</code> 关联透明 Socket，内核在 <code>INPUT</code> 阶段找不到任何监听 <code>1.1.1.1:443</code> 的普通套接字，最终只会直接回复 ICMP Port Unreachable 或 TCP RST 复位报文。
+                        </p>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 RPDB 规则库解剖：ip rule 优先级、local 表与 main 表边界
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            Linux 通过路由策略数据库（RPDB，Routing Policy Database）决定查哪一张路由表。默认状态下，系统内置了三张表：<code>local</code>（表号 255）、<code>main</code>（表号 254）和 <code>default</code>（表号 253）。透明代理引入的自定义路由表（常用 100 或 1000）必须插在 <code>local</code> 之后、<code>main</code> 之前。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">规则优先级 (pref)</th>
+                                        <th class="p-3 font-semibold">匹配条件 (Selector)</th>
+                                        <th class="p-3 font-semibold">目标路由表</th>
+                                        <th class="p-3 font-semibold">工程职责与注意事项</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">0</td>
+                                        <td class="p-3 font-mono">from all</td>
+                                        <td class="p-3 font-mono">local (255)</td>
+                                        <td class="p-3">内核最高优先级，维护本机接口 IP 与广播地址交付，严禁删除或覆盖</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">100 / 1000</td>
+                                        <td class="p-3 font-mono">fwmark 0x1</td>
+                                        <td class="p-3 font-mono">table 100</td>
+                                        <td class="p-3">仅当报文携带 0x1 标记时命中，内含 <code>local default dev lo</code> 实现回环劫持</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-slate-300">32766</td>
+                                        <td class="p-3 font-mono">from all</td>
+                                        <td class="p-3 font-mono">main (254)</td>
+                                        <td class="p-3">存放直连网段路由与默认物理网关，未打标流量与代理出站流量走此表</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-slate-400">32767</td>
+                                        <td class="p-3 font-mono">from all</td>
+                                        <td class="p-3 font-mono">default (253)</td>
+                                        <td class="p-3">空置兜底路由表，通常无实际路由条目</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要特别留意 IPv4 与 IPv6 双栈环境：<code>ip rule</code> 默认仅操作 IPv4 策略库，若网关同时启用了 IPv6 透明代理，必须同步配置 <code>ip -6 rule add fwmark 0x1 table 100</code> 与 <code>ip -6 route add local default dev lo table 100</code>，否则 IPv6 流量会直接从 <code>main</code> 表逃逸。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 本机出站重路由（Reroute）与防死循环（Loop Prevention）架构
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            <code>PREROUTING</code> 链只能捕获从外部物理网卡（如 <code>br-lan</code>）流入的转发流量。如果希望软路由自身执行的 <code>curl</code> 或容器应用也能走透明代理，就必须利用 Netfilter 的 <code>OUTPUT</code> 链。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            由于本机发包是先查路由表、再过 <code>OUTPUT</code> 钩子，Linux 内核专门在 <code>OUTPUT</code> 的 <code>NF_IP_PRI_MANGLE (-150)</code> 之后设计了 <code>ip_route_me_harder()</code> 检查：一旦检测到 <code>skb->mark</code> 在 <code>OUTPUT</code> 阶段发生改变，内核会强制重新查表（Reroute）。当重路由命中 <code>table 100</code> 的 <code>local default dev lo</code> 后，报文被送入 <code>lo</code> 环回口，随即从头进入 <code>PREROUTING</code> 链并被 <code>tproxy</code> 接管。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">nftables + ip rule 双栈 TPROXY 与本机防环回完整编排</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 创建策略路由与回环本地路由表 (IPv4 / IPv6)
+ip rule add fwmark 0x1 table 100 pref 100
+ip route add local 0.0.0.0/0 dev lo table 100
+ip -6 rule add fwmark 0x1 table 100 pref 100
+ip -6 route add local ::/0 dev lo table 100
+
+# 2. nftables 规则核心骨架 (假设代理进程设置了 routing_mark = 0xff)
+table inet proxy_tproxy {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        # 放行私有地址与保留段
+        ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return
+        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
+        # 已建立透明连接直接打标放行，跳过重复 TPROXY 查找
+        meta l4proto { tcp, udp } socket transparent 1 meta mark set 0x1 accept
+        # 新连接送往 sing-box / mihomo 监听端口 7893
+        meta l4proto { tcp, udp } tproxy to :7893 meta mark set 0x1
+    }
+
+    chain output {
+        type route hook output priority mangle; policy accept;
+        # 关键防环回：代理自身发出的流量携带 0xff 标记，直接放行
+        meta mark 0xff return
+        ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } return
+        ip6 daddr { ::1/128, fc00::/7, fe80::/10 } return
+        # 本机普通进程流量打标触发 reroute 回环
+        meta l4proto { tcp, udp } meta mark set 0x1
+    }
+}</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 隐形杀手：rp_filter、route_localnet 与透明套接字权限
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便防火墙和策略路由全部正确，三个关键的内核参数或权限缺失依然会导致 TPROXY 出现“只见发包、不见建连”的假死现象。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">内核参数 / 能力标志</th>
+                                        <th class="p-3 font-semibold">默认风险行为</th>
+                                        <th class="p-3 font-semibold">生产推荐值与原理解析</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-rose-300">net.ipv4.conf.*.rp_filter</td>
+                                        <td class="p-3">部分发行版默认设为 <code>1</code>（严格模式），非对称回环报文直接丢弃</td>
+                                        <td class="p-3">设为 <code>0</code> 或 <code>2</code>（Loose Mode），同时覆盖 <code>all</code> 与对应网卡</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-amber-300">net.ipv4.conf.*.route_localnet</td>
+                                        <td class="p-3">内核默认禁止将源或目的为 <code>127.0.0.0/8</code> 的包在外部网卡路由</td>
+                                        <td class="p-3">若采用 <code>tproxy to 127.0.0.1</code> 跨口转发或局部 NAT 兜底，建议开启为 <code>1</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-cyan-300">CAP_NET_ADMIN &amp; IP_TRANSPARENT</td>
+                                        <td class="p-3">非 root 服务未授权限时，<code>setsockopt</code> 报 <code>EPERM</code></td>
+                                        <td class="p-3">systemd 单元需配置 <code>AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-mono text-emerald-300">net.ipv4.ip_forward / forwarding</td>
+                                        <td class="p-3">未开启转发时，旁路网关模式无法处理未命中规则的直连流量</td>
+                                        <td class="p-3">双栈均需设为 <code>1</code>，确保直连与海外流控分流通道顺畅</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 实战排障命令清单：从策略命中到 Socket 队列的全栈验证
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            面对策略路由失效、UDP 语音丢包或本机访问回环卡死时，按以下四段式 CLI 指令逐层隔离定位，可在 2 分钟内锁定问题属于防火墙打标、路由查表还是应用监听权限：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-emerald-300 font-mono leading-relaxed"><code># 1. 验证 RPDB 策略与 table 100 路由是否成功注入
+ip rule show
+ip route show table 100
+
+# 2. 模拟内核带有 fwmark 0x1 时的真实路由判决（预期应返回 local ... dev lo）
+ip route get 1.1.1.1 mark 0x1
+
+# 3. 确认代理进程已实际打开 TPROXY 透明监听（注意监听地址与端口匹配）
+ss -tulpn | grep 7893
+
+# 4. 实时追踪 Netfilter 规则命中计数与数据包流转（排障后记得关闭 trace）
+nft list ruleset -a
+nft add rule inet proxy_tproxy prerouting tcp dport 443 meta nftrace set 1
+nft monitor trace</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            如果 <code>ip route get 1.1.1.1 mark 0x1</code> 依然返回物理出口网卡而非 <code>local 1.1.1.1 dev lo</code>，说明 <code>ip rule</code> 优先级顺序错误或 <code>table 100</code> 路由丢失；如果路由判决正常而代理日志毫无记录，则重点检查 <code>rp_filter</code> 丢包计数（<code>nstat -az TcpExt*</code>）以及 systemd 是否正确授予 <code>CAP_NET_ADMIN</code>。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Linux 策略路由与 TPROXY 常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 TPROXY 透明代理需要同时配置 nftables 打标和 ip rule 策略路由？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 Linux 内核收包路径中，PREROUTING 钩子早于路由判决。若不通过策略路由改变查表结果，目的地址为公网 IP 的数据包会走默认路由向外转发。Netfilter 的 TPROXY 动作仅将 skb 与本地监听 Socket 关联并打上 fwmark，随后必须依赖 ip rule 命中自定义路由表中的 local 默认路由，内核才会把该帧真正送入本机 INPUT 队列交由代理进程读取。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：Linux 内核默认有哪些路由表，优先级顺序是怎样的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通过 ip rule list 可以看到三条内置规则：优先级 0 匹配 local 表，负责本机 IP 与广播地址交付；优先级 32766 匹配 main 表，存放日常静态路由和默认网关；优先级 32767 匹配 default 表。透明代理通常在 100 至 1000 之间插入一条 fwmark 规则，确保它在 main 表之前生效，同时不干扰优先级 0 的本机通信。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：自定义路由表中的 ip route add local default dev lo 为什么不会引发回环风暴？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">该路由项仅存在于带 fwmark 条件触发的独立路由表（如 table 100）中，而 table 100 只会被 PREROUTING 阶段精准打标后的外部入向或 OUTPUT 重路由包命中。数据包一旦被送入代理进程的 TPROXY Socket，后续代理进程向外发起的新 TCP 连接会携带不同的出向标记或免标标识，直接走 main 表从物理网卡发出。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：PREROUTING 阶段能拦截网关本机进程发出的出站流量吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不能。网关本机应用程序发起的流量直接从传输层进入路由决策并走 OUTPUT 链，完全不经过 PREROUTING。若需要透明代理网关自身流量，必须在 OUTPUT 链（mangle 或 route 钩子）对非代理进程流量打上相同的 fwmark。一旦 skb 标记发生变化，内核会在 OUTPUT 结束后自动触发一次重路由（reroute），从而命中策略路由回送至 lo 口进入 PREROUTING。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：在 OUTPUT 链打标时如何防止代理进程自身发出的流量再次被劫持形成死循环？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见防环回机制有三种：第一是让代理进程对所有出站 Socket 设置专属 SO_MARK，并在 OUTPUT 链第一条规则放行该标记；第二是通过独立 Linux 系统用户或 cgroup v2 路径运行代理内核，按 skuid 或 socket cgroupv2 豁免；第三是在规则前置位直接放行目标为节点公网 IP 与私网保留段的连接。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：TPROXY 监听套接字为什么必须启用 IP_TRANSPARENT 选项？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常规 Linux Socket 只能绑定属于本机网卡的 IP 地址，且内核会丢弃目的地址非本机的入站分组。启用 IP_TRANSPARENT 套接字选项并赋予进程 CAP_NET_ADMIN 权限后，内核允许代理监听 127.0.0.1 却能接管带有任意公网目的 IP 的 TPROXY 数据包，并允许代理在回包或透传时使用非本地源地址。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：开启 route_localnet 和关闭 rp_filter 在策略路由中各自起什么作用？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当把目的地址为公网 IP 的包重路由到 lo 环回接口，或将 TPROXY 目标设为 127.0.0.1 时，内核反向路径过滤（rp_filter）可能判定源地址在 lo 口不可达而静默丢包。在严格模式下需要将对应网卡和 all 接口的 rp_filter 设为 0 或 2（宽松模式）；若涉及将公网入包 DNAT 到 127.0.0.1，则需打开 route_localnet 参数。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：TPROXY 处理 UDP 流量时为什么比 REDIRECT（NAT）更具优势？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">REDIRECT 本质上是 DNAT，会篡改数据包头部中的原始目的地址与端口，虽然 TCP 可通过 getsockopt 查询 SO_ORIGINAL_DST 还原目标，但无连接的 UDP 极难安全可靠地还原原始目标。TPROXY 完全不修改 L3 和 L4 包头，内核直接把原始目的地址原样保留在套接字对端结构中，代理通过 recvmsg 控制信息即可零损耗读取真实目标。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：使用 nftables 配合 socket transparent 1 匹配已建立连接有什么性能收益？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当一条 TCP 或 UDP 流的首包已经被 TPROXY 送入代理 Socket 后，后续属于同一条连接的双向报文都会在该 Socket 上完成状态匹配。在 nftables 中前置 socket transparent 1 规则并直接打标 accept，可以让已接管的流量跳过重复的 TPROXY 查表或复杂地址集比对，直接进入本地策略路由交付，大幅降低软中断 CPU 占用。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：排查 ip rule 策略路由不通时应该按什么顺序抓包验证？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">建议按从底层到上层的四步顺序排查：先用 ip rule show 与 ip route show table 100 核对优先级与 local 默认路由是否存在；再用 ip route get 1.1.1.1 mark 0x1 验证内核路由判决结果是否指向 dev lo；接着用 nft monitor trace 观察数据包是否命中打标与 TPROXY 动作；最后用 ss -tulpn 检查代理是否真正开启了透明监听端口。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="nftables-fw4-transparent-proxy-hijack-guide.html" class="text-cyan-400 hover:underline">OpenWrt fw4 / nftables 透明劫持实战 &rarr;</a>
+                            <a href="ebpf-tc-xdp-transparent-proxy-acceleration.html" class="text-cyan-400 hover:underline">eBPF / TC / XDP 数据面零拷贝加速 &rarr;</a>
+                            <a href="openwrt-mihomo-tproxy-vs-tun-transparent-proxy.html" class="text-cyan-400 hover:underline">OpenWrt TPROXY 与 TUN 架构对比 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">网关排障与安全避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>macOS 容器与虚拟机代理（OrbStack / Docker Desktop / UTM）：桥接网段直通宿主机与 DNS 透传 - 航线引航</title>
+    <meta name="description" content="针对 macOS 上跑 Docker 镜像或 Linux 虚拟机无法继承系统 Surge/Stash TUN 的根因，解析虚拟交换机绑定 127.0.0.1 vs 局域网 Allow-LAN 的配置边界。">
+    <meta name="keywords" content="macOS Docker 代理,OrbStack 代理,Docker Desktop 代理,UTM 虚拟机代理,host.docker.internal,vmnet,Surge TUN,Allow LAN">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/macos-orbstack-docker-desktop-vm-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="macOS 容器与虚拟机代理（OrbStack / Docker Desktop / UTM）：桥接网段直通宿主机与 DNS 透传 - 航线引航">
+    <meta property="og:description" content="深度解析 macOS 虚拟化网络隔离模型：为什么 Surge/Stash TUN 有时接管不了 Docker 与 UTM 流量，以及 OrbStack 自动代理、host.docker.internal 与 vmnet 路由配置。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/macos-orbstack-docker-desktop-vm-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "macOS 容器与虚拟机代理（OrbStack / Docker Desktop / UTM）：桥接网段直通宿主机与 DNS 透传",
+      "description": "针对 macOS 上跑 Docker 镜像或 Linux 虚拟机无法继承系统 Surge/Stash TUN 的根因，解析虚拟交换机绑定 127.0.0.1 vs 局域网 Allow-LAN 的配置边界。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/macos-orbstack-docker-desktop-vm-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么 macOS 已经打开了 Surge 或 Stash 的系统代理，Docker build 还是超时？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "macOS 的系统代理仅写入 SystemConfiguration 偏好设置，供浏览器和少数原生应用读取。Docker 守护进程运行在后台轻量 Linux 虚拟机内部，既不读取 macOS 系统 HTTP 代理变量，也不能把容器里的 127.0.0.1 路由到宿主机，必须通过桥接网关或主机代理注入才行。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 Surge 或 Clash Verge 的增强模式 TUN 之后，为什么虚拟机的 DNS 还是会泄漏或失败？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "macOS 虚拟化框架或 vmnet 共享网络有时会直接把数据包转发给物理网卡路由，绕过了基于默认路由表的 utun 接口；或者虚拟机内使用 192.168.64.1 等网关 DNS 时，Fake-IP 返回的保留地址在未开启主机路由回环时无法被正确转发回本地代理内核。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "OrbStack 相比 Docker Desktop 在代理继承上有哪些独特优势？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "OrbStack 原生监听 macOS 系统代理变化并支持将请求无缝桥接到宿主机代理栈，甚至能兼容宿主机仅监听 127.0.0.1 的场景。而 Docker Desktop 若想让容器直连宿主机代理端口，通常需要打开宿主机代理的局域网允许连接并指向特殊域名 host.docker.internal。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在容器内部配置代理时，应该填 127.0.0.1 还是 host.docker.internal？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在默认桥接网络下必须填写 host.docker.internal（或对应的虚拟网关 IP），而不能写 127.0.0.1，因为容器内的回环地址指向容器自身。同时，宿主机代理软件必须监听 0.0.0.0 或包含虚拟交换机网段，否则会直接拒绝来自跨网段接口的连接请求。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "担心开启 Allow LAN 会把本机代理暴露给咖啡厅公共 Wi-Fi，有什么安全做法？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不要无脑监听 0.0.0.0，可以在 mihomo 或 Surge 中利用 bind-address 仅绑定特定的虚拟网卡 IP，或者配合 macOS 防火墙 pf 规则只允许桥接子网（如 192.168.64.0/24）访问代理端口，并对 HTTP/SOCKS5 入站启用强密码鉴权或直接依托安全的增强模式路由。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "UTM 虚拟机使用共享网络（Shared Network）与桥接网络（Bridged）在走代理上有何区别？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Shared Network 基于苹果 vmnet NAT 模式，虚拟机会获得 192.168.64.x 网段并由宿主机充当网关，最适合宿主机代理接管或访问宿主机网关端口；而 Bridged 模式让虚拟机直接向物理路由器拿独立 IP，流量根本不经过宿主机网关，只能靠旁路由或虚拟机自装客户端解决。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么 docker pull 拉取镜像走代理，而 docker run 容器内部却依然直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "docker pull 由 Docker Daemon 守护进程负责发起网络请求，受 Docker Desktop 面板里设置的 Proxies 影响；而容器内部进程（如 curl 或 apt）受容器环境变量影响，必须在 Dockerfile 构建参数或 ~/.docker/config.json 的 proxies 字段中配置才会自动注入。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Docker 容器内使用 Fake-IP DNS 解析出 198.18.x.x 地址后连接失败怎么排查？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "这是非常经典的跨主机 Fake-IP 隔离问题。容器拿到了宿主机返回的 198.18.0.0/16 保留 IP，但容器自己的内核路由表并不存在宿主机 utun 接口。解决办法是让容器直接走宿主机的 HTTP/SOCKS5 代理端口（由宿主机代理完成域名解析），或者确保增强模式完整接管了 vmnet 流量。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "OrbStack 开启自动代理后，如何针对特定国内镜像源（如阿里云、清华源）放行直连？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "如果使用 OrbStack 桥接到宿主机 Surge/Stash/mihomo 端口，分流完全由宿主机规则引擎接管，国内域名会自动直连。如果仅在 Docker 配置里写了全局代理变量，则必须在 NO_PROXY 环境变量中显式加入 localhost、127.0.0.1、内网网段以及相应的国内镜像加速域名。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在苹果芯片 Mac 上跑 QEMU 模拟 x86_64 虚拟机时，如何找到正确的宿主机网关？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在 UTM 使用模拟模式（Emulated VLAN / SLIRP）时，虚拟网段默认并非 192.168.64.1，而是 QEMU 经典的 10.0.2.0/24 子网，宿主机网关与内置 DNS 固定指向 10.0.2.2 与 10.0.2.3。因此在客户机内执行 ip route 查看默认网关是唯一准确的做法。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">macOS 虚拟化网络实战</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">macOS 虚拟化 · 112</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心框架：Apple Virtualization / vmnet / utun</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        macOS 容器与虚拟机代理（OrbStack / Docker Desktop / UTM）：桥接网段直通宿主机与 DNS 透传
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        针对 macOS 上跑 Docker 镜像或 Linux 虚拟机无法继承系统 Surge/Stash TUN 的根因，解析虚拟交换机绑定 127.0.0.1 与局域网 Allow-LAN 的安全及路由配置边界。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：macOS 上“宿主机有梯子，容器和虚拟机却断网”的根因</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            不同于 Linux 原生利用内核 Namespace 直接共享宿主机网络栈，macOS 上无论 Docker Desktop、OrbStack 还是 UTM 虚拟机，本质上都跑在苹果 Hypervisor.framework 或 Virtualization.framework 驱动的独立 Linux 虚拟机中。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            这也直接引发了一个经典故障：即便你在 macOS 顶部状态栏打开了 Surge、Stash 或 Clash Verge Rev，甚至勾选了增强模式（Enhanced Mode / TUN），虚拟机和容器依然可能拉不下镜像、DNS 解析失败，或者直接连接拒绝。只有理清虚拟网段（<code>vmnet</code> / <code>bridge100</code>）、环回隔离与 <code>host.docker.internal</code> 边界，才能实现零感知的丝滑透传。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 为什么 Surge / Stash 增强模式有时接管不了 macOS 虚拟机？
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            macOS 代理软件的增强模式（TUN）依赖系统级 <code>utun</code> 虚拟网卡、路由表接管（或 Network Extension）来拦截主机出站流量。然而，苹果原生的 <code>vmnet.framework</code> 在处理虚拟机共享网络（Shared Network）时，数据包在内核态的 <code>bridge100</code> 转发路径与常规用户态进程存在明显差异：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>环回地址空间隔离：</strong>容器和虚拟机内的 <code>127.0.0.1</code> 是 Linux 客体机自身的环回网卡，数据包根本不会离开虚拟网卡，自然无法触达宿主机 <code>127.0.0.1:6152</code> 或 <code>7890</code>。</li>
+                            <li><strong>Fake-IP 跨边界失效：</strong>若宿主机开启 Fake-IP，虚拟机发出的 DNS 请求若被转发器改写为 <code>198.18.0.x</code> 返回给虚拟机，而客户端未针对 <code>vmnet</code>（如 <code>192.168.64.0/24</code>）放行或路由回 <code>utun</code>，该私有 IP 包会在半途被内核直接丢弃。</li>
+                            <li><strong>代理监听仅限 Localhost：</strong>出于安全默认策略，多数代理客户端默认只监听 <code>127.0.0.1</code>，来自虚拟交换机网关（如 <code>192.168.64.x</code>）的 TCP SYN 握手包在内核层即返回 <code>Connection refused</code>。</li>
+                        </ul>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">虚拟化平台</th>
+                                        <th class="p-3 font-semibold">默认网络架构</th>
+                                        <th class="p-3 font-semibold">代理继承特性与短板</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">OrbStack</td>
+                                        <td class="p-3">轻量统一 VM + 原生用户态网络桥接</td>
+                                        <td class="p-3 text-emerald-300">自动监听 macOS 系统代理并桥接宿主机 <code>127.0.0.1</code>，无需强制开 Allow LAN</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">Docker Desktop</td>
+                                        <td class="p-3">独立 LinuxKit VM + vpnkit / gvisor-tap</td>
+                                        <td class="p-3">拉取镜像走面板 Proxies 配置；容器内需显式配 <code>host.docker.internal</code></td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">UTM (Apple Virtualization)</td>
+                                        <td class="p-3"><code>vmnet</code> Shared（<code>192.168.64.0/24</code>）或 Bridged</td>
+                                        <td class="p-3">Shared 模式需宿主机开 Allow LAN 或依赖增强模式 <code>utun</code> 路由透传</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">UTM (QEMU Emulated)</td>
+                                        <td class="p-3">SLIRP 用户态 NAT（<code>10.0.2.0/24</code>）</td>
+                                        <td class="p-3">默认网关固定为 <code>10.0.2.2</code>，所有流量经 QEMU 进程转发，易被宿主机接管</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 OrbStack 零配置桥接原理与进阶排错
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            OrbStack 是目前 macOS 上对网络代理最友好的容器与 Linux 虚拟机引擎。它的网络栈会自动追踪 macOS 系统代理设置（HTTP/HTTPS/SOCKS），并通过内部的虚拟隧道直接投递到宿主机本地端口——即使你的 Surge 或 Clash 仅绑定了 <code>127.0.0.1</code>，OrbStack 也能完成代理转发。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">OrbStack CLI 检查与强制覆盖代理配置命令</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 查看 OrbStack 当前自动探测并继承的系统代理设置
+orb config show network_proxy
+
+# 若需要强制固定走宿主机特定端口（例如 Surge 6152），显式写入配置
+orb config set network_proxy http://127.0.0.1:6152
+
+# 在 OrbStack 内置 Linux 虚拟机中，宿主机端口也可通过特殊域名访问
+curl -I -x http://host.orb.internal:6152 https://github.com</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            需要注意：如果你在 macOS 上只开了“增强模式（TUN）”而**关闭了系统 HTTP/SOCKS 代理开关**，OrbStack 的自动代理抓取会读到空值。此时如果宿主机增强模式没有截获 OrbStack 进程的网络插座流量，容器拉镜像就会回到直连状态。建议在桌面端同时保留系统代理或显式设置 <code>network_proxy</code>。
+                        </p>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 Docker Desktop 容器内部代理与 Daemon 代理分离治理
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Docker Desktop 环境中，**拉取镜像（Docker Daemon）**与**容器内部发请求（Container Runtime）**属于两套独立的代理通道。即使你在 Docker Desktop GUI 的 Settings &rarr; Resources &rarr; Proxies 中填好了地址，很多时候只解决了 <code>docker pull</code>，一旦进入 <code>docker build</code> 或 <code>docker run</code> 内部执行 <code>apt/pip/npm</code> 仍旧报错。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">~/.docker/config.json 统一为新建与构建容器自动注入代理变量</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>{
+  "proxies": {
+    "default": {
+      "httpProxy": "http://host.docker.internal:7890",
+      "httpsProxy": "http://host.docker.internal:7890",
+      "noProxy": "localhost,127.0.0.1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    }
+  }
+}</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            使用 <code>host.docker.internal</code> 时，务必核对宿主机代理端口是否监听了非回环地址。如果不想为了容器而对全网暴露代理端口，可以使用“只绑定虚拟网段 IP”或“Surge Gateway + 鉴权”策略，彻底收紧安全边界。
+                        </p>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 绑定 127.0.0.1 vs 开启 Allow-LAN 的安全边界与 pf 防护
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在企业办公网或机场/咖啡厅公共 Wi-Fi 下，直接勾选代理客户端的“Allow LAN（允许局域网连接）”意味着将本机 <code>7890</code> 端口监听在 <code>0.0.0.0</code>。同网段任何设备都可以把你的 Mac 当作免费跳板，甚至绕过规则探查你的访问记录。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">监听/放行策略</th>
+                                        <th class="p-3 font-semibold">容器与虚拟机连通性</th>
+                                        <th class="p-3 font-semibold">公网/局域网暴露风险</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-slate-200">仅绑定 <code>127.0.0.1</code></td>
+                                        <td class="p-3">仅 OrbStack 桥接可通；Docker Desktop 与 UTM 均被拒</td>
+                                        <td class="p-3 text-emerald-300">零暴露（最安全）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">开启 Allow LAN（<code>0.0.0.0</code>）无认证</td>
+                                        <td class="p-3">所有虚拟机和容器均可直通</td>
+                                        <td class="p-3 text-rose-300">高危：同 Wi-Fi 下任意陌生设备均可盗用代理</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">绑定 <code>vmnet</code> / <code>bridge100</code> 网段网关 IP</td>
+                                        <td class="p-3">UTM 与虚拟机直连宿主机 <code>192.168.64.1</code> 畅通</td>
+                                        <td class="p-3 text-emerald-300">极低：仅对本机虚拟交换机接口开放</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-cyan-300 mb-2">Surge / Stash / mihomo 精确限制入站接口与安全鉴权示例</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># mihomo / Clash Meta 配置片段：开启允许局域网但只监听虚拟网桥或开启强认证
+allow-lan: true
+bind-address: "192.168.64.1"
+authentication:
+  - "dev_vm:StrongRandomToken2026"
+
+# 若在 Surge 中配置，可指定 interface 或利用 skip-proxy 配合增强模式：
+# [General]
+# interface = 127.0.0.1
+# http-listen = 127.0.0.1:6152, 192.168.64.1:6152</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 UTM Linux 虚拟机共享网络（vmnet）与 DNS 透传实战
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 macOS 上使用 UTM 运行 Ubuntu/Debian ARM64 虚拟机时，如果选择了 <strong>Shared Network（共享网络）</strong>，Apple Virtualization 会自动创建 <code>bridge100</code> 接口并将宿主机侧网关分配为 <code>192.168.64.1</code>（可通过 <code>ifconfig bridge100</code> 确认）。
+                        </p>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于需要全局透明代理而不想在 Linux 虚拟机内部逐个工具配环境变量的场景，有两种可靠方案：一是在宿主机 Surge/Stash 开启增强模式的同时，确保 <code>skip-proxy</code> 未把 <code>192.168.64.0/24</code> 的出站 DNS 请求排除在外；二是在虚拟机内安装轻量化客户端或配置环境变量直指宿主机混合端口：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">UTM Linux 虚拟机内部动态网关检测与环境变量配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 在 macOS 宿主机查看 vmnet 虚拟交换机网关 IP（通常为 192.168.64.1）
+ifconfig bridge100 | grep "inet "
+
+# 2. 在 UTM Linux 虚拟机内部获取默认网关（兼容 Apple VM 和 QEMU SLIRP）
+VM_GW=$(ip route show | awk '/default/ {print $3; exit}')
+echo "Detected macOS Host Gateway: $VM_GW"
+
+# 3. 写入虚拟机 ~/.bashrc（注意使用 socks5h 让域名解析在宿主机完成，避免 Fake-IP 泄漏）
+export http_proxy="http://${VM_GW}:7890"
+export https_proxy="http://${VM_GW}:7890"
+export all_proxy="socks5h://${VM_GW}:7890"</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            关键细节在于 <code>socks5h://</code> 中的字母 <code>h</code>：它强制由宿主机代理端去解析远程域名，从而彻底绕开虚拟机内部 DNS 污染或跨界 Fake-IP 路由不通的隐患。
+                        </p>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 macOS 容器与虚拟机代理常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么 macOS 已经打开了 Surge 或 Stash 的系统代理，Docker build 还是超时？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">macOS 的系统代理仅写入 SystemConfiguration 偏好设置，供浏览器和少数原生应用读取。Docker 守护进程运行在后台轻量 Linux 虚拟机内部，既不读取 macOS 系统 HTTP 代理变量，也不能把容器里的 127.0.0.1 路由到宿主机，必须通过桥接网关或主机代理注入才行。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：开启 Surge 或 Clash Verge 的增强模式 TUN 之后，为什么虚拟机的 DNS 还是会泄漏或失败？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">macOS 虚拟化框架或 vmnet 共享网络有时会直接把数据包转发给物理网卡路由，绕过了基于默认路由表的 utun 接口；或者虚拟机内使用 192.168.64.1 等网关 DNS 时，Fake-IP 返回的保留地址在未开启主机路由回环时无法被正确转发回本地代理内核。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：OrbStack 相比 Docker Desktop 在代理继承上有哪些独特优势？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">OrbStack 原生监听 macOS 系统代理变化并支持将请求无缝桥接到宿主机代理栈，甚至能兼容宿主机仅监听 127.0.0.1 的场景。而 Docker Desktop 若想让容器直连宿主机代理端口，通常需要打开宿主机代理的局域网允许连接并指向特殊域名 host.docker.internal。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：在容器内部配置代理时，应该填 127.0.0.1 还是 host.docker.internal？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在默认桥接网络下必须填写 host.docker.internal（或对应的虚拟网关 IP），而不能写 127.0.0.1，因为容器内的回环地址指向容器自身。同时，宿主机代理软件必须监听 0.0.0.0 或包含虚拟交换机网段，否则会直接拒绝来自跨网段接口的连接请求。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：担心开启 Allow LAN 会把本机代理暴露给咖啡厅公共 Wi-Fi，有什么安全做法？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">不要无脑监听 0.0.0.0，可以在 mihomo 或 Surge 中利用 bind-address 仅绑定特定的虚拟网卡 IP，或者配合 macOS 防火墙 pf 规则只允许桥接子网（如 192.168.64.0/24）访问代理端口，并对 HTTP/SOCKS5 入站启用强密码鉴权或直接依托安全的增强模式路由。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：UTM 虚拟机使用共享网络（Shared Network）与桥接网络（Bridged）在走代理上有何区别？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">Shared Network 基于苹果 vmnet NAT 模式，虚拟机会获得 192.168.64.x 网段并由宿主机充当网关，最适合宿主机代理接管或访问宿主机网关端口；而 Bridged 模式让虚拟机直接向物理路由器拿独立 IP，流量根本不经过宿主机网关，只能靠旁路由或虚拟机自装客户端解决。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么 docker pull 拉取镜像走代理，而 docker run 容器内部却依然直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">docker pull 由 Docker Daemon 守护进程负责发起网络请求，受 Docker Desktop 面板里设置的 Proxies 影响；而容器内部进程（如 curl 或 apt）受容器环境变量影响，必须在 Dockerfile 构建参数或 ~/.docker/config.json 的 proxies 字段中配置才会自动注入。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：Docker 容器内使用 Fake-IP DNS 解析出 198.18.x.x 地址后连接失败怎么排查？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">这是非常经典的跨主机 Fake-IP 隔离问题。容器拿到了宿主机返回的 198.18.0.0/16 保留 IP，但容器自己的内核路由表并不存在宿主机 utun 接口。解决办法是让容器直接走宿主机的 HTTP/SOCKS5 代理端口（由宿主机代理完成域名解析），或者确保增强模式完整接管了 vmnet 流量。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：OrbStack 开启自动代理后，如何针对特定国内镜像源（如阿里云、清华源）放行直连？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">如果使用 OrbStack 桥接到宿主机 Surge/Stash/mihomo 端口，分流完全由宿主机规则引擎接管，国内域名会自动直连。如果仅在 Docker 配置里写了全局代理变量，则必须在 NO_PROXY 环境变量中显式加入 localhost、127.0.0.1、内网网段以及相应的国内镜像加速域名。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：在苹果芯片 Mac 上跑 QEMU 模拟 x86_64 虚拟机时，如何找到正确的宿主机网关？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在 UTM 使用模拟模式（Emulated VLAN / SLIRP）时，虚拟网段默认并非 192.168.64.1，而是 QEMU 经典的 10.0.2.0/24 子网，宿主机网关与内置 DNS 固定指向 10.0.2.2 与 10.0.2.3。因此在客户机内执行 ip route 查看默认网关是唯一准确的做法。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="macos-pf-utun-dns-scutil-network-order.html" class="text-cyan-400 hover:underline">macOS pf 防火墙、utun 与 scutil DNS 机制详解 &rarr;</a>
+                            <a href="wsl2-mirrored-networking-windows-host-proxy.html" class="text-cyan-400 hover:underline">Windows WSL2 Mirrored 镜像网络代理实操 &rarr;</a>
+                            <a href="fake-ip-vs-redir-host-dns-leak-prevention.html" class="text-cyan-400 hover:underline">Fake-IP 与 Redir-Host DNS 泄漏防范 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>

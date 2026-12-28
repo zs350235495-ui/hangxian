@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="scroll-smooth dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Windows WSL2 代理演进：传统 Hyper-V NAT 与 Windows 11 Mirrored 镜像网络 autoProxy 实操 - 航线引航</title>
+    <meta name="description" content="依据微软官方文档对比 WSL2 NAT 模式手动读取宿主机网关 IP 与 Windows 11 22H2+ .wslconfig networkingMode=mirrored、autoProxy=true 全栈配置。">
+    <meta name="keywords" content="WSL2 代理,networkingMode=mirrored,autoProxy,wslconfig,wslinfo,Hyper-V NAT,Windows 11 WSL2,localhostForwarding">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="https://hangxianyinhang.com/articles/wsl2-mirrored-networking-windows-host-proxy">
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article">
+    <meta property="og:title" content="Windows WSL2 代理演进：传统 Hyper-V NAT 与 Windows 11 Mirrored 镜像网络 autoProxy 实操 - 航线引航">
+    <meta property="og:description" content="深度对比 WSL2 传统 Hyper-V NAT 模式与 Windows 11 22H2+ Mirrored 镜像网络模式，详解 .wslconfig 中的 autoProxy、dnsTunneling 与防火墙规则排查。">
+    <meta property="og:url" content="https://hangxianyinhang.com/articles/wsl2-mirrored-networking-windows-host-proxy">
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        cyber: { 400: '#22d3ee', 500: '#06b6d4', 600: '#0891b2' },
+                        radar: { base: '#030712', card: '#0b1329', cardLight: '#111e3f' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .radar-grid-bg {
+            background-color: #030712;
+            background-image: 
+                radial-gradient(circle at 50% 10%, rgba(6, 182, 212, 0.08) 0%, transparent 50%),
+                linear-gradient(rgba(14, 165, 233, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(14, 165, 233, 0.04) 1px, transparent 1px);
+            background-size: 100% 100%, 36px 36px, 36px 36px;
+        }
+        .text-gradient {
+            background: linear-gradient(135deg, #38bdf8 0%, #06b6d4 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+
+    <!-- Structured Data: Article JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Article",
+      "headline": "Windows WSL2 代理演进：传统 Hyper-V NAT 与 Windows 11 Mirrored 镜像网络 autoProxy 实操",
+      "description": "依据微软官方文档对比 WSL2 NAT 模式手动读取宿主机网关 IP 与 Windows 11 22H2+ .wslconfig networkingMode=mirrored、autoProxy=true 全栈配置。",
+      "datePublished": "2026-12-28T18:00:00+08:00",
+      "dateModified": "2026-12-28T18:00:00+08:00",
+      "author": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "航线引航 (AirRoute)",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://hangxianyinhang.com/assets/logo.png"
+        }
+      },
+      "mainEntityOfPage": {
+        "@type": "WebPage",
+        "@id": "https://hangxianyinhang.com/articles/wsl2-mirrored-networking-windows-host-proxy"
+      }
+    }
+    </script>
+
+    <!-- Structured Data: FAQPage JSON-LD -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "为什么传统 NAT 模式下的 WSL2 无法直接访问宿主机 127.0.0.1 的代理端口？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "在默认 NAT 模式下，WSL2 运行在独立的 Hyper-V 轻量级虚拟机内，拥有自己的环回接口和 172.x 私有网段。Linux 内部的 127.0.0.1 指向虚拟机自身，而非 Windows 宿主机，因此需要开启宿主机代理的局域网允许连接并指向 vEthernet 虚拟网卡 IP。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "开启 Windows 11 Mirrored 镜像网络模式需要满足什么系统版本要求？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "根据微软官方 WSL 文档，镜像网络模式需要 Windows 11 22H2 或更高版本，并将 WSL 内核与组件更新至 2.0.0 及以上版本。Windows 10 系统与较旧的 WSL1 或早期商店版 WSL 均不支持该配置参数。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": ".wslconfig 文件中 autoProxy=true 到底是如何自动同步代理的？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "当 autoProxy=true 启用后，WSL2 启动及运行时会监听 Windows 宿主机的 WinINET/系统代理设置变化，并在 Linux 发行版会话中自动注入 http_proxy、https_proxy 与 HTTP_PROXY 等环境变量。若宿主机切换代理端口或关闭系统代理，新开终端会同步感知。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "怎么快速验证当前 WSL2 是否已经成功运行在 Mirrored 模式？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以在 WSL2 终端中执行 wslinfo --networking-mode 命令。如果返回 mirrored 说明镜像网络已生效；若仍返回 nat，则表示 .wslconfig 文件路径、拼写有误，或修改配置后尚未执行 wsl --shutdown 完成冷重启。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "镜像模式下还需要在代理客户端里打开 Allow LAN（允许局域网连接）吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "通常不需要。在 Mirrored 模式下，Windows 与 WSL2 共享宿主机网络接口，Linux 进程可以直接通过 127.0.0.1 访问宿主机本地监听端口，且数据包经由内部环回通道转发，避免将代理端口暴露到外部物理局域网中。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "宿主机已经开启 TUN 模式，为什么镜像模式下 WSL2 还是偶尔连不上外网？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "常见原因是未开启 dnsTunneling=true 导致 DNS 请求仍走旧机制，或者 Windows Defender 防火墙的 Hyper-V 规则拦截了镜像接口流量。此外，部分代理软件 TUN 网卡默认排除了本地环回或特定虚拟接口，需检查其忽略接口列表。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "为什么修改 .wslconfig 后直接重启终端没有生效？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "单个发行版终端关闭并不会立刻终止背后的 WSL2 轻量级虚拟机实例。修改用户目录下的 .wslconfig 后，必须在 PowerShell 中运行 wsl --shutdown 彻底关闭全部 WSL 实例并等待约 8 秒，随后重新启动 Linux 发行版。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "autoProxy=true 对 Docker 容器或使用 sudo 执行的命令有效吗？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "autoProxy 注入的是常规登录用户的环境变量。使用 sudo 提权时默认环境会被安全策略重置，除非额外传递 -E 参数；而 WSL2 内部的 Docker 守护进程与构建容器同样不会自动继承用户 Shell 的代理环境变量，仍需单独配置 Docker 代理。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "在 Mirrored 模式下如何解决 Host 宿主机与 WSL2 之间的环回互通问题？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "默认情况下镜像模式已支持大多数 127.0.0.1 通信，但如果遇到特定服务无法互相访问，可以在 .wslconfig 的 [experimental] 或 [wsl2] 段中启用 hostAddressLoopback=true，允许容器和宿主通过宿主机真实分配的局域网 IP 互相回环访问。"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "如果公司电脑锁死了 Windows 10 无法升级 11，NAT 模式最稳妥的代理写法是什么？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "最稳妥的方式是在宿主机代理客户端开启允许局域网连接并配置 Windows 防火墙入站放行，随后在 Linux 的 .bashrc 中通过读取默认网关 IP 动态拼接代理变量，或者直接让宿主机开启 TUN 模式接管 Hyper-V 虚拟交换机的三层转发流量。"
+          }
+        }
+      ]
+    }
+    </script>
+</head>
+<body class="bg-[#030712] text-slate-200 font-sans antialiased min-h-screen flex flex-col">
+    <!-- Top Telemetry Status Bar -->
+    <div class="w-full bg-[#0b101b] border-b border-gray-800/60 text-xs text-gray-300 py-2 px-4 flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <span class="w-1.5 h-1.5 mr-1.5 bg-emerald-500 rounded-full animate-pulse"></span>
+                航线雷达实时在线
+            </span>
+            <span class="text-gray-300">2026-2027 全球物理专线晚高峰实测监控就绪</span>
+        </div>
+        <div class="flex items-center space-x-4 text-gray-400">
+            <span>节点抽检频次: 5min/次</span>
+            <span>|</span>
+            <a href="index.html" class="text-cyan-400 hover:text-cyan-300 transition-colors inline-flex items-center">
+                深度评测长文专区 &rarr;
+            </a>
+        </div>
+    </div>
+
+    <!-- Header Navigation -->
+    <header class="sticky top-0 z-50 bg-[#030712]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16 sm:h-20">
+                <!-- Logo -->
+                <a href="../index.html" class="flex items-center space-x-3 group">
+                    <div class="relative w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 group-hover:scale-105 transition-transform">
+                        <svg class="w-6 h-6 text-white transform -rotate-45" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/>
+                        </svg>
+                        <div class="absolute -top-1 -right-1 w-3 h-3 bg-emerald-400 rounded-full border-2 border-[#030712]"></div>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xl font-black tracking-wider text-white">航线引航</span>
+                            <span class="text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/50">AirRoute</span>
+                        </div>
+                        <p class="text-[10px] text-slate-400 tracking-tight">全球专线拓扑实测与避坑指南</p>
+                    </div>
+                </a>
+
+                <!-- Desktop Nav Items -->
+                <nav class="hidden md:flex items-center space-x-1 lg:space-x-2">
+                    <a href="../index.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">首页</a>
+                    <a href="../rankings.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">天梯总榜</a>
+                    <a href="../reviews.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">专线评测</a>
+                    <a href="../speedtest.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">晚高峰测速</a>
+                    <a href="../guide.html" class="px-3 py-2 text-sm font-medium text-slate-300 hover:text-cyan-400 rounded-lg hover:bg-slate-800/50 transition">出海避坑</a>
+                    <a href="index.html" class="px-3 py-2 text-sm font-medium text-cyan-400 bg-slate-800/50 rounded-lg transition flex items-center"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+                </nav>
+
+                <!-- Actions CTA -->
+                <div class="hidden sm:flex items-center space-x-3">
+                    <a href="../rankings.html" class="inline-flex items-center px-4 py-2 text-xs font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 text-white shadow-lg shadow-cyan-500/20 transition">
+                        2026 实测推荐榜
+                    </a>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <button id="mobile-menu-btn" class="md:hidden p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800" aria-label="打开菜单">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Mobile Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden bg-[#070e24] border-b border-slate-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="../index.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">首页</a>
+            <a href="../rankings.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">天梯总榜</a>
+            <a href="../reviews.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">专线评测</a>
+            <a href="../speedtest.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">晚高峰测速</a>
+            <a href="../guide.html" class="block px-3 py-2 rounded-md text-base font-medium text-slate-300 hover:text-white hover:bg-slate-800/50">出海避坑</a>
+            <a href="index.html" class="block px-3 py-2 rounded-md text-base font-medium text-cyan-400 bg-slate-800/50"><span>长文矩阵</span> <span class="ml-1.5 px-1.5 py-0.2 text-[10px] bg-cyan-500/20 text-cyan-300 rounded-full border border-cyan-500/30 font-mono">NEW</span></a>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow radar-grid-bg py-10 sm:py-16">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <!-- Breadcrumbs -->
+            <nav class="flex items-center space-x-2 text-xs text-slate-400 mb-6">
+                <a href="../index.html" class="hover:text-cyan-400 transition">首页</a>
+                <span>/</span>
+                <a href="index.html" class="hover:text-cyan-400 transition">文章聚合中心</a>
+                <span>/</span>
+                <span class="text-cyan-400">研发环境代理实战</span>
+            </nav>
+
+            <article class="max-w-4xl mx-auto">
+                <!-- Article Header -->
+                <header class="mb-10 pb-8 border-b border-slate-800">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <span class="px-3 py-0.5 rounded-full text-xs font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Windows/WSL · 111</span>
+                        <span class="text-xs text-slate-400 font-mono">发布时间：2026-12-28</span>
+                        <span class="text-xs text-slate-500">|</span>
+                        <span class="text-xs text-slate-400">核心参数：networkingMode=mirrored / autoProxy=true</span>
+                    </div>
+                    <h1 class="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-snug mb-4">
+                        Windows WSL2 代理演进：传统 Hyper-V NAT 与 Windows 11 Mirrored 镜像网络 autoProxy 实操
+                    </h1>
+                    <p class="text-sm sm:text-base text-slate-400 leading-relaxed">
+                        依据微软官方文档对比 WSL2 NAT 模式手动读取宿主机网关 IP 与 Windows 11 22H2+ .wslconfig networkingMode=mirrored、autoProxy=true 全栈配置，彻底告别端口转发失灵与防火墙拦截。
+                    </p>
+                </header>
+
+                <!-- Article Body -->
+                <div class="space-y-8 text-slate-300 text-sm sm:text-base leading-relaxed">
+                    <!-- 导语 -->
+                    <div class="p-5 sm:p-6 rounded-2xl bg-[#0b1329] border border-cyan-500/30 shadow-lg space-y-3">
+                        <p class="text-base sm:text-lg font-bold text-cyan-300">导读：从“跨虚拟机打洞”走向“宿主机网络镜像”</p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            长期以来，Windows 开发者在 WSL2 中拉取 GitHub 仓库或安装 Python/Node 依赖时，最头疼的痛点就是“Windows 宿主机浏览器明明已经科学上网，WSL2 里的 <code>curl</code> 却始终连接超时”。其本质原因在于 WSL2 并非容器而是完整的 Hyper-V 虚拟机，传统 NAT 架构将 Linux 隔离在动态分配的 <code>172.16.0.0/12</code> 私有子网中。
+                        </p>
+                        <p class="text-sm text-slate-300 leading-relaxed">
+                            随着 Windows 11 22H2 及 WSL 2.0.0+ 的正式普及，微软引入了 <code>networkingMode=mirrored</code>（镜像网络模式）与 <code>autoProxy=true</code> 特性，直接把宿主机的网络接口映射到 Linux 内核视图中。本文将拆解两代网络拓扑差异，并给出可落地的生产级配置与排错清单。
+                        </p>
+                    </div>
+
+                    <!-- 第一章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            一、 架构演进：Hyper-V NAT 模式与 Mirrored 镜像网络对比
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在传统的 NAT 模式下，Windows 会创建一张名为 <code>vEthernet (WSL)</code> 的虚拟交换机网卡，每次宿主机重启后该虚拟网段的网关 IP 都可能随机跳变。同时 Windows Defender 防火墙默认将 <code>vEthernet (WSL)</code> 归类为公用网络（Public Profile），拦截来自 Linux 虚拟机对宿主机代理端口（如 <code>7890</code> 或 <code>10808</code>）的入站请求。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">对比维度</th>
+                                        <th class="p-3 font-semibold">传统 Hyper-V NAT 模式</th>
+                                        <th class="p-3 font-semibold">Windows 11 Mirrored 镜像模式</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">系统版本门槛</td>
+                                        <td class="p-3">Windows 10 1903+ / Windows 11 全版本</td>
+                                        <td class="p-3 text-emerald-300">Windows 11 22H2+（WSL 2.0.0 及以上）</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">宿主机代理访问</td>
+                                        <td class="p-3">需解析动态网关 IP + 代理端开启 Allow LAN</td>
+                                        <td class="p-3 text-emerald-300">直接访问 <code>127.0.0.1</code>，无需暴露到局域网</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">系统代理自动同步</td>
+                                        <td class="p-3">不支持，需手写 <code>.bashrc</code> 脚本读取网关</td>
+                                        <td class="p-3 text-emerald-300">原生支持 <code>autoProxy=true</code> 动态注入环境变量</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">IPv6 与多播支持</td>
+                                        <td class="p-3">缺失原生 IPv6 透传，不支持局域网发现</td>
+                                        <td class="p-3">完整镜像宿主机 IPv6 栈与组播流量</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-white">防火墙配置复杂度</td>
+                                        <td class="p-3">极高，需放行虚拟网卡或关闭特定规则</td>
+                                        <td class="p-3">极低，配合内置 <code>firewall</code> 开关与 Hyper-V 集成</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第二章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            二、 Windows 11 22H2+ .wslconfig 全栈镜像代理配置
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            在 Windows 11 宿主机上启用镜像网络，只需编辑当前用户主目录下的全局配置文件 <code>C:\Users\&lt;用户名&gt;\.wslconfig</code>（若不存在则新建，注意使用 UTF-8 无 BOM 编码）。核心段落在 <code>[wsl2]</code> 下声明 <code>networkingMode=mirrored</code>、<code>dnsTunneling=true</code> 与 <code>autoProxy=true</code>。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">C:\Users\&lt;YourName&gt;\.wslconfig 推荐生产配置</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code>[wsl2]
+# 启用 Windows 11 22H2+ 镜像网络模式（WSL 2.0.0+）
+networkingMode=mirrored
+
+# 自动同步 Windows WinINET 系统代理至 Linux 环境变量
+autoProxy=true
+
+# 开启 DNS 隧道，避免宿主机 VPN 或代理工具改写虚拟网卡 DNS 失效
+dnsTunneling=true
+
+# 启用 Hyper-V 防火墙集成，防止安全策略静默丢包
+firewall=true
+
+# 允许宿主机与容器通过宿主机局域网 IP 互相环回访问（可选）
+hostAddressLoopback=true</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            保存文件后，由于 WSL2 实例在后台常驻运行，必须在 Windows Terminal / PowerShell 中强制关闭虚拟引擎并重新冷启动发行版，随后用官方诊断工具 <code>wslinfo</code> 校验生效状态：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 在 PowerShell 中彻底关闭所有 WSL2 发行版并等待虚拟机卸载
+wsl --shutdown
+
+# 重新进入 Ubuntu/Debian 后验证当前网络模式
+wslinfo --networking-mode
+# 预期输出：mirrored
+
+# 检查 autoProxy 自动注入的环境变量
+env | grep -i proxy</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第三章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            三、 传统 NAT 模式兜底方案：动态网关获取与防火墙放行
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            对于仍停留在 Windows 10 或企业受限环境无法开启 Mirrored 模式的用户，在 NAT 模式下切勿将宿主机 IP 硬编码为固定值（如 <code>172.25.160.1</code>），因为每次 Windows 重启都会重新随机生成子网。正确的做法是在 Linux 的 <code>~/.bashrc</code> 或 <code>~/.zshrc</code> 中读取默认路由或 <code>/etc/resolv.conf</code> 网关地址。
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-amber-300 mb-2">NAT 模式 ~/.bashrc 动态代理注入脚本（适配网关变化）</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 提取默认网关 IP（比依赖 /etc/resolv.conf 更抗 dnsTunneling 干扰）
+HOST_IP=$(ip route show | awk '/default/ {print $3; exit}')
+PROXY_PORT=7897
+
+alias proxy_on='export http_proxy="http://${HOST_IP}:${PROXY_PORT}" \
+    https_proxy="http://${HOST_IP}:${PROXY_PORT}" \
+    all_proxy="socks5h://${HOST_IP}:${PROXY_PORT}" \
+    HTTP_PROXY="http://${HOST_IP}:${PROXY_PORT}" \
+    HTTPS_PROXY="http://${HOST_IP}:${PROXY_PORT}" \
+    ALL_PROXY="socks5h://${HOST_IP}:${PROXY_PORT}"'
+
+alias proxy_off='unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY'</code></pre>
+                        </div>
+                        <p class="text-slate-300 leading-relaxed">
+                            同时在宿主机侧必须完成两项前置操作：第一，在 Clash Verge Rev、mihomo Party 或 v2rayN 等客户端中勾选 <strong>Allow LAN（允许局域网连接）</strong>；第二，在管理员 PowerShell 中放行虚拟接口入站规则，否则 TCP SYN 包会被 Windows 防火墙直接静默丢弃：
+                        </p>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+<pre class="overflow-x-auto text-xs text-cyan-300 font-mono leading-relaxed"><code># 管理员 PowerShell：将 WSL 虚拟交换机接口流量放行（仅限 NAT 模式需要）
+New-NetFirewallRule -DisplayName "WSL Allow Inbound Proxy" -Direction Inbound -InterfaceAlias "vEthernet (WSL)" -Action Allow</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- 第四章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            四、 宿主机 TUN 模式与 WSL2 的协作边界及常见坑点
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            许多用户认为只要 Windows 客户端开启了全局 TUN 虚拟网卡，WSL2 就必然自动走代理。但在真实工程排错中，两者能否协同取决于所处的网络模式以及 <code>dnsTunneling</code>、路由表和本地进程环境变量的优先级。
+                        </p>
+                        <div class="overflow-x-auto my-6">
+                            <table class="w-full min-w-[600px] text-left border-collapse border border-slate-800 text-xs sm:text-sm bg-slate-900/50 rounded-xl overflow-hidden">
+                                <thead>
+                                    <tr class="bg-slate-800/80 text-cyan-400 border-b border-slate-700">
+                                        <th class="p-3 font-semibold">故障现象</th>
+                                        <th class="p-3 font-semibold">底层触发原因</th>
+                                        <th class="p-3 font-semibold">精准修复动作</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-800 text-slate-300">
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-rose-300">宿主机 TUN 正常，WSL2 仍报域名解析超时</td>
+                                        <td class="p-3">WSL2 直连旧式 DNS 转发器或被 Fake-IP 冲突截断，UDP 53 未经宿主机隧道</td>
+                                        <td class="p-3">在 <code>.wslconfig</code> 开启 <code>dnsTunneling=true</code>，通过特征管道将 DNS 请求交给 Windows 解析栈</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-amber-300">Mirrored 模式下 <code>sudo apt update</code> 不走代理</td>
+                                        <td class="p-3"><code>autoProxy=true</code> 只向登录用户注入环境变量，<code>sudo</code> 默认会清空环境</td>
+                                        <td class="p-3">使用 <code>sudo -E apt update</code> 保留环境变量，或在 apt 配置中显式声明本地代理或依赖宿主机 TUN</td>
+                                    </tr>
+                                    <tr class="hover:bg-slate-800/40 transition">
+                                        <td class="p-3 font-bold text-cyan-300">宿主机代理重启后，已有 WSL 终端提示拒绝连接</td>
+                                        <td class="p-3">宿主机代理仅绑定 <code>127.0.0.1</code> 但切换了端口号，旧 Shell 变量未刷新</td>
+                                        <td class="p-3">新开 WSL 会话标签页自动同步新变量，或固定客户端 Mixed Port 监听端口</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <!-- 第五章 -->
+                    <section class="space-y-4">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-10 mb-4 border-l-4 border-cyan-500 pl-4 text-white">
+                            五、 Docker Desktop、apt 与 Git 在镜像模式下的工程收口
+                        </h2>
+                        <p class="text-slate-300 leading-relaxed">
+                            即便启用了 <code>networkingMode=mirrored</code> 和 <code>autoProxy=true</code>，部分底层守护进程和容器引擎依然不会自动读取用户的 Shell 环境变量。为了让开发全链路彻底打通，需要针对三大高频场景做好收口：
+                        </p>
+                        <ul class="list-disc pl-5 space-y-2 text-sm text-slate-300">
+                            <li><strong>WSL2 内原生 Docker Engine：</strong>Docker 守护进程以 systemd 服务运行，不受用户环境变量影响。需在 <code>/etc/systemd/system/docker.service.d/http-proxy.conf</code> 中显式指定 <code>HTTP_PROXY=http://127.0.0.1:7897</code>，镜像模式下容器若采用 host 网络或通过宿主机网关均可复用。</li>
+                            <li><strong>apt 包管理器提权安装：</strong>建议在 <code>/etc/apt/apt.conf.d/99proxy</code> 写入静态代理（在 Mirrored 模式下可安全指向 <code>127.0.0.1</code>），或直接依赖宿主机开启 Clash Verge Rev / mihomo 的 TUN 模式进行三层透明接管。</li>
+                            <li><strong>Git over SSH（22 端口）：</strong><code>autoProxy=true</code> 仅下发 HTTP/HTTPS 变量，不会代理 SSH 协议。在镜像模式下可直接修改 <code>~/.ssh/config</code>，通过 <code>nc -X 5 -x 127.0.0.1:7897 %h %p</code> 让 Git SSH 流量走宿主机 SOCKS5 通道。</li>
+                        </ul>
+                        <div class="p-4 rounded-xl bg-[#070e22] border border-slate-800">
+                            <p class="text-xs font-semibold text-emerald-300 mb-2">Mirrored 模式下 WSL2 全局诊断与连通性快速验证脚本</p>
+<pre class="overflow-x-auto text-xs text-slate-300 font-mono leading-relaxed"><code># 1. 验证网络模式与内核版本
+wslinfo --networking-mode
+uname -r
+
+# 2. 验证宿主机本地端口在镜像模式下是否可直接 127.0.0.1 连通
+curl -I -x http://127.0.0.1:7897 https://www.google.com
+
+# 3. 验证 DNS 隧道解析是否避开 Fake-IP 异常
+getent hosts github.com</code></pre>
+                        </div>
+                    </section>
+
+                    <!-- FAQ Section -->
+                    <section class="space-y-4 pt-6 border-t border-slate-800">
+                        <h2 class="text-xl sm:text-2xl font-bold mt-4 mb-4 border-l-4 border-emerald-500 pl-4 text-white">
+                            六、 Windows WSL2 代理与镜像网络常见问题解答（FAQ）
+                        </h2>
+                        <div class="space-y-3">
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q1：为什么传统 NAT 模式下的 WSL2 无法直接访问宿主机 127.0.0.1 的代理端口？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">在默认 NAT 模式下，WSL2 运行在独立的 Hyper-V 轻量级虚拟机内，拥有自己的环回接口和 172.x 私有网段。Linux 内部的 127.0.0.1 指向虚拟机自身，而非 Windows 宿主机，因此需要开启宿主机代理的局域网允许连接并指向 vEthernet 虚拟网卡 IP。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q2：开启 Windows 11 Mirrored 镜像网络模式需要满足什么系统版本要求？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">根据微软官方 WSL 文档，镜像网络模式需要 Windows 11 22H2 或更高版本，并将 WSL 内核与组件更新至 2.0.0 及以上版本。Windows 10 系统与较旧的 WSL1 或早期商店版 WSL 均不支持该配置参数。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q3：.wslconfig 文件中 autoProxy=true 到底是如何自动同步代理的？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">当 autoProxy=true 启用后，WSL2 启动及运行时会监听 Windows 宿主机的 WinINET/系统代理设置变化，并在 Linux 发行版会话中自动注入 http_proxy、https_proxy 与 HTTP_PROXY 等环境变量。若宿主机切换代理端口或关闭系统代理，新开终端会同步感知。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q4：怎么快速验证当前 WSL2 是否已经成功运行在 Mirrored 模式？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">可以在 WSL2 终端中执行 wslinfo --networking-mode 命令。如果返回 mirrored 说明镜像网络已生效；若仍返回 nat，则表示 .wslconfig 文件路径、拼写有误，或修改配置后尚未执行 wsl --shutdown 完成冷重启。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q5：镜像模式下还需要在代理客户端里打开 Allow LAN（允许局域网连接）吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">通常不需要。在 Mirrored 模式下，Windows 与 WSL2 共享宿主机网络接口，Linux 进程可以直接通过 127.0.0.1 访问宿主机本地监听端口，且数据包经由内部环回通道转发，避免将代理端口暴露到外部物理局域网中。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q6：宿主机已经开启 TUN 模式，为什么镜像模式下 WSL2 还是偶尔连不上外网？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">常见原因是未开启 dnsTunneling=true 导致 DNS 请求仍走旧机制，或者 Windows Defender 防火墙的 Hyper-V 规则拦截了镜像接口流量。此外，部分代理软件 TUN 网卡默认排除了本地环回或特定虚拟接口，需检查其忽略接口列表。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q7：为什么修改 .wslconfig 后直接重启终端没有生效？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">单个发行版终端关闭并不会立刻终止背后的 WSL2 轻量级虚拟机实例。修改用户目录下的 .wslconfig 后，必须在 PowerShell 中运行 wsl --shutdown 彻底关闭全部 WSL 实例并等待约 8 秒，随后重新启动 Linux 发行版。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q8：autoProxy=true 对 Docker 容器或使用 sudo 执行的命令有效吗？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">autoProxy 注入的是常规登录用户的环境变量。使用 sudo 提权时默认环境会被安全策略重置，除非额外传递 -E 参数；而 WSL2 内部的 Docker 守护进程与构建容器同样不会自动继承用户 Shell 的代理环境变量，仍需单独配置 Docker 代理。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q9：在 Mirrored 模式下如何解决 Host 宿主机与 WSL2 之间的环回互通问题？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">默认情况下镜像模式已支持大多数 127.0.0.1 通信，但如果遇到特定服务无法互相访问，可以在 .wslconfig 的 [experimental] 或 [wsl2] 段中启用 hostAddressLoopback=true，允许容器和宿主通过宿主机真实分配的局域网 IP 互相回环访问。</p>
+                            </div>
+                            <div class="p-4 rounded-xl bg-slate-900/50 border border-slate-800">
+                                <h3 class="text-cyan-300 font-semibold text-sm sm:text-base mb-1.5">Q10：如果公司电脑锁死了 Windows 10 无法升级 11，NAT 模式最稳妥的代理写法是什么？</h3>
+                                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">最稳妥的方式是在宿主机代理客户端开启允许局域网连接并配置 Windows 防火墙入站放行，随后在 Linux 的 .bashrc 中通过读取默认网关 IP 动态拼接代理变量，或者直接让宿主机开启 TUN 模式接管 Hyper-V 虚拟交换机的三层转发流量。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- 延伸内链 -->
+                    <div class="p-5 rounded-2xl bg-[#0b1329] border border-slate-800 space-y-2 text-xs sm:text-sm">
+                        <p class="font-semibold text-white">相关技术延伸阅读：</p>
+                        <div class="flex flex-wrap gap-3">
+                            <a href="clash-verge-rev-tun-mode-wintun-gvisor-guide.html" class="text-cyan-400 hover:underline">Windows Wintun 与 gVisor TUN 模式详解 &rarr;</a>
+                            <a href="ai-cli-terminal-proxy-git-ssh-docker-config.html" class="text-cyan-400 hover:underline">终端 Git / SSH / Docker 代理统一配置 &rarr;</a>
+                            <a href="python-nodejs-golang-cli-tls-ca-proxy-env.html" class="text-cyan-400 hover:underline">Python / Node.js / Go 代理变量差异 &rarr;</a>
+                            <a href="../guide.html" class="text-emerald-400 hover:underline">客户端安全校验与避坑指南 &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <!-- Bottom Back Navigation -->
+            <div class="mt-12 pt-6 border-t border-slate-800 flex items-center justify-between text-xs">
+                <a href="index.html" class="text-cyan-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    &larr; 返回文章聚合中心
+                </a>
+                <a href="../index.html" class="text-slate-400 hover:text-cyan-300 font-medium inline-flex items-center">
+                    返回首页 &rarr;
+                </a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-[#02050e] border-t border-slate-800 text-slate-400 text-xs py-10">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center sm:flex sm:justify-between sm:text-left">
+            <div>&copy; 2026 航线引航 (AirRoute). All rights reserved. 纯静态极客架构.</div>
+            <div class="mt-2 sm:mt-0 space-x-4">
+                <a href="../index.html" class="hover:text-cyan-400">首页</a>
+                <a href="../rankings.html" class="hover:text-cyan-400">天梯总榜</a>
+                <a href="../reviews.html" class="hover:text-cyan-400">专线评测</a>
+                <a href="../speedtest.html" class="hover:text-cyan-400">晚高峰测速</a>
+                <a href="../guide.html" class="hover:text-cyan-400">出海避坑</a>
+                <a href="index.html" class="hover:text-cyan-400">文章聚合</a>
+                <a href="../sitemap.xml" class="hover:text-cyan-400">网站地图</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Mobile Menu Toggle Script -->
+    <script>
+        const btn = document.getElementById('mobile-menu-btn');
+        const menu = document.getElementById('mobile-menu');
+        if (btn && menu) {
+            btn.addEventListener('click', () => {
+                menu.classList.toggle('hidden');
+            });
+        }
+    </script>
+</body>
+</html>
