@@ -1,23 +1,90 @@
-﻿name: IndexNow Auto Submit
+﻿name: IndexNow Safe Submit (Manual Only)
+
+# 安全整改（TASK 06-B）：
+# - 已移除 push main 自动全量推送，避免早于 Cloudflare Pages 部署完成而推送 404 URL。
+# - 仅支持 workflow_dispatch 手动触发，且默认为 dry-run 演练模式。
+# - 不得将 IndexNow 密钥写入源码、工作流或日志。
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '运行模式（dry-run 仅校验不推送；submit 通过全部线上 200 门禁后推送）'
+        required: true
+        default: 'dry-run'
+        type: choice
+        options:
+          - dry-run
+          - submit
+      base_ref:
+        description: '可选：用于 git diff 提取增量页面的基准 commit/ref（如 HEAD~1）'
+        required: false
+        default: ''
+        type: string
+      urls:
+        description: '可选：显式指定待推送的规范 URL（空格或逗号分隔）'
+        required: false
+        default: ''
+        type: string
+      allow_full_sitemap:
+        description: '允许全量推送线上已验证 200 的 sitemap（默认关闭，谨慎开启）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indexnow-manual-submit
+  cancel-in-progress: false
 
 jobs:
   indexnow:
-    name: Submit URLs to IndexNow
+    name: Validate & Optionally Submit Incremental URLs
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Push Sitemap URLs to IndexNow
-        run: node scripts/push-indexnow.js
+      - name: Run IndexNow Safe Gate & Submit
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_URLS: ${{ inputs.urls }}
+          INPUT_ALLOW_FULL: ${{ inputs.allow_full_sitemap }}
+        run: |
+          set -euo pipefail
+          ARGS=(--report-file "${RUNNER_TEMP}/indexnow-report.json")
+          if [ "${INPUT_MODE}" = "submit" ]; then
+            ARGS+=(--confirm-submit)
+          else
+            ARGS+=(--dry-run)
+          fi
+          if [ -n "${INPUT_BASE_REF}" ]; then
+            ARGS+=(--from-git-diff "${INPUT_BASE_REF}" HEAD)
+          fi
+          if [ -n "${INPUT_URLS}" ]; then
+            ARGS+=(--urls "${INPUT_URLS}")
+          fi
+          if [ "${INPUT_ALLOW_FULL}" = "true" ]; then
+            ARGS+=(--allow-full-sitemap)
+          fi
+          node scripts/push-indexnow.js "${ARGS[@]}"
 
+      - name: Upload IndexNow Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: indexnow-report
+          path: ${{ runner.temp }}/indexnow-report.json
+          if-no-files-found: ignore
+          retention-days: 30
